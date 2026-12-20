@@ -48,7 +48,7 @@ class Api {
     try {
       await http
           .post(Uri.parse('$base/api/logout'), headers: _auth)
-          .timeout(_timeout);
+          .timeout(const Duration(seconds: 3));
     } catch (_) {
       // 登出吊销尽力而为，不阻断本地清理
     }

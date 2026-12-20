@@ -186,11 +186,38 @@ class ChatClient extends ChangeNotifier {
     _keysUploaded = true;
   }
 
-  /// 登出：通知服务端吊销令牌 + 清理本地登录态 + 释放资源。
+  /// 登出：后台通知服务端吊销令牌 + 立即清理本地登录态与连接（不阻塞 UI）。
   Future<void> logout() async {
-    await _api?.logout();
-    await clearSavedSession();
-    dispose();
+    final api = _api;
+    if (api != null) {
+      unawaited(api.logout());
+    }
+    _heartbeatTimer?.cancel();
+    _reconnectTimer?.cancel();
+    _connected = false;
+    _reconnecting = false;
+    final sub = _wsSub;
+    _wsSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel().catchError((_) {}));
+    }
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      unawaited(ch.sink.close().catchError((_) {}));
+    }
+    final db = _db;
+    _db = null;
+    if (db != null) {
+      try {
+        await db.close().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
+    try {
+      await clearSavedSession();
+    } catch (e) {
+      debugPrint('清理登录态失败: $e');
+    }
   }
 
   /// 清除保存的登录状态（登出）。
@@ -695,7 +722,14 @@ class ChatClient extends ChangeNotifier {
   }
 
   @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
+  @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     _heartbeatTimer?.cancel();
     _reconnectTimer?.cancel();
