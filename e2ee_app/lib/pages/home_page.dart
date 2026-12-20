@@ -52,6 +52,7 @@ class _HomePageState extends State<HomePage> {
         final contacts = widget.client.contacts;
         final connected = widget.client.connected;
         final reconnecting = widget.client.reconnecting;
+        final kicked = widget.client.kickedByOtherDevice;
         return Scaffold(
           appBar: AppBar(
             title: Row(
@@ -106,7 +107,11 @@ class _HomePageState extends State<HomePage> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              reconnecting ? '连接已断开，正在重连（点此重试）' : '未连接到服务器（点此重试）',
+                              kicked
+                                  ? '该账号已在其他设备登录（点此重新接管）'
+                                  : reconnecting
+                                      ? '连接已断开，正在重连（点此重试）'
+                                      : '未连接到服务器（点此重试）',
                               style: TextStyle(
                                 color: Theme.of(context).colorScheme.onErrorContainer,
                                 fontSize: 13,

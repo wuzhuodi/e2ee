@@ -89,6 +89,7 @@ class ChatClient extends ChangeNotifier {
   int _reconnectAttempt = 0;
   bool _disposed = false;
   bool _reconnecting = false;
+  bool _kickedByOtherDevice = false;
   bool _keysUploaded = false;
 
   final Map<String, List<Message>> _conversations = {};
@@ -110,6 +111,7 @@ class ChatClient extends ChangeNotifier {
 
   bool get connected => _connected;
   bool get reconnecting => _reconnecting;
+  bool get kickedByOtherDevice => _kickedByOtherDevice;
   String? get error => _error;
   List<String> get contacts => List.unmodifiable(_contacts);
   List<Message> messagesOf(String peer) => _conversations[peer] ?? const [];
@@ -227,11 +229,14 @@ class ChatClient extends ChangeNotifier {
     await _storage.delete(key: _baseKey);
   }
 
-  /// 立即触发重连（UI 手动重试用）。
+  /// 立即触发重连（UI 手动重试或重新接管用）。
   Future<void> reconnectNow() async {
     if (_disposed || _connected) return;
     _reconnectTimer?.cancel();
     _reconnectAttempt = 0;
+    _kickedByOtherDevice = false;
+    _error = null;
+    notifyListeners();
     await _connectWs();
   }
 
@@ -289,6 +294,7 @@ class ChatClient extends ChangeNotifier {
 
   void _handleDisconnect(WebSocketChannel channel) {
     if (!identical(_channel, channel)) return;
+    final closeCode = channel.closeCode;
     _heartbeatTimer?.cancel();
     _connected = false;
     _channel = null;
@@ -301,7 +307,17 @@ class ChatClient extends ChangeNotifier {
     _pendingSends.clear();
 
     if (!_disposed) {
-      _scheduleReconnect();
+      if (closeCode == 4000) {
+        // 同账号已在其他设备上线：停止自动重连，避免双端互踢死循环
+        _kickedByOtherDevice = true;
+        _reconnecting = false;
+        _error = '账号已在其他设备登录';
+      } else if (closeCode == 4401) {
+        _reconnecting = false;
+        _error = '登录已过期，请重新登录';
+      } else {
+        _scheduleReconnect();
+      }
     }
     notifyListeners();
   }
@@ -345,6 +361,7 @@ class ChatClient extends ChangeNotifier {
     if (type == 'auth_ok') {
       _connected = true;
       _reconnecting = false;
+      _kickedByOtherDevice = false;
       _reconnectAttempt = 0;
       _error = null;
       _startHeartbeat();

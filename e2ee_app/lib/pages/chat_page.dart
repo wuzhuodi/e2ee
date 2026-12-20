@@ -345,7 +345,9 @@ class _ChatPageState extends State<ChatPage> {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  '当前已断线，重连后才能发送消息（点此重试）',
+                                  widget.client.kickedByOtherDevice
+                                      ? '该账号已在其他设备登录（点此重新接管）'
+                                      : '当前已断线，重连后才能发送消息（点此重试）',
                                   style: TextStyle(
                                     fontSize: 12,
                                     color: Theme.of(context)
