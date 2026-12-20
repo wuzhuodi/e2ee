@@ -104,6 +104,8 @@ class ChatClient extends ChangeNotifier {
 
   /// 待核对身份钥变化的联系人 -> 新安全码（60 位数字）。
   final Map<String, String> _pendingIdentityChange = {};
+  /// 待核对身份钥变化的联系人 -> 对应的公钥包（确保核对与信任的是同一份公钥）。
+  final Map<String, Map<String, dynamic>> _pendingIdentityBundles = {};
 
   /// 有身份钥变化待核对的联系人列表。
   List<String> get pendingIdentityChanges =>
@@ -365,6 +367,10 @@ class ChatClient extends ChangeNotifier {
       _reconnectAttempt = 0;
       _error = null;
       _startHeartbeat();
+      // 每次建连/重连/接管成功后重新同步本机公钥包，避免先前其他设备登录同账号覆盖服务端公钥
+      unawaited(_syncKeys().catchError((Object e) {
+        debugPrint('重连后同步公钥失败: $e');
+      }));
       notifyListeners();
       return;
     }
@@ -440,10 +446,17 @@ class ChatClient extends ChangeNotifier {
         return;
       }
       if (e.code == LibSignalErrorCode.untrustedIdentity) {
-        // 对方身份钥变了：重置旧会话，拉取新安全码供用户核对
+        // 对方身份钥变了：重置旧会话，拉取服务端最新公钥包比对
         await _crypto!.resetSession(from);
-        await _preparePendingIdentityChange(from);
-        _addSystemNotice(from, '⚠ 对方安全码已变更，会话已重置。请核对安全码后重新建立连接。');
+        final hasNewServerKey = await _preparePendingIdentityChange(from);
+        if (hasNewServerKey) {
+          _addSystemNotice(from, '⚠ 对方安全码已变更，会话已重置。请核对安全码后重新建立连接。');
+        } else {
+          _addSystemNotice(
+            from,
+            '⚠ 对方消息的身份钥与服务器当前公钥不一致（可能是对方切换设备后尚未同步公钥），请让对方重新登录后再试。',
+          );
+        }
         _sendAck(raw['id']);
       } else if (e.code == LibSignalErrorCode.invalidSession ||
           e.code == LibSignalErrorCode.sessionNotFound) {
@@ -474,17 +487,25 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  Future<void> _preparePendingIdentityChange(String peer) async {
+  /// 拉取对方公钥包；若服务端公钥确实与本地已存的不同，则记录待核对状态并返回 true；
+  /// 若服务端仍是旧公钥（对方新设备未同步公钥），返回 false 避免无限核对旧钥。
+  Future<bool> _preparePendingIdentityChange(String peer) async {
     try {
       final bundle = await _api!.fetchKeys(peer);
+      if (await _crypto!.verifyIdentity(peer, bundle)) {
+        return false;
+      }
       final peerIdentity = PublicKey.deserialize(
         bytes: base64Decode(bundle['identity_pub'] as String),
       );
+      _pendingIdentityBundles[peer] = bundle;
       _pendingIdentityChange[peer] =
           await _crypto!.safetyNumberWithKey(peer, peerIdentity);
       notifyListeners();
+      return true;
     } catch (e) {
       debugPrint('获取新身份钥失败: $e');
+      return false;
     }
   }
 
@@ -583,10 +604,11 @@ class ChatClient extends ChangeNotifier {
 
       await _add(localMsg, rawForDb: rawPayload);
     } on IdentityChangedException catch (e) {
-      // 记下待核对状态，供 UI 弹窗
+      // 记下待核对状态与对应公钥包，供 UI 弹窗核对与确认
       final peerIdentity = PublicKey.deserialize(
         bytes: base64Decode(e.bundle['identity_pub'] as String),
       );
+      _pendingIdentityBundles[e.peer] = e.bundle;
       _pendingIdentityChange[e.peer] =
           await _crypto!.safetyNumberWithKey(e.peer, peerIdentity);
       notifyListeners();
@@ -596,8 +618,9 @@ class ChatClient extends ChangeNotifier {
 
   /// 用户核对安全码后接受新身份钥并重建会话。
   Future<void> acceptIdentityChange(String peer) async {
-    final bundle = await _api!.fetchKeys(peer);
+    final bundle = _pendingIdentityBundles[peer] ?? await _api!.fetchKeys(peer);
     await _crypto!.acceptIdentityChange(peer, bundle);
+    _pendingIdentityBundles.remove(peer);
     _pendingIdentityChange.remove(peer);
     _lastKeyChecked[peer] = DateTime.now();
     notifyListeners();
@@ -605,6 +628,7 @@ class ChatClient extends ChangeNotifier {
 
   /// 拒绝身份钥变化。
   void rejectIdentityChange(String peer) {
+    _pendingIdentityBundles.remove(peer);
     _pendingIdentityChange.remove(peer);
     notifyListeners();
   }
