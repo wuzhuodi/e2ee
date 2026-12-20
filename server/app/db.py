@@ -49,16 +49,20 @@ CREATE TABLE IF NOT EXISTS pending_messages (
     ciphertext   BLOB NOT NULL,
     created_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE INDEX IF NOT EXISTS idx_pending_to_user ON pending_messages (to_user_id, id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
 """
 
 
 @contextmanager
 def get_conn() -> sqlite3.Connection:
-    """返回一个已开启外键约束、提交后自动关闭的连接。"""
+    """返回一个已开启外键约束、WAL 与超时设置、提交后自动关闭的连接。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
     try:
         yield conn
         conn.commit()
@@ -68,6 +72,7 @@ def get_conn() -> sqlite3.Connection:
 
 def init_db() -> None:
     with get_conn() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
 
 

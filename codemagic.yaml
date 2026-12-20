@@ -10,12 +10,7 @@ workflows:
       flutter: '3.50.2'
       xcode: latest
       cocoapods: default
-    triggering:
-      events:
-        - tag
-      tag_patterns:
-        - pattern: 'v*'
-          include: true
+    # 已切换回 GitHub Actions 构建 iOS，禁用自动 tag 触发避免与 GitHub Release 冲突
     scripts:
       - name: Get Flutter packages
         script: flutter pub get

@@ -15,6 +15,7 @@ import 'message_payload.dart';
 /// 一条聊天消息（支持纯文本与图片）。
 class Message {
   Message({
+    this.dbId,
     required this.peer,
     required this.text,
     required this.outgoing,
@@ -25,12 +26,14 @@ class Message {
   });
 
   factory Message.fromPayload({
+    int? dbId,
     required String peer,
     required MessagePayload payload,
     required bool outgoing,
     required DateTime time,
   }) {
     return Message(
+      dbId: dbId,
       peer: peer,
       text: payload.text,
       outgoing: outgoing,
@@ -41,6 +44,7 @@ class Message {
     );
   }
 
+  final int? dbId;
   final String peer;
   final String text;
   final bool outgoing;
@@ -67,13 +71,33 @@ class ChatClient extends ChangeNotifier {
   static const _userKey = 'session_user';
   static const _baseKey = 'server_base';
 
+  static const Duration _heartbeatInterval = Duration(seconds: 25);
+  static const Duration _heartbeatTimeout = Duration(seconds: 60);
+  static const Duration _sendAckTimeout = Duration(seconds: 10);
+  static const Duration _keyCheckTtl = Duration(seconds: 60);
+  static const int _pageSize = 50;
+
   Api? _api;
   CryptoSession? _crypto;
   WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _wsSub;
   ChatDatabase? _db;
 
+  Timer? _heartbeatTimer;
+  Timer? _reconnectTimer;
+  DateTime? _lastPongAt;
+  int _reconnectAttempt = 0;
+  bool _disposed = false;
+  bool _reconnecting = false;
+  bool _keysUploaded = false;
+
   final Map<String, List<Message>> _conversations = {};
+  final Map<String, String> _lastPreviews = {};
+  final Set<String> _loadedPeers = {};
+  final Map<String, bool> _hasMoreHistory = {};
   final List<String> _contacts = [];
+  final Map<String, DateTime> _lastKeyChecked = {};
+  final Map<String, Completer<void>> _pendingSends = {};
   String? _error;
   bool _connected = false;
 
@@ -85,9 +109,19 @@ class ChatClient extends ChangeNotifier {
       List.unmodifiable(_pendingIdentityChange.keys);
 
   bool get connected => _connected;
+  bool get reconnecting => _reconnecting;
   String? get error => _error;
   List<String> get contacts => List.unmodifiable(_contacts);
   List<Message> messagesOf(String peer) => _conversations[peer] ?? const [];
+  bool hasMoreHistory(String peer) => _hasMoreHistory[peer] ?? false;
+
+  String lastPreviewOf(String peer) {
+    final msgs = _conversations[peer];
+    if (msgs != null && msgs.isNotEmpty) {
+      return msgs.last.previewText;
+    }
+    return _lastPreviews[peer] ?? '';
+  }
 
   /// 登录：验证 -> 保存登录状态 -> 初始化。
   Future<void> login(String password) async {
@@ -96,7 +130,7 @@ class ChatClient extends ChangeNotifier {
       await _storage.write(key: _tokenKey, value: api.token);
       await _storage.write(key: _userKey, value: username);
       await _storage.write(key: _baseKey, value: base);
-      await _setup(api);
+      await _setup(api, allowOffline: false);
     } catch (e) {
       _error = e.toString();
       notifyListeners();
@@ -104,7 +138,8 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  /// 尝试用保存的登录状态自动登录；无有效会话则返回 null。
+  /// 尝试用保存的登录状态自动登录；无有效会话或令牌失效（401）返回 null，
+  /// 临时断网时允许离线进入并后台自动重连。
   static Future<ChatClient?> tryRestore() async {
     final token = await _storage.read(key: _tokenKey);
     final username = await _storage.read(key: _userKey);
@@ -112,23 +147,50 @@ class ChatClient extends ChangeNotifier {
     if (token == null || username == null || base == null) return null;
     final client = ChatClient(base, username);
     try {
-      await client._setup(Api(base, token));
+      await client._setup(Api(base, token), allowOffline: true);
       return client;
-    } catch (e) {
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await clearSavedSession();
+      }
       client.dispose();
-      return null; // token 失效或网络异常，回退到手动登录
+      return null;
+    } catch (_) {
+      client.dispose();
+      return null;
     }
   }
 
   /// 用已获得的 token 完成初始化（密钥、公钥、数据库、WebSocket）。
-  Future<void> _setup(Api api) async {
+  Future<void> _setup(Api api, {required bool allowOffline}) async {
     _api = api;
     _crypto = await CryptoSession.create(username);
-    await api.uploadKeys(await _crypto!.generateBundle());
     _db = await ChatDatabase.open(username);
-    await _loadHistory();
+    await _loadHistorySummary();
+    try {
+      await _syncKeys();
+    } on ApiException catch (e) {
+      if (e.isUnauthorized || !allowOffline) rethrow;
+      debugPrint('上传公钥失败（将稍后重试）: $e');
+    } catch (e) {
+      if (!allowOffline) rethrow;
+      debugPrint('离线启动（将后台重连）: $e');
+    }
     await _connectWs();
     notifyListeners();
+  }
+
+  Future<void> _syncKeys() async {
+    final bundle = await _crypto!.generateBundle();
+    await _api!.uploadKeys(bundle);
+    _keysUploaded = true;
+  }
+
+  /// 登出：通知服务端吊销令牌 + 清理本地登录态 + 释放资源。
+  Future<void> logout() async {
+    await _api?.logout();
+    await clearSavedSession();
+    dispose();
   }
 
   /// 清除保存的登录状态（登出）。
@@ -138,31 +200,171 @@ class ChatClient extends ChangeNotifier {
     await _storage.delete(key: _baseKey);
   }
 
+  /// 立即触发重连（UI 手动重试用）。
+  Future<void> reconnectNow() async {
+    if (_disposed || _connected) return;
+    _reconnectTimer?.cancel();
+    _reconnectAttempt = 0;
+    await _connectWs();
+  }
+
   Future<void> _connectWs() async {
-    final wsBase = base.replaceFirst('http', 'ws');
-    final channel = WebSocketChannel.connect(
-      Uri.parse('$wsBase/ws?token=${_api!.token}'),
-    );
-    _channel = channel;
-    _connected = true;
-    channel.stream.listen(_handleIncoming, onDone: () {
+    if (_disposed || _api == null) return;
+    _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
+    await _wsSub?.cancel();
+    _wsSub = null;
+    try {
+      await _channel?.sink.close();
+    } catch (_) {}
+    _channel = null;
+
+    final wsBase = base.replaceFirst(RegExp(r'^http'), 'ws');
+    try {
+      // 不再把 token 放在 URL query 中，避免落入 Nginx / CDN 访问日志
+      final channel = WebSocketChannel.connect(Uri.parse('$wsBase/ws'));
+      _channel = channel;
+      _lastPongAt = DateTime.now();
+
+      _wsSub = channel.stream.listen(
+        _handleIncoming,
+        onDone: () => _handleDisconnect(channel),
+        onError: (_) => _handleDisconnect(channel),
+      );
+
+      // 首帧鉴权
+      channel.sink.add(jsonEncode({'type': 'auth', 'token': _api!.token}));
+    } catch (e) {
+      debugPrint('WebSocket 连接失败: $e');
       _connected = false;
+      _scheduleReconnect();
       notifyListeners();
-    }, onError: (_) {
-      _connected = false;
-      notifyListeners();
+    }
+  }
+
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) {
+      if (_disposed || !_connected || _channel == null) return;
+      final last = _lastPongAt;
+      if (last != null && DateTime.now().difference(last) > _heartbeatTimeout) {
+        debugPrint('WebSocket 心跳超时，主动重连');
+        _handleDisconnect(_channel!);
+        return;
+      }
+      try {
+        _channel?.sink.add(jsonEncode({'type': 'ping'}));
+      } catch (_) {
+        if (_channel != null) _handleDisconnect(_channel!);
+      }
+    });
+  }
+
+  void _handleDisconnect(WebSocketChannel channel) {
+    if (!identical(_channel, channel)) return;
+    _heartbeatTimer?.cancel();
+    _connected = false;
+    _channel = null;
+    // 失败所有等待服务端确认的发送
+    for (final c in _pendingSends.values) {
+      if (!c.isCompleted) {
+        c.completeError(Exception('连接已断开，请重试'));
+      }
+    }
+    _pendingSends.clear();
+
+    if (!_disposed) {
+      _scheduleReconnect();
+    }
+    notifyListeners();
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed) return;
+    _reconnectTimer?.cancel();
+    _reconnecting = true;
+    final delaySec = min(30, 1 << min(_reconnectAttempt + 1, 5));
+    _reconnectAttempt++;
+    _reconnectTimer = Timer(Duration(seconds: delaySec), () async {
+      if (_disposed || _connected) return;
+      if (!_keysUploaded) {
+        try {
+          await _syncKeys();
+        } on ApiException catch (e) {
+          if (e.isUnauthorized) {
+            _reconnecting = false;
+            _error = '登录已过期，请重新登录';
+            notifyListeners();
+            return;
+          }
+        } catch (_) {}
+      }
+      await _connectWs();
     });
   }
 
   void _handleIncoming(dynamic data) {
-    final msg = jsonDecode(data as String) as Map<String, dynamic>;
-    if (msg['type'] == 'message') {
+    _lastPongAt = DateTime.now();
+    Map<String, dynamic> msg;
+    try {
+      final decoded = jsonDecode(data as String);
+      if (decoded is! Map<String, dynamic>) return;
+      msg = decoded;
+    } catch (_) {
+      return;
+    }
+
+    final type = msg['type'];
+    if (type == 'auth_ok') {
+      _connected = true;
+      _reconnecting = false;
+      _reconnectAttempt = 0;
+      _error = null;
+      _startHeartbeat();
+      notifyListeners();
+      return;
+    }
+    if (type == 'pong') {
+      return;
+    }
+    if (type == 'sent') {
+      final id = msg['id'] as String?;
+      if (id != null) {
+        final c = _pendingSends.remove(id);
+        if (c != null && !c.isCompleted) c.complete();
+      }
+      return;
+    }
+    if (type == 'error') {
+      final id = msg['id'] as String?;
+      final detail = msg['detail']?.toString() ?? '服务端错误';
+      if (id != null) {
+        final c = _pendingSends.remove(id);
+        if (c != null && !c.isCompleted) c.completeError(Exception(detail));
+      }
+      return;
+    }
+    if (type == 'message') {
+      // 兼容旧服务端（不发 auth_ok 直接发消息的场景）
+      if (!_connected) {
+        _connected = true;
+        _reconnecting = false;
+        _reconnectAttempt = 0;
+        _startHeartbeat();
+      }
       _decryptAndStore(
         msg['from'] as String,
         msg['ciphertext'] as String,
         msg,
       );
     }
+  }
+
+  void _sendAck(dynamic msgId) {
+    if (msgId == null || !_connected) return;
+    try {
+      _channel?.sink.add(jsonEncode({'type': 'ack', 'ids': [msgId]}));
+    } catch (_) {}
   }
 
   Future<void> _decryptAndStore(
@@ -182,34 +384,63 @@ class ChatClient extends ChangeNotifier {
         ),
         rawForDb: plaintext,
       );
-      if (raw['offline'] == true) {
-        _channel?.sink.add(jsonEncode({'type': 'ack', 'ids': [raw['id']]}));
-      }
+      // 统一 ACK，通知服务端删除已落盘密文
+      _sendAck(raw['id']);
+      // 若一次性预钥被消费，后台补充上传新预钥
+      unawaited(_replenishPreKeyIfNeeded());
     } on LibSignalException catch (e) {
       debugPrint('解密失败 code=${e.code}: ${e.message}');
+      if (e.code == LibSignalErrorCode.duplicatedMessage) {
+        // 重复投递的消息：忽略并 ACK，不破坏现有会话
+        _sendAck(raw['id']);
+        return;
+      }
       if (e.code == LibSignalErrorCode.untrustedIdentity) {
-        // 对方身份钥变了：删除旧会话，下次收到 pre-key 消息会重建。
-        // 同时提示用户核对安全码。
-        await _crypto!.sessionStore.deleteAllSessions(from);
-        _addSystemNotice(from, '⚠ 对方安全码已变更，会话已重置。请核对安全码。');
-        if (raw['offline'] == true) {
-          _channel?.sink.add(jsonEncode({'type': 'ack', 'ids': [raw['id']]}));
-        }
-      } else {
-        // 其他解密失败（可能是旧会话残留）：清掉该会话，提示用户重发
-        await _crypto!.sessionStore.deleteAllSessions(from);
+        // 对方身份钥变了：重置旧会话，拉取新安全码供用户核对
+        await _crypto!.resetSession(from);
+        await _preparePendingIdentityChange(from);
+        _addSystemNotice(from, '⚠ 对方安全码已变更，会话已重置。请核对安全码后重新建立连接。');
+        _sendAck(raw['id']);
+      } else if (e.code == LibSignalErrorCode.invalidSession ||
+          e.code == LibSignalErrorCode.sessionNotFound) {
+        await _crypto!.resetSession(from);
         _addSystemNotice(from, '⚠ 收到无法解密的消息（${e.code}），会话已重置，请让对方重发。');
-        if (raw['offline'] == true) {
-          // 消费掉，避免一直堆积
-          _channel?.sink.add(jsonEncode({'type': 'ack', 'ids': [raw['id']]}));
-        }
+        _sendAck(raw['id']);
+      } else {
+        _addSystemNotice(from, '⚠ 收到无法解密的消息（${e.code}），请让对方重发。');
+        _sendAck(raw['id']);
       }
     } catch (e) {
       debugPrint('解密异常: $e');
       _addSystemNotice(from, '⚠ 消息解密异常，无法显示。');
-      if (raw['offline'] == true) {
-        _channel?.sink.add(jsonEncode({'type': 'ack', 'ids': [raw['id']]}));
+      _sendAck(raw['id']);
+    }
+  }
+
+  Future<void> _replenishPreKeyIfNeeded() async {
+    if (_disposed || _api == null || _crypto == null) return;
+    try {
+      final before = await _crypto!.identityStore.loadBundleMeta();
+      final after = await _crypto!.generateBundle();
+      if (before == null || before['prekey_id'] != after['prekey_id']) {
+        await _api!.uploadKeys(after);
       }
+    } catch (e) {
+      debugPrint('补充预钥失败: $e');
+    }
+  }
+
+  Future<void> _preparePendingIdentityChange(String peer) async {
+    try {
+      final bundle = await _api!.fetchKeys(peer);
+      final peerIdentity = PublicKey.deserialize(
+        bytes: base64Decode(bundle['identity_pub'] as String),
+      );
+      _pendingIdentityChange[peer] =
+          await _crypto!.safetyNumberWithKey(peer, peerIdentity);
+      notifyListeners();
+    } catch (e) {
+      debugPrint('获取新身份钥失败: $e');
     }
   }
 
@@ -218,13 +449,14 @@ class ChatClient extends ChangeNotifier {
     _conversations.putIfAbsent(peer, () => []).add(
           Message(peer: peer, text: text, outgoing: false, time: DateTime.now()),
         );
-    if (!_contacts.contains(peer)) _contacts.add(peer);
+    _lastPreviews[peer] = text;
+    _bumpContact(peer);
     notifyListeners();
   }
 
   /// 发送文本消息（必要时先建立会话）。
   ///
-  /// 每次发送前都校验对方身份钥；若变化抛 [IdentityChangedException]，不发送。
+  /// 每次发送前按缓存周期校验对方身份钥；若变化抛 [IdentityChangedException]，不发送。
   Future<void> send(String to, String text) {
     final msg = Message(
       peer: to,
@@ -236,8 +468,6 @@ class ChatClient extends ChangeNotifier {
   }
 
   /// 发送图片消息（图片 bytes 将作为加密载荷通过 Signal 会话发送）。
-  ///
-  /// 每次发送前都校验对方身份钥；若变化抛 [IdentityChangedException]，不发送。
   Future<void> sendImage(
     String to,
     Uint8List imageBytes, {
@@ -262,22 +492,51 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _encryptAndSend(String to, String rawPayload, Message localMsg) async {
+    if (!_connected || _channel == null) {
+      throw Exception('当前未连接到服务器，请等待重连后再发');
+    }
     try {
-      // 每次发送前拉取对方公钥包，校验身份钥是否变化
-      final bundle = await _api!.fetchKeys(to);
-      if (!await _crypto!.verifyIdentity(to, bundle)) {
-        throw IdentityChangedException(to, bundle);
+      final hasSess = await _crypto!.hasSession(to);
+      final lastChecked = _lastKeyChecked[to];
+      final needKeyCheck = !hasSess ||
+          lastChecked == null ||
+          DateTime.now().difference(lastChecked) > _keyCheckTtl;
+
+      if (needKeyCheck) {
+        final bundle = await _api!.fetchKeys(to);
+        if (!await _crypto!.verifyIdentity(to, bundle)) {
+          throw IdentityChangedException(to, bundle);
+        }
+        if (!hasSess) {
+          await _crypto!.establishSession(to, bundle);
+        }
+        _lastKeyChecked[to] = DateTime.now();
       }
-      if (!await _crypto!.hasSession(to)) {
-        await _crypto!.establishSession(to, bundle);
-      }
+
       final b64 = await _crypto!.encrypt(to, rawPayload);
-      _channel?.sink.add(jsonEncode({
-        'type': 'message',
-        'to': to,
-        'id': _genId(),
-        'ciphertext': b64,
-      }));
+      final msgId = _genId();
+      final sentCompleter = Completer<void>();
+      _pendingSends[msgId] = sentCompleter;
+
+      try {
+        _channel!.sink.add(jsonEncode({
+          'type': 'message',
+          'to': to,
+          'id': msgId,
+          'ciphertext': b64,
+        }));
+        await sentCompleter.future.timeout(
+          _sendAckTimeout,
+          onTimeout: () {
+            _pendingSends.remove(msgId);
+            throw TimeoutException('服务器未响应，请检查网络');
+          },
+        );
+      } catch (e) {
+        _pendingSends.remove(msgId);
+        rethrow;
+      }
+
       await _add(localMsg, rawForDb: rawPayload);
     } on IdentityChangedException catch (e) {
       // 记下待核对状态，供 UI 弹窗
@@ -291,11 +550,12 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  /// 用户核对安全码后接受新身份钥，返回是否成功（并重发原消息）。
+  /// 用户核对安全码后接受新身份钥并重建会话。
   Future<void> acceptIdentityChange(String peer) async {
     final bundle = await _api!.fetchKeys(peer);
     await _crypto!.acceptIdentityChange(peer, bundle);
     _pendingIdentityChange.remove(peer);
+    _lastKeyChecked[peer] = DateTime.now();
     notifyListeners();
   }
 
@@ -311,9 +571,14 @@ class ChatClient extends ChangeNotifier {
   /// 手动添加联系人（会话列表用）。
   void addContact(String name) {
     if (!_contacts.contains(name)) {
-      _contacts.add(name);
+      _contacts.insert(0, name);
       notifyListeners();
     }
+  }
+
+  void _bumpContact(String peer) {
+    _contacts.remove(peer);
+    _contacts.insert(0, peer);
   }
 
   /// 与 [peer] 的安全码（60 位数字），需已建立会话（有对方身份钥）。
@@ -337,37 +602,112 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _add(Message m, {String? rawForDb}) async {
-    _conversations.putIfAbsent(m.peer, () => []).add(m);
-    if (!_contacts.contains(m.peer)) _contacts.add(m.peer);
-    await _db?.insertMessage(
+    final insertedId = await _db?.insertMessage(
       peer: m.peer,
       outgoing: m.outgoing,
       text: rawForDb ?? m.text,
     );
+    final stored = Message(
+      dbId: insertedId,
+      peer: m.peer,
+      text: m.text,
+      outgoing: m.outgoing,
+      time: m.time,
+      imageBytes: m.imageBytes,
+      imageMime: m.imageMime,
+      imageName: m.imageName,
+    );
+    _conversations.putIfAbsent(m.peer, () => []).add(stored);
+    _lastPreviews[m.peer] = stored.previewText;
+    _bumpContact(m.peer);
     notifyListeners();
   }
 
-  /// 从加密库加载历史消息与会话列表。
-  Future<void> _loadHistory() async {
+  /// 启动时仅加载会话列表与每个联系人的最后一条摘要，避免把全部历史图片一次性读入内存。
+  Future<void> _loadHistorySummary() async {
     final peers = await _db!.getPeers();
     for (final peer in peers) {
-      final stored = await _db!.loadMessages(peer);
       if (!_contacts.contains(peer)) _contacts.add(peer);
-      _conversations[peer] = stored
+      final last = await _db!.loadLastMessage(peer);
+      if (last != null) {
+        final payload = MessagePayload.decode(last.text);
+        _lastPreviews[peer] = payload.isImage ? '[图片]' : payload.text;
+      }
+    }
+  }
+
+  /// 进入聊天页时按需加载最近一页历史消息。
+  Future<void> ensureMessagesLoaded(String peer) async {
+    if (_loadedPeers.contains(peer) || _db == null) return;
+    _loadedPeers.add(peer);
+    final stored = await _db!.loadMessages(peer, limit: _pageSize);
+    _hasMoreHistory[peer] = stored.length >= _pageSize;
+    final loaded = stored
+        .map((m) => Message.fromPayload(
+              dbId: m.id,
+              peer: m.peer,
+              payload: MessagePayload.decode(m.text),
+              outgoing: m.outgoing,
+              time: m.time,
+            ))
+        .toList();
+    // 合并加载前可能刚收到的内存新消息（去重）
+    final existing = _conversations[peer] ?? const <Message>[];
+    final loadedIds = loaded.map((e) => e.dbId).whereType<int>().toSet();
+    final extra = existing
+        .where((m) => m.dbId == null || !loadedIds.contains(m.dbId))
+        .toList();
+    _conversations[peer] = [...loaded, ...extra];
+    notifyListeners();
+  }
+
+  /// 向上翻页加载更早的历史消息，返回是否还有更早消息。
+  Future<bool> loadMoreMessages(String peer) async {
+    if (_db == null) return false;
+    final current = _conversations[peer];
+    if (current == null || current.isEmpty) return false;
+    final oldestId = current.map((m) => m.dbId).whereType<int>().fold<int?>(
+          null,
+          (minId, id) => minId == null || id < minId ? id : minId,
+        );
+    if (oldestId == null) return false;
+
+    final older = await _db!.loadMessages(
+      peer,
+      limit: _pageSize,
+      beforeId: oldestId,
+    );
+    _hasMoreHistory[peer] = older.length >= _pageSize;
+    if (older.isNotEmpty) {
+      final decoded = older
           .map((m) => Message.fromPayload(
+                dbId: m.id,
                 peer: m.peer,
                 payload: MessagePayload.decode(m.text),
                 outgoing: m.outgoing,
                 time: m.time,
               ))
           .toList();
+      _conversations[peer] = [...decoded, ...current];
+      notifyListeners();
     }
+    return _hasMoreHistory[peer] ?? false;
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _heartbeatTimer?.cancel();
+    _reconnectTimer?.cancel();
+    _wsSub?.cancel();
     _channel?.sink.close();
     _db?.close();
+    for (final c in _pendingSends.values) {
+      if (!c.isCompleted) {
+        c.completeError(Exception('客户端已关闭'));
+      }
+    }
+    _pendingSends.clear();
     super.dispose();
   }
 

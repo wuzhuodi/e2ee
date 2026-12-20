@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -13,12 +12,14 @@ import 'package:sqflite_sqlcipher/sqflite.dart' as sqlcipher;
 /// 一条持久化的聊天消息。
 class StoredMessage {
   StoredMessage({
+    this.id,
     required this.peer,
     required this.outgoing,
     required this.text,
     required this.time,
   });
 
+  final int? id;
   final String peer;
   final bool outgoing;
   final String text;
@@ -39,14 +40,18 @@ class ChatDatabase {
   final _ChatDbImpl _impl;
 
   static const _storage = FlutterSecureStorage();
-  static const _dbKeyName = 'db_key';
+  static const _legacyDbKeyName = 'db_key';
+  static String _dbKeyFor(String username) => 'db_key_$username';
 
-  /// 打开（或创建）加密数据库，并初始化表结构。
+  /// 打开（或创建）加密数据库，并初始化表结构与索引。
   static Future<ChatDatabase> open(String username) async {
-    var key = await _storage.read(key: _dbKeyName);
+    final keyName = _dbKeyFor(username);
+    var key = await _storage.read(key: keyName);
     if (key == null) {
-      key = _randomHex(32);
-      await _storage.write(key: _dbKeyName, value: key);
+      // 兼容旧版本共用 db_key，平滑迁移到按用户隔离的密钥名
+      final legacy = await _storage.read(key: _legacyDbKeyName);
+      key = legacy ?? _randomHex(32);
+      await _storage.write(key: keyName, value: key);
     }
 
     if (!kIsWeb && (Platform.isWindows || Platform.isLinux)) {
@@ -68,6 +73,14 @@ class ChatDatabase {
                 timestamp INTEGER NOT NULL
               )
             ''');
+            await db.execute(
+              'CREATE INDEX idx_messages_peer_ts ON messages (peer_id, timestamp, id)',
+            );
+          },
+          onOpen: (db) async {
+            await db.execute(
+              'CREATE INDEX IF NOT EXISTS idx_messages_peer_ts ON messages (peer_id, timestamp, id)',
+            );
           },
         ),
       );
@@ -90,20 +103,35 @@ class ChatDatabase {
             timestamp INTEGER NOT NULL
           )
         ''');
+        await db.execute(
+          'CREATE INDEX idx_messages_peer_ts ON messages (peer_id, timestamp, id)',
+        );
+      },
+      onOpen: (db) async {
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_messages_peer_ts ON messages (peer_id, timestamp, id)',
+        );
       },
     );
     return ChatDatabase._(_SqlCipherImpl(db));
   }
 
-  Future<void> insertMessage({
+  Future<int> insertMessage({
     required String peer,
     required bool outgoing,
     required String text,
   }) =>
       _impl.insertMessage(peer: peer, outgoing: outgoing, text: text);
 
-  Future<List<StoredMessage>> loadMessages(String peer) =>
-      _impl.loadMessages(peer);
+  Future<List<StoredMessage>> loadMessages(
+    String peer, {
+    int limit = 50,
+    int? beforeId,
+  }) =>
+      _impl.loadMessages(peer, limit: limit, beforeId: beforeId);
+
+  Future<StoredMessage?> loadLastMessage(String peer) =>
+      _impl.loadLastMessage(peer);
 
   Future<List<String>> getPeers() => _impl.getPeers();
 
@@ -120,13 +148,19 @@ class ChatDatabase {
 }
 
 abstract class _ChatDbImpl {
-  Future<void> insertMessage({
+  Future<int> insertMessage({
     required String peer,
     required bool outgoing,
     required String text,
   });
 
-  Future<List<StoredMessage>> loadMessages(String peer);
+  Future<List<StoredMessage>> loadMessages(
+    String peer, {
+    int limit = 50,
+    int? beforeId,
+  });
+
+  Future<StoredMessage?> loadLastMessage(String peer);
 
   Future<List<String>> getPeers();
 
@@ -142,12 +176,12 @@ class _SqlCipherImpl implements _ChatDbImpl {
   final sqlcipher.Database _db;
 
   @override
-  Future<void> insertMessage({
+  Future<int> insertMessage({
     required String peer,
     required bool outgoing,
     required String text,
   }) async {
-    await _db.insert('messages', {
+    return _db.insert('messages', {
       'peer_id': peer,
       'direction': outgoing ? 0 : 1,
       'plaintext': text,
@@ -156,21 +190,33 @@ class _SqlCipherImpl implements _ChatDbImpl {
   }
 
   @override
-  Future<List<StoredMessage>> loadMessages(String peer) async {
+  Future<List<StoredMessage>> loadMessages(
+    String peer, {
+    int limit = 50,
+    int? beforeId,
+  }) async {
     final rows = await _db.query(
       'messages',
-      where: 'peer_id = ?',
-      whereArgs: [peer],
-      orderBy: 'timestamp ASC',
+      where: beforeId == null ? 'peer_id = ?' : 'peer_id = ? AND id < ?',
+      whereArgs: beforeId == null ? [peer] : [peer, beforeId],
+      orderBy: 'id DESC',
+      limit: limit,
     );
-    return rows
+    return rows.reversed
         .map((r) => StoredMessage(
+              id: r['id'] as int?,
               peer: r['peer_id'] as String,
               outgoing: (r['direction'] as int) == 0,
               text: r['plaintext'] as String,
               time: DateTime.fromMillisecondsSinceEpoch(r['timestamp'] as int),
             ))
         .toList();
+  }
+
+  @override
+  Future<StoredMessage?> loadLastMessage(String peer) async {
+    final rows = await loadMessages(peer, limit: 1);
+    return rows.isEmpty ? null : rows.last;
   }
 
   @override
@@ -233,12 +279,12 @@ class _FfiImpl implements _ChatDbImpl {
   }
 
   @override
-  Future<void> insertMessage({
+  Future<int> insertMessage({
     required String peer,
     required bool outgoing,
     required String text,
   }) async {
-    await _db.insert('messages', {
+    return _db.insert('messages', {
       'peer_id': peer,
       'direction': outgoing ? 0 : 1,
       'ciphertext': _encrypt(text),
@@ -247,14 +293,19 @@ class _FfiImpl implements _ChatDbImpl {
   }
 
   @override
-  Future<List<StoredMessage>> loadMessages(String peer) async {
+  Future<List<StoredMessage>> loadMessages(
+    String peer, {
+    int limit = 50,
+    int? beforeId,
+  }) async {
     final rows = await _db.query(
       'messages',
-      where: 'peer_id = ?',
-      whereArgs: [peer],
-      orderBy: 'timestamp ASC',
+      where: beforeId == null ? 'peer_id = ?' : 'peer_id = ? AND id < ?',
+      whereArgs: beforeId == null ? [peer] : [peer, beforeId],
+      orderBy: 'id DESC',
+      limit: limit,
     );
-    return rows.map((r) {
+    return rows.reversed.map((r) {
       final ct = r['ciphertext'] as String?;
       String text;
       try {
@@ -264,12 +315,19 @@ class _FfiImpl implements _ChatDbImpl {
         debugPrint('消息解密失败: $e');
       }
       return StoredMessage(
+        id: r['id'] as int?,
         peer: r['peer_id'] as String,
         outgoing: (r['direction'] as int) == 0,
         text: text,
         time: DateTime.fromMillisecondsSinceEpoch(r['timestamp'] as int),
       );
     }).toList();
+  }
+
+  @override
+  Future<StoredMessage?> loadLastMessage(String peer) async {
+    final rows = await loadMessages(peer, limit: 1);
+    return rows.isEmpty ? null : rows.last;
   }
 
   @override

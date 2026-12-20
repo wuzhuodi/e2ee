@@ -80,7 +80,23 @@ class SecIdentityKeyStore implements IdentityKeyStore {
 
   String get _idKey => '$_user/identity';
   String get _regKey => '$_user/reg_id';
+  String get _bundleMetaKey => '$_user/bundle_meta';
   String _remoteKey(ProtocolAddress a) => '$_user/identity_remote/${a.name()}';
+
+  Future<Map<String, dynamic>?> loadBundleMeta() async {
+    final s = await _Secure.get(_bundleMetaKey);
+    if (s == null) return null;
+    try {
+      final decoded = jsonDecode(s);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveBundleMeta(Map<String, dynamic> meta) async {
+    await _Secure.set(_bundleMetaKey, jsonEncode(meta));
+  }
 
   /// 首次生成身份钥后调用。
   Future<void> initIdentity(IdentityKeyPair identity, int regId) async {

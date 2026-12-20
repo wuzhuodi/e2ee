@@ -27,11 +27,28 @@ class _ChatPageState extends State<ChatPage> {
   PreparedImage? _pendingImage;
   bool _preparingImage = false;
   bool _sending = false;
+  bool _loadingMore = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.client.ensureMessagesLoaded(widget.peer);
+  }
 
   @override
   void dispose() {
     _input.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadMore() async {
+    if (_loadingMore) return;
+    setState(() => _loadingMore = true);
+    try {
+      await widget.client.loadMoreMessages(widget.peer);
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
   }
 
   Future<void> _send() async {
@@ -269,9 +286,16 @@ class _ChatPageState extends State<ChatPage> {
     final buf = StringBuffer();
     for (var i = 0; i < s.length; i += 5) {
       if (i > 0) buf.write(' ');
-      buf.write(s.substring(i, i + 5));
+      final end = (i + 5) < s.length ? (i + 5) : s.length;
+      buf.write(s.substring(i, end));
     }
     return buf.toString();
+  }
+
+  String _formatTime(DateTime dt) {
+    final h = dt.hour.toString().padLeft(2, '0');
+    final m = dt.minute.toString().padLeft(2, '0');
+    return '$h:$m';
   }
 
   @override
@@ -289,72 +313,187 @@ class _ChatPageState extends State<ChatPage> {
       ),
       body: Column(
         children: [
+          ListenableBuilder(
+            listenable: widget.client,
+            builder: (context, _) {
+              final hasPendingKey =
+                  widget.client.pendingSafetyNumber(widget.peer) != null;
+              final connected = widget.client.connected;
+              if (connected && !hasPendingKey) return const SizedBox.shrink();
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!connected)
+                    Material(
+                      color: Theme.of(context).colorScheme.errorContainer,
+                      child: InkWell(
+                        onTap: () => widget.client.reconnectNow(),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.cloud_off,
+                                size: 15,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onErrorContainer,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '当前已断线，重连后才能发送消息（点此重试）',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onErrorContainer,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (hasPendingKey)
+                    Material(
+                      color: Colors.orange.withValues(alpha: 0.15),
+                      child: ListTile(
+                        dense: true,
+                        leading: const Icon(
+                          Icons.warning_amber,
+                          color: Colors.orange,
+                        ),
+                        title: const Text('对方安全码已变更，需核对后信任'),
+                        trailing: TextButton(
+                          onPressed: () => _showIdentityChangeDialog(
+                            retrySend: () async {},
+                          ),
+                          child: const Text('核对'),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
           Expanded(
             child: ListenableBuilder(
               listenable: widget.client,
               builder: (context, _) {
                 final msgs = widget.client.messagesOf(widget.peer);
+                final hasMore = widget.client.hasMoreHistory(widget.peer);
+                final totalCount = msgs.length + (hasMore ? 1 : 0);
                 return ListView.builder(
                   reverse: true,
                   padding: const EdgeInsets.all(8),
-                  itemCount: msgs.length,
+                  itemCount: totalCount,
                   itemBuilder: (context, i) {
+                    if (hasMore && i == msgs.length) {
+                      return Center(
+                        child: TextButton(
+                          onPressed: _loadingMore ? null : _loadMore,
+                          child: _loadingMore
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('加载更早消息'),
+                        ),
+                      );
+                    }
                     final m = msgs[msgs.length - 1 - i];
                     return Align(
                       alignment: m.outgoing
                           ? Alignment.centerRight
                           : Alignment.centerLeft,
-                      child: Container(
-                        margin: const EdgeInsets.symmetric(vertical: 4),
-                        constraints: BoxConstraints(
-                          maxWidth: MediaQuery.of(context).size.width * 0.7,
-                        ),
-                        decoration: BoxDecoration(
-                          color: m.isImage
-                              ? Colors.transparent
-                              : m.outgoing
-                                  ? Theme.of(context).colorScheme.primary
-                                  : Theme.of(context)
-                                      .colorScheme
-                                      .surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        padding: m.isImage
-                            ? EdgeInsets.zero
-                            : const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                        child: m.isImage
-                            ? GestureDetector(
-                                onTap: () => _showImagePreview(
-                                  m.imageBytes!,
-                                  name: m.imageName,
-                                  mime: m.imageMime,
-                                ),
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(12),
-                                  child: ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxWidth: 240,
-                                      maxHeight: 300,
-                                    ),
-                                    child: Image.memory(
+                      child: Column(
+                        crossAxisAlignment: m.outgoing
+                            ? CrossAxisAlignment.end
+                            : CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            margin: const EdgeInsets.only(top: 4),
+                            constraints: BoxConstraints(
+                              maxWidth:
+                                  MediaQuery.of(context).size.width * 0.7,
+                            ),
+                            decoration: BoxDecoration(
+                              color: m.isImage
+                                  ? Colors.transparent
+                                  : m.outgoing
+                                      ? Theme.of(context).colorScheme.primary
+                                      : Theme.of(context)
+                                          .colorScheme
+                                          .surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            padding: m.isImage
+                                ? EdgeInsets.zero
+                                : const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
+                            child: m.isImage
+                                ? GestureDetector(
+                                    onTap: () => _showImagePreview(
                                       m.imageBytes!,
-                                      fit: BoxFit.cover,
-                                      gaplessPlayback: true,
+                                      name: m.imageName,
+                                      mime: m.imageMime,
+                                    ),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(12),
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          maxWidth: 240,
+                                          maxHeight: 300,
+                                        ),
+                                        child: Image.memory(
+                                          m.imageBytes!,
+                                          fit: BoxFit.cover,
+                                          gaplessPlayback: true,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                : Text(
+                                    m.text,
+                                    style: TextStyle(
+                                      color: m.outgoing
+                                          ? Theme.of(context)
+                                              .colorScheme
+                                              .onPrimary
+                                          : null,
                                     ),
                                   ),
-                                ),
-                              )
-                            : Text(
-                                m.text,
-                                style: TextStyle(
-                                  color: m.outgoing
-                                      ? Theme.of(context).colorScheme.onPrimary
-                                      : null,
-                                ),
-                              ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.only(
+                              top: 2,
+                              left: 4,
+                              right: 4,
+                              bottom: 2,
+                            ),
+                            child: Text(
+                              _formatTime(m.time),
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelSmall
+                                  ?.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .outline,
+                                  ),
+                            ),
+                          ),
+                        ],
                       ),
                     );
                   },

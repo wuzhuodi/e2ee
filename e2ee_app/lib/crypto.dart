@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -42,6 +43,28 @@ class CryptoSession {
   final SecKyberPreKeyStore kyberPreKeyStore;
 
   final Map<String, SessionCipher> _ciphers = {};
+  final Map<String, Future<void>> _peerLocks = {};
+
+  /// 按联系人串行执行加密/解密/建会话操作，防止并发读写 SessionRecord 破坏棘轮状态。
+  Future<T> _withPeerLock<T>(String peer, Future<T> Function() action) {
+    final prev = _peerLocks[peer] ?? Future<void>.value();
+    final completer = Completer<void>();
+    final next = prev.then((_) => completer.future);
+    _peerLocks[peer] = next;
+
+    return prev.then((_) async {
+      try {
+        return await action();
+      } finally {
+        completer.complete();
+        if (identical(_peerLocks[peer], next)) {
+          _peerLocks.remove(peer);
+        }
+      }
+    });
+  }
+
+  static int _randomKeyId() => 1 + Random.secure().nextInt(0x7FFFFF);
 
   /// 加载已持久化的身份钥，或首次生成。
   static Future<CryptoSession> create(String username) async {
@@ -72,11 +95,59 @@ class CryptoSession {
     );
   }
 
-  /// 生成（或覆盖）预钥并返回可上传的公钥包 JSON。
+  /// 返回当前可上传的公钥包 JSON：
+  /// - 优先复用本地已持久化且未被消费的预钥，避免每次重启覆盖旧私钥导致离线首条消息无法解密；
+  /// - 若一次性预钥已被消费，则仅补充生成新的不重复 ID 预钥，保留签名预钥与 Kyber 预钥。
   Future<Map<String, dynamic>> generateBundle() async {
-    const preKeyId = 1;
-    const signedPreKeyId = 1;
-    const kyberPreKeyId = 1;
+    final existing = await identityStore.loadBundleMeta();
+    if (existing != null) {
+      final preKeyId = existing['prekey_id'] as int?;
+      final signedId = existing['signed_prekey_id'] as int?;
+      final kyberId = existing['kyber_prekey_id'] as int?;
+      final hasSigned =
+          signedId != null && await signedPreKeyStore.containsSignedPreKey(signedId);
+      final hasKyber =
+          kyberId != null && await kyberPreKeyStore.containsKyberPreKey(kyberId);
+
+      if (hasSigned && hasKyber) {
+        if (preKeyId != null && await preKeyStore.containsPreKey(preKeyId)) {
+          return Map<String, dynamic>.from(existing);
+        }
+        // 仅补充新的一次性预钥，不覆盖已有的签名预钥与 Kyber 预钥
+        var newPreKeyId = _randomKeyId();
+        while (await preKeyStore.containsPreKey(newPreKeyId)) {
+          newPreKeyId = _randomKeyId();
+        }
+        final preKeyPrivate = PrivateKey.generate();
+        final preKeyPublic = preKeyPrivate.getPublicKey();
+        await preKeyStore.storePreKey(
+          newPreKeyId,
+          PreKeyRecord(
+            id: newPreKeyId,
+            publicKey: preKeyPublic,
+            privateKey: preKeyPrivate,
+          ),
+        );
+        final updated = Map<String, dynamic>.from(existing)
+          ..['prekey_id'] = newPreKeyId
+          ..['prekey_pub'] = base64Encode(preKeyPublic.serialize());
+        await identityStore.saveBundleMeta(updated);
+        return updated;
+      }
+    }
+
+    var preKeyId = _randomKeyId();
+    while (await preKeyStore.containsPreKey(preKeyId)) {
+      preKeyId = _randomKeyId();
+    }
+    var signedPreKeyId = _randomKeyId();
+    while (await signedPreKeyStore.containsSignedPreKey(signedPreKeyId)) {
+      signedPreKeyId = _randomKeyId();
+    }
+    var kyberPreKeyId = _randomKeyId();
+    while (await kyberPreKeyStore.containsKyberPreKey(kyberPreKeyId)) {
+      kyberPreKeyId = _randomKeyId();
+    }
 
     final preKeyPrivate = PrivateKey.generate();
     final preKeyPublic = preKeyPrivate.getPublicKey();
@@ -113,7 +184,7 @@ class CryptoSession {
       ),
     );
 
-    return {
+    final bundle = {
       'registration_id': registrationId,
       'device_id': 1,
       'identity_pub': base64Encode(identity.publicKey),
@@ -126,6 +197,8 @@ class CryptoSession {
       'kyber_prekey_pub': base64Encode(kyberPublic.serialize()),
       'kyber_prekey_sig': base64Encode(kyberSig),
     };
+    await identityStore.saveBundleMeta(bundle);
+    return bundle;
   }
 
   SessionCipher _cipherFor(String peer) {
@@ -162,21 +235,23 @@ class CryptoSession {
   /// 用对方公钥包建立会话（X3DH/PQXDH）。
   ///
   /// 若对方身份钥与已存的不同，抛 [IdentityChangedException]（此时不写入任何状态）。
-  Future<void> establishSession(String peer, Map<String, dynamic> bundle) async {
-    final pb = _buildBundle(bundle);
-    final builder = SessionBuilder(
-      localAddress: localAddress,
-      sessionStore: sessionStore,
-      identityKeyStore: identityStore,
-    );
-    try {
-      await builder.processPreKeyBundle(ProtocolAddress(name: peer, deviceId: 1), pb);
-    } on LibSignalException catch (e) {
-      if (e.code == LibSignalErrorCode.untrustedIdentity) {
-        throw IdentityChangedException(peer, bundle);
+  Future<void> establishSession(String peer, Map<String, dynamic> bundle) {
+    return _withPeerLock(peer, () async {
+      final pb = _buildBundle(bundle);
+      final builder = SessionBuilder(
+        localAddress: localAddress,
+        sessionStore: sessionStore,
+        identityKeyStore: identityStore,
+      );
+      try {
+        await builder.processPreKeyBundle(ProtocolAddress(name: peer, deviceId: 1), pb);
+      } on LibSignalException catch (e) {
+        if (e.code == LibSignalErrorCode.untrustedIdentity) {
+          throw IdentityChangedException(peer, bundle);
+        }
+        rethrow;
       }
-      rethrow;
-    }
+    });
   }
 
   PreKeyBundle _buildBundle(Map<String, dynamic> bundle) {
@@ -199,22 +274,33 @@ class CryptoSession {
   Future<void> acceptIdentityChange(
     String peer,
     Map<String, dynamic> bundle,
-  ) async {
-    final address = ProtocolAddress(name: peer, deviceId: 1);
-    // 1. 删除旧会话（旧钥的 ratchet 状态已无意义）
-    await sessionStore.deleteSession(address);
-    // 2. 用新公钥覆盖保存身份钥
-    final newIdentity = PublicKey.deserialize(
-      bytes: base64Decode(bundle['identity_pub'] as String),
-    );
-    await identityStore.saveIdentity(address, newIdentity);
-    // 3. 重建会话
-    final builder = SessionBuilder(
-      localAddress: localAddress,
-      sessionStore: sessionStore,
-      identityKeyStore: identityStore,
-    );
-    await builder.processPreKeyBundle(address, _buildBundle(bundle));
+  ) {
+    return _withPeerLock(peer, () async {
+      final address = ProtocolAddress(name: peer, deviceId: 1);
+      // 1. 删除旧会话（旧钥的 ratchet 状态已无意义）
+      await sessionStore.deleteSession(address);
+      _ciphers.remove(peer);
+      // 2. 用新公钥覆盖保存身份钥
+      final newIdentity = PublicKey.deserialize(
+        bytes: base64Decode(bundle['identity_pub'] as String),
+      );
+      await identityStore.saveIdentity(address, newIdentity);
+      // 3. 重建会话
+      final builder = SessionBuilder(
+        localAddress: localAddress,
+        sessionStore: sessionStore,
+        identityKeyStore: identityStore,
+      );
+      await builder.processPreKeyBundle(address, _buildBundle(bundle));
+    });
+  }
+
+  /// 重置与 [peer] 的会话状态（串行执行）。
+  Future<void> resetSession(String peer) {
+    return _withPeerLock(peer, () async {
+      await sessionStore.deleteAllSessions(peer);
+      _ciphers.remove(peer);
+    });
   }
 
   /// 计算与 [peer] 新身份钥的安全码（用于变化时展示给用户核对）。
@@ -231,29 +317,36 @@ class CryptoSession {
   }
 
   /// 加密，返回 base64([消息类型 1 字节][密文])。
-  Future<String> encrypt(String peer, String plaintext) async {
-    final cipher = _cipherFor(peer);
-    final msg = await cipher.encrypt(
-      ProtocolAddress(name: peer, deviceId: 1),
-      Uint8List.fromList(utf8.encode(plaintext)),
-    );
-    final full = Uint8List(msg.ciphertext.length + 1);
-    full[0] = msg.type.value;
-    full.setRange(1, full.length, msg.ciphertext);
-    return base64Encode(full);
+  Future<String> encrypt(String peer, String plaintext) {
+    return _withPeerLock(peer, () async {
+      final cipher = _cipherFor(peer);
+      final msg = await cipher.encrypt(
+        ProtocolAddress(name: peer, deviceId: 1),
+        Uint8List.fromList(utf8.encode(plaintext)),
+      );
+      final full = Uint8List(msg.ciphertext.length + 1);
+      full[0] = msg.type.value;
+      full.setRange(1, full.length, msg.ciphertext);
+      return base64Encode(full);
+    });
   }
 
   /// 解密 base64 编码的密文。
-  Future<String> decrypt(String peer, String encoded) async {
-    final cipher = _cipherFor(peer);
-    final bytes = base64Decode(encoded);
-    final msgType = bytes[0];
-    final ct = Uint8List.fromList(bytes.sublist(1));
-    final cm = CiphertextMessage.fromRaw(messageType: msgType, ciphertext: ct);
-    final plaintext = await cipher.decrypt(
-      ProtocolAddress(name: peer, deviceId: 1),
-      cm,
-    );
-    return utf8.decode(plaintext);
+  Future<String> decrypt(String peer, String encoded) {
+    return _withPeerLock(peer, () async {
+      final cipher = _cipherFor(peer);
+      final bytes = base64Decode(encoded);
+      if (bytes.length < 2) {
+        throw const FormatException('密文长度无效');
+      }
+      final msgType = bytes[0];
+      final ct = Uint8List.fromList(bytes.sublist(1));
+      final cm = CiphertextMessage.fromRaw(messageType: msgType, ciphertext: ct);
+      final plaintext = await cipher.decrypt(
+        ProtocolAddress(name: peer, deviceId: 1),
+        cm,
+      );
+      return utf8.decode(plaintext);
+    });
   }
 }

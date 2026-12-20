@@ -33,9 +33,9 @@ class SettingsPage extends StatelessWidget {
           ListTile(
             leading: const Icon(Icons.logout, color: Colors.red),
             title: const Text('登出', style: TextStyle(color: Colors.red)),
-            onTap: () {
-              ChatClient.clearSavedSession();
-              client.dispose();
+            onTap: () async {
+              await client.logout();
+              if (!context.mounted) return;
               Navigator.pushAndRemoveUntil(
                 context,
                 MaterialPageRoute(builder: (_) => const LoginPage()),

@@ -1,6 +1,7 @@
 """FastAPI 应用：登录、令牌验证、公钥包、WebSocket 消息通道。"""
 import asyncio
 import base64
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -133,6 +134,16 @@ def me(user: dict = Depends(get_current_user)) -> dict:
     return {"username": user["username"]}
 
 
+@app.post("/api/logout")
+def logout(authorization: str | None = Header(default=None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="缺少令牌")
+    token_hash = security.hash_token(authorization[len("Bearer "):])
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+    return {"status": "ok"}
+
+
 # ---------- 公钥包 ----------
 
 class KeyBundleUpload(BaseModel):
@@ -222,10 +233,44 @@ def get_keys(username: str, user: dict = Depends(get_current_user)) -> dict:
 
 # ---------- WebSocket ----------
 
+_WS_AUTH_TIMEOUT_SECONDS = 5.0
+
+
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket, token: str = Query(default="")):
+    # 1. 优先从 Authorization Header 获取令牌，其次兼容 query ?token=
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[len("Bearer "):]
+
+    accepted = False
+    if not token:
+        # 2. 首帧鉴权：避免令牌出现在 URL 日志中
+        await websocket.accept()
+        accepted = True
+        try:
+            raw = await asyncio.wait_for(
+                websocket.receive_text(),
+                timeout=_WS_AUTH_TIMEOUT_SECONDS,
+            )
+            data = json.loads(raw)
+        except Exception:
+            await websocket.close(code=4401)
+            return
+        if not isinstance(data, dict) or data.get("type") != "auth":
+            await websocket.close(code=4401)
+            return
+        token = str(data.get("token") or "")
+
     user = _validate_token(token)
     if user is None:
         await websocket.close(code=4401)
         return
-    await messaging.handle_ws(websocket, user["user_id"], user["username"])
+
+    await messaging.handle_ws(
+        websocket,
+        user["user_id"],
+        user["username"],
+        already_accepted=accepted,
+    )
