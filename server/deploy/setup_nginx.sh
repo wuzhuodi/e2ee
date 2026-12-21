@@ -35,8 +35,9 @@ server {
 
 # HTTPS + WebSocket 反代到 FastAPI
 server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
     server_name wuzhuodi.dpdns.org;
 
     ssl_certificate     /etc/nginx/ssl/chat.crt;
@@ -45,6 +46,7 @@ server {
 
     # REST API
     location /api/ {
+        client_max_body_size 55m;
         proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
