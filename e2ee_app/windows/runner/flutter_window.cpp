@@ -1,13 +1,83 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+
+namespace {
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kWmTrayIcon = WM_APP + 1;
+constexpr UINT kIdmTrayShow = 1001;
+constexpr UINT kIdmTrayExit = 1002;
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
 FlutterWindow::~FlutterWindow() {}
+
+void FlutterWindow::InitTrayIcon() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  tray_icon_ = {};
+  tray_icon_.cbSize = sizeof(NOTIFYICONDATAW);
+  tray_icon_.hWnd = hwnd;
+  tray_icon_.uID = kTrayIconId;
+  tray_icon_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  tray_icon_.uCallbackMessage = kWmTrayIcon;
+  tray_icon_.hIcon =
+      LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
+  // Tooltip: E2EE Chat (Unicode escapes keep source pure ASCII for MSVC).
+  wcsncpy_s(tray_icon_.szTip, L"\u7aef\u5230\u7aef\u52a0\u5bc6\u804a\u5929",
+            _TRUNCATE);
+  tray_icon_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) == TRUE;
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (tray_icon_added_) {
+    Shell_NotifyIconW(NIM_DELETE, &tray_icon_);
+    tray_icon_added_ = false;
+  }
+}
+
+void FlutterWindow::RestoreFromTray(HWND hwnd) {
+  if (!hwnd) return;
+  if (IsIconic(hwnd)) {
+    ShowWindow(hwnd, SW_RESTORE);
+  }
+  ShowWindow(hwnd, SW_SHOW);
+  SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayMenu(HWND hwnd) {
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  // Menu items: Show main window / Exit (Unicode escapes for MSVC CP936/EN).
+  AppendMenuW(menu, MF_STRING, kIdmTrayShow, L"\u663e\u793a\u4e3b\u7a97\u53e3");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kIdmTrayExit, L"\u9000\u51fa\u7a0b\u5e8f");
+  SetMenuDefaultItem(menu, kIdmTrayShow, FALSE);
+
+  POINT pt;
+  GetCursorPos(&pt);
+  SetForegroundWindow(hwnd);
+  UINT cmd = TrackPopupMenu(menu,
+                            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                            pt.x, pt.y, 0, hwnd, nullptr);
+  PostMessage(hwnd, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+
+  if (cmd == kIdmTrayShow) {
+    RestoreFromTray(hwnd);
+  } else if (cmd == kIdmTrayExit) {
+    allow_exit_ = true;
+    RemoveTrayIcon();
+    DestroyWindow(hwnd);
+  }
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -27,6 +97,26 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.example.e2ee_app/window",
+          &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "showWindow") {
+          RestoreFromTray(GetHandle());
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
+
+  taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+  InitTrayIcon();
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,6 +130,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  RemoveTrayIcon();
+  window_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -51,6 +143,38 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Handle TaskbarCreated (e.g. after explorer.exe restarts).
+  if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
+    InitTrayIcon();
+    return 0;
+  }
+
+  // Intercept window close button: minimize to system tray instead of exiting.
+  if (message == WM_CLOSE && !allow_exit_) {
+    ShowWindow(hwnd, SW_HIDE);
+    return 0;
+  }
+
+  // Allow Windows logoff/shutdown to exit cleanly.
+  if (message == WM_QUERYENDSESSION || message == WM_ENDSESSION) {
+    allow_exit_ = true;
+    RemoveTrayIcon();
+  }
+
+  if (message == kWmTrayIcon) {
+    switch (LOWORD(lparam)) {
+      case WM_LBUTTONUP:
+      case WM_LBUTTONDBLCLK:
+        RestoreFromTray(hwnd);
+        return 0;
+      case WM_RBUTTONUP:
+      case WM_CONTEXTMENU:
+        ShowTrayMenu(hwnd);
+        return 0;
+    }
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

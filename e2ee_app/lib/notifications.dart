@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 /// 跨平台（Android / iOS / Windows）本地消息通知服务。
@@ -8,6 +9,8 @@ class NotificationService {
   NotificationService._();
 
   static final NotificationService instance = NotificationService._();
+  static const MethodChannel _windowChannel =
+      MethodChannel('com.example.e2ee_app/window');
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
@@ -45,7 +48,14 @@ class NotificationService {
         macOS: darwinSettings,
         windows: windowsSettings,
       );
-      await _plugin.initialize(settings: settings);
+      await _plugin.initialize(
+        settings: settings,
+        onDidReceiveNotificationResponse: (_) {
+          if (!kIsWeb && Platform.isWindows) {
+            _windowChannel.invokeMethod<void>('showWindow').catchError((_) {});
+          }
+        },
+      );
 
       if (Platform.isAndroid) {
         final androidImpl = _plugin.resolvePlatformSpecificImplementation<
