@@ -50,6 +50,9 @@ dependencies:
   path_provider: ^2.1.0
   video_player: ^2.9.2
   file_picker: ^13.6.3
+  cryptography: ^2.9.0
+  local_auth: ^3.0.4
+  flutter_local_notifications: ^23.2.0
 
 dev_dependencies:
   flutter_test:

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../api.dart';
 import '../chat_client.dart';
 import 'home_page.dart';
+import 'unlock_page.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -24,18 +26,64 @@ class _LoginPageState extends State<LoginPage> {
     _tryRestore();
   }
 
-  /// 尝试用保存的登录状态自动登录。
+  /// 冷启动检查已保存的登录态：始终先进入本地保险库解锁页（绝不在未解锁前读取数据库或私钥）。
   Future<void> _tryRestore() async {
-    final client = await ChatClient.tryRestore();
+    final saved = await ChatClient.readSavedSession();
     if (!mounted) return;
-    if (client != null) {
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(builder: (_) => HomePage(client: client)),
-      );
+    if (saved != null) {
+      _goToUnlock(saved, allowOffline: true);
     } else {
       setState(() => _restoring = false);
     }
+  }
+
+  void _goToUnlock(SavedSessionInfo sessionInfo, {required bool allowOffline}) {
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(
+        builder: (_) => UnlockPage(
+          username: sessionInfo.username,
+          onUnlocked: (vaultSession) async {
+            try {
+              final client = await ChatClient.openUnlocked(
+                base: sessionInfo.base,
+                username: sessionInfo.username,
+                token: sessionInfo.token,
+                vaultSession: vaultSession,
+                allowOffline: allowOffline,
+              );
+              if (!mounted) {
+                client.dispose();
+                return;
+              }
+              Navigator.pushReplacement(
+                context,
+                MaterialPageRoute(builder: (_) => HomePage(client: client)),
+              );
+            } on ApiException catch (e) {
+              if (e.isUnauthorized) {
+                await ChatClient.clearSavedSession();
+                if (!mounted) return;
+                Navigator.pushReplacement(
+                  context,
+                  MaterialPageRoute(builder: (_) => const LoginPage()),
+                );
+                return;
+              }
+              rethrow;
+            }
+          },
+          onSwitchAccount: () async {
+            await ChatClient.clearSavedSession();
+            if (!mounted) return;
+            Navigator.pushReplacement(
+              context,
+              MaterialPageRoute(builder: (_) => const LoginPage()),
+            );
+          },
+        ),
+      ),
+    );
   }
 
   @override
@@ -52,13 +100,13 @@ class _LoginPageState extends State<LoginPage> {
       _error = null;
     });
     try {
-      final client = ChatClient(_server.text.trim(), _username.text.trim());
-      await client.login(_password.text);
-      if (!mounted) return;
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(builder: (_) => HomePage(client: client)),
+      final saved = await ChatClient.authenticateAndSave(
+        _server.text.trim(),
+        _username.text.trim(),
+        _password.text,
       );
+      if (!mounted) return;
+      _goToUnlock(saved, allowOffline: false);
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = e.toString());

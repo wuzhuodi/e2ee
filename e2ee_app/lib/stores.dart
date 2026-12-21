@@ -1,25 +1,129 @@
 import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
 
-/// 基于 flutter_secure_storage 的加密持久化 store。
-///
-/// 所有密钥材料（身份钥、会话状态、预钥）都存入平台安全存储：
-/// - Android：Keystore 加密（RSA OAEP 包裹 AES-GCM）
-/// - iOS：Keychain
-///
-/// ⚠ 注意：secure_storage 不提供跨条目的原子性，也无法枚举时保证顺序，
-/// 这里满足「密钥加密存储」的目标；生产级还需在调用点做 per-address 加解密串行化
-/// （见 store 接口文档的 durability 要求）。
+/// Signal 密钥存储层应用级加密钥匙环：仅在 Vault 解锁期间驻留内存，锁定时清零。
+class SignalStoreKeyRing {
+  SignalStoreKeyRing._();
+
+  static Uint8List? _keyBytes;
+  static Aes256GcmSiv? _cipher;
+
+  static bool get isUnlocked => _cipher != null;
+
+  /// 安装从内存态 DEK 派生的 signal_subkey。
+  static void setKey(Uint8List signalSubkey) {
+    clearKey();
+    final copy = Uint8List.fromList(signalSubkey);
+    _keyBytes = copy;
+    _cipher = Aes256GcmSiv(key: copy);
+  }
+
+  /// 锁定并显式清零内存中的 signal_subkey。
+  static void clearKey() {
+    final k = _keyBytes;
+    if (k != null) {
+      k.fillRange(0, k.length, 0);
+    }
+    _keyBytes = null;
+    _cipher = null;
+  }
+
+  static Aes256GcmSiv _requireCipher() {
+    final c = _cipher;
+    if (c == null) {
+      throw StateError('本地保险库未解锁，拒绝访问 Signal 密钥材料');
+    }
+    return c;
+  }
+
+  static const String _prefix = 'enc1:';
+
+  static String encryptValue(String plaintext) {
+    final cipher = _requireCipher();
+    final r = Random.secure();
+    final nonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
+    final ct = cipher.encrypt(
+      plaintext: Uint8List.fromList(utf8.encode(plaintext)),
+      nonce: nonce,
+      associatedData: Uint8List(0),
+    );
+    final out = Uint8List(12 + ct.length)
+      ..setRange(0, 12, nonce)
+      ..setRange(12, 12 + ct.length, ct);
+    return '$_prefix${base64Encode(out)}';
+  }
+
+  static String decryptValue(String stored) {
+    final cipher = _requireCipher();
+    if (!stored.startsWith(_prefix)) {
+      return stored; // 旧版未加应用层密文前缀的兼容数据
+    }
+    final raw = base64Decode(stored.substring(_prefix.length));
+    final nonce = Uint8List.fromList(raw.sublist(0, 12));
+    final ct = Uint8List.fromList(raw.sublist(12));
+    final pt = cipher.decrypt(
+      ciphertext: ct,
+      nonce: nonce,
+      associatedData: Uint8List(0),
+    );
+    return utf8.decode(pt);
+  }
+
+  static bool isEncryptedValue(String stored) => stored.startsWith(_prefix);
+}
+
+/// 基于 flutter_secure_storage + 应用层 Aes256GcmSiv(signal_subkey) 的双层加密 store。
 class _Secure {
   static const _storage = FlutterSecureStorage();
-  static Future<String?> get(String key) => _storage.read(key: key);
-  static Future<void> set(String key, String value) =>
-      _storage.write(key: key, value: value);
+
+  static Future<String?> get(String key) async {
+    SignalStoreKeyRing._requireCipher();
+    final raw = await _storage.read(key: key);
+    if (raw == null) return null;
+    if (SignalStoreKeyRing.isEncryptedValue(raw)) {
+      return SignalStoreKeyRing.decryptValue(raw);
+    }
+    // 兼容旧版未加密条目：就地重新加密覆写
+    await _storage.write(key: key, value: SignalStoreKeyRing.encryptValue(raw));
+    return raw;
+  }
+
+  static Future<void> set(String key, String value) async {
+    final encrypted = SignalStoreKeyRing.encryptValue(value);
+    await _storage.write(key: key, value: encrypted);
+  }
+
   static Future<void> remove(String key) => _storage.delete(key: key);
+
   static Future<bool> contains(String key) => _storage.containsKey(key: key);
-  static Future<Map<String, String>> readAll() => _storage.readAll();
+
+  static Future<Map<String, String>> readAllRaw() => _storage.readAll();
+}
+
+/// 批量将指定用户所有旧版未加密的 Signal 条目就地加密覆写。
+Future<void> migrateUserSignalKeys(String username) async {
+  SignalStoreKeyRing._requireCipher();
+  final all = await _Secure.readAllRaw();
+  final prefix = '$username/';
+  for (final entry in all.entries) {
+    if (!entry.key.startsWith(prefix)) continue;
+    if (!SignalStoreKeyRing.isEncryptedValue(entry.value)) {
+      await _Secure.set(entry.key, entry.value);
+    }
+  }
+}
+
+/// 物理删除指定用户在 FlutterSecureStorage 中的全部 Signal 密钥材料。
+Future<void> wipeUserKeys(String username) async {
+  final all = await _Secure.readAllRaw();
+  final prefix = '$username/';
+  for (final k in all.keys.where((k) => k.startsWith(prefix)).toList()) {
+    await _Secure.remove(k);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -53,7 +157,7 @@ class SecSessionStore implements SessionStore {
 
   @override
   Future<void> deleteAllSessions(String name) async {
-    final all = await _Secure.readAll();
+    final all = await _Secure.readAllRaw();
     final prefix = '$_user/session/$name:';
     for (final k in all.keys.where((k) => k.startsWith(prefix)).toList()) {
       await _Secure.remove(k);
@@ -62,7 +166,7 @@ class SecSessionStore implements SessionStore {
 
   @override
   Future<List<int>> getSubDeviceSessions(String name) async {
-    final all = await _Secure.readAll();
+    final all = await _Secure.readAllRaw();
     final prefix = '$_user/session/$name:';
     return all.keys
         .where((k) => k.startsWith(prefix))
@@ -184,7 +288,7 @@ class SecPreKeyStore implements PreKeyStore {
 
   @override
   Future<List<int>> getAllPreKeyIds() async {
-    final all = await _Secure.readAll();
+    final all = await _Secure.readAllRaw();
     final prefix = '$_user/prekey/';
     return all.keys
         .where((k) => k.startsWith(prefix))
@@ -226,7 +330,7 @@ class SecSignedPreKeyStore implements SignedPreKeyStore {
 
   @override
   Future<List<int>> getAllSignedPreKeyIds() async {
-    final all = await _Secure.readAll();
+    final all = await _Secure.readAllRaw();
     final prefix = '$_user/signed_prekey/';
     return all.keys
         .where((k) => k.startsWith(prefix))
@@ -282,7 +386,7 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
 
   @override
   Future<List<int>> getAllKyberPreKeyIds() async {
-    final all = await _Secure.readAll();
+    final all = await _Secure.readAllRaw();
     final prefix = '$_user/kyber/';
     return all.keys
         .where((k) => k.startsWith(prefix))

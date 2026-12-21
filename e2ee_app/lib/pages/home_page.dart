@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import '../chat_client.dart';
 import 'chat_page.dart';
+import 'login_page.dart';
 import 'settings_page.dart';
+import 'unlock_page.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key, required this.client});
@@ -13,7 +15,30 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      widget.client.onAppPaused();
+    } else if (state == AppLifecycleState.resumed) {
+      widget.client.onAppResumed();
+    }
+  }
+
   Future<void> _showCreateMenu() async {
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -156,6 +181,26 @@ class _HomePageState extends State<HomePage> {
     return ListenableBuilder(
       listenable: widget.client,
       builder: (context, _) {
+        if (widget.client.isLocked) {
+          return UnlockPage(
+            username: widget.client.username,
+            title: '应用已锁定',
+            onUnlocked: (session) => widget.client.unlockWithSession(session),
+            onSwitchAccount: () async {
+              final client = widget.client;
+              await client.logout();
+              if (!context.mounted) return;
+              Navigator.of(context).pushAndRemoveUntil(
+                MaterialPageRoute(builder: (_) => const LoginPage()),
+                (route) => false,
+              );
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                client.dispose();
+              });
+            },
+          );
+        }
+
         final contacts = widget.client.contacts;
         final connected = widget.client.connected;
         final reconnecting = widget.client.reconnecting;
@@ -175,6 +220,11 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
             actions: [
+              IconButton(
+                icon: const Icon(Icons.lock_outline),
+                tooltip: '立即锁定',
+                onPressed: () => widget.client.lock(),
+              ),
               IconButton(
                 icon: const Icon(Icons.refresh),
                 tooltip: connected ? '刷新群组' : '重新连接',
@@ -214,7 +264,8 @@ class _HomePageState extends State<HomePage> {
                           Icon(
                             Icons.cloud_off,
                             size: 16,
-                            color: Theme.of(context).colorScheme.onErrorContainer,
+                            color:
+                                Theme.of(context).colorScheme.onErrorContainer,
                           ),
                           const SizedBox(width: 8),
                           Expanded(
@@ -225,7 +276,9 @@ class _HomePageState extends State<HomePage> {
                                       ? '连接已断开，正在重连（点此重试）'
                                       : '未连接到服务器（点此重试）',
                               style: TextStyle(
-                                color: Theme.of(context).colorScheme.onErrorContainer,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onErrorContainer,
                                 fontSize: 13,
                               ),
                             ),

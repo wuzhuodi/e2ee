@@ -12,6 +12,22 @@ import 'attachment_crypto.dart';
 import 'crypto.dart';
 import 'db.dart';
 import 'message_payload.dart';
+import 'notifications.dart';
+import 'stores.dart';
+import 'vault.dart';
+
+/// 已持久化的服务端登录凭据（不含本地解密密钥，冷启动先据此进入解锁页）。
+class SavedSessionInfo {
+  const SavedSessionInfo({
+    required this.base,
+    required this.username,
+    required this.token,
+  });
+
+  final String base;
+  final String username;
+  final String token;
+}
 
 /// 一条聊天消息（支持纯文本、图片、视频、文件，以及群聊发送者信息）。
 class Message {
@@ -102,6 +118,7 @@ class ChatClient extends ChangeNotifier {
 
   static const Duration _heartbeatInterval = Duration(seconds: 25);
   static const Duration _heartbeatTimeout = Duration(seconds: 60);
+  static const Duration _resumeProbeTimeout = Duration(seconds: 3);
   static const Duration _sendAckTimeout = Duration(seconds: 10);
   static const Duration _keyCheckTtl = Duration(seconds: 60);
   static const int _pageSize = 50;
@@ -111,12 +128,19 @@ class ChatClient extends ChangeNotifier {
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _wsSub;
   ChatDatabase? _db;
+  VaultSession? _vaultSession;
+  VaultPrefs _prefs = const VaultPrefs();
 
   Timer? _heartbeatTimer;
   Timer? _reconnectTimer;
+  Timer? _resumeProbeTimer;
+  Timer? _autoLockTimer;
   DateTime? _lastPongAt;
+  DateTime? _pausedAt;
+  Completer<void>? _authOkCompleter;
   int _reconnectAttempt = 0;
   bool _disposed = false;
+  bool _isLocked = false;
   bool _reconnecting = false;
   bool _kickedByOtherDevice = false;
   bool _keysUploaded = false;
@@ -148,6 +172,8 @@ class ChatClient extends ChangeNotifier {
   bool get connected => _connected;
   bool get reconnecting => _reconnecting;
   bool get kickedByOtherDevice => _kickedByOtherDevice;
+  bool get isLocked => _isLocked;
+  VaultPrefs get prefs => _prefs;
   String? get error => _error;
   List<String> get contacts => List.unmodifiable(_contacts);
   List<Message> messagesOf(String peer) => _conversations[peer] ?? const [];
@@ -177,49 +203,79 @@ class ChatClient extends ChangeNotifier {
     return _lastPreviews[peer] ?? '';
   }
 
-  /// 登录：验证 -> 保存登录状态 -> 初始化。
-  Future<void> login(String password) async {
-    try {
-      final api = await Api.login(base, username, password);
-      await _storage.write(key: _tokenKey, value: api.token);
-      await _storage.write(key: _userKey, value: username);
-      await _storage.write(key: _baseKey, value: base);
-      await _setup(api, allowOffline: false);
-    } catch (e) {
-      _error = e.toString();
-      notifyListeners();
-      rethrow;
-    }
-  }
-
-  /// 尝试用保存的登录状态自动登录；无有效会话或令牌失效（401）返回 null，
-  /// 临时断网时允许离线进入并后台自动重连。
-  static Future<ChatClient?> tryRestore() async {
+  /// 读取本地保存的服务端会话（不打开加密库，冷启动先引导解锁）。
+  static Future<SavedSessionInfo?> readSavedSession() async {
     final token = await _storage.read(key: _tokenKey);
     final username = await _storage.read(key: _userKey);
     final base = await _storage.read(key: _baseKey);
     if (token == null || username == null || base == null) return null;
+    return SavedSessionInfo(base: base, username: username, token: token);
+  }
+
+  /// 仅向服务端认证并保存 token，随后由上层引导创建/解锁本地保险库。
+  static Future<SavedSessionInfo> authenticateAndSave(
+    String base,
+    String username,
+    String password,
+  ) async {
+    final api = await Api.login(base, username, password);
+    await _storage.write(key: _tokenKey, value: api.token);
+    await _storage.write(key: _userKey, value: username);
+    await _storage.write(key: _baseKey, value: base);
+    return SavedSessionInfo(base: base, username: username, token: api.token);
+  }
+
+  /// 使用已解锁的 [VaultSession] 初始化并打开完整客户端。
+  static Future<ChatClient> openUnlocked({
+    required String base,
+    required String username,
+    required String token,
+    required VaultSession vaultSession,
+    bool allowOffline = true,
+  }) async {
     final client = ChatClient(base, username);
     try {
-      await client._setup(Api(base, token), allowOffline: true);
+      await client._setupUnlocked(
+        Api(base, token),
+        vaultSession,
+        allowOffline: allowOffline,
+      );
       return client;
     } on ApiException catch (e) {
       if (e.isUnauthorized) {
         await clearSavedSession();
       }
+      await client.lock();
       client.dispose();
-      return null;
+      rethrow;
     } catch (_) {
+      await client.lock();
       client.dispose();
-      return null;
+      rethrow;
     }
   }
 
-  /// 用已获得的 token 完成初始化（密钥、公钥、数据库、WebSocket）。
-  Future<void> _setup(Api api, {required bool allowOffline}) async {
+  Future<void> _setupUnlocked(
+    Api api,
+    VaultSession vaultSession, {
+    required bool allowOffline,
+  }) async {
     _api = api;
+    _vaultSession = vaultSession;
+    _isLocked = false;
+    SignalStoreKeyRing.setKey(vaultSession.signalSubkey);
+    await migrateUserSignalKeys(username);
+
+    _prefs = await VaultManager.instance.loadPrefs(username);
+    NotificationService.instance.enabled = _prefs.notificationsEnabled;
+    unawaited(NotificationService.instance.init());
+
     _crypto = await CryptoSession.create(username);
-    _db = await ChatDatabase.open(username);
+    _db = await ChatDatabase.open(
+      username,
+      dbSubkey: vaultSession.dbSubkey,
+      dbSubkeyHex: vaultSession.dbSubkeyHex,
+    );
     await _loadHistorySummary();
     try {
       await _syncKeys();
@@ -235,22 +291,25 @@ class ChatClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _syncKeys() async {
-    final bundle = await _crypto!.generateBundle();
-    await _api!.uploadKeys(bundle);
-    _keysUploaded = true;
+  /// 更新本地安全锁与通知偏好。
+  Future<void> updatePrefs(VaultPrefs next) async {
+    _prefs = next;
+    NotificationService.instance.enabled = next.notificationsEnabled;
+    await VaultManager.instance.savePrefs(username, next);
+    notifyListeners();
   }
 
-  /// 登出：后台通知服务端吊销令牌 + 立即清理本地登录态与连接（不阻塞 UI）。
-  Future<void> logout() async {
-    final api = _api;
-    if (api != null) {
-      unawaited(api.logout());
-    }
+  /// 锁定客户端：停止定时器、断开 WebSocket、关闭数据库连接、擦除内存密钥。
+  Future<void> lock() async {
+    if (_isLocked && _vaultSession == null && _db == null) return;
+    _isLocked = true;
     _heartbeatTimer?.cancel();
     _reconnectTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _autoLockTimer?.cancel();
     _connected = false;
     _reconnecting = false;
+
     final sub = _wsSub;
     _wsSub = null;
     if (sub != null) {
@@ -261,13 +320,137 @@ class ChatClient extends ChangeNotifier {
     if (ch != null) {
       unawaited(ch.sink.close().catchError((_) {}));
     }
+    for (final c in _pendingSends.values) {
+      if (!c.isCompleted) {
+        c.completeError(Exception('应用已锁定'));
+      }
+    }
+    _pendingSends.clear();
+
     final db = _db;
     _db = null;
     if (db != null) {
       try {
-        await db.close().timeout(const Duration(seconds: 2));
+        await db.lock().timeout(const Duration(seconds: 2));
       } catch (_) {}
     }
+
+    _crypto = null;
+    _conversations.clear();
+    _loadedPeers.clear();
+    _hasMoreHistory.clear();
+    _attachmentCache.clear();
+    _lastKeyChecked.clear();
+
+    SignalStoreKeyRing.clearKey();
+    _vaultSession?.lock();
+    _vaultSession = null;
+    notifyListeners();
+  }
+
+  /// 从锁定态使用新解包出的 [VaultSession] 恢复运行。
+  Future<void> unlockWithSession(VaultSession session) async {
+    if (_disposed || _api == null) return;
+    await _setupUnlocked(_api!, session, allowOffline: true);
+  }
+
+  /// App 进入后台/失焦时调用：标记后台态并按自动锁定超时调度锁屏。
+  void onAppPaused() {
+    if (_disposed) return;
+    NotificationService.instance.isAppForeground = false;
+    _pausedAt = DateTime.now();
+    _autoLockTimer?.cancel();
+    if (_isLocked) return;
+    final secs = _prefs.autoLockSeconds;
+    if (secs == 0) {
+      unawaited(lock());
+    } else if (secs > 0) {
+      _autoLockTimer = Timer(Duration(seconds: secs), () {
+        if (!_disposed && !_isLocked && !NotificationService.instance.isAppForeground) {
+          unawaited(lock());
+        }
+      });
+    }
+  }
+
+  /// App 回到前台时调用：
+  /// 1. 若离开时长超过自动锁定超时，立即锁定；
+  /// 2. 否则自动检测网络状态：未连接立即重连；看似已连接则发 ping 探活，3 秒无响应视为半开死连接并立即重连。
+  Future<void> onAppResumed() async {
+    if (_disposed) return;
+    NotificationService.instance.isAppForeground = true;
+    _autoLockTimer?.cancel();
+
+    final pausedAt = _pausedAt;
+    _pausedAt = null;
+    if (!_isLocked && pausedAt != null && _prefs.autoLockSeconds >= 0) {
+      final elapsed = DateTime.now().difference(pausedAt).inSeconds;
+      if (elapsed >= _prefs.autoLockSeconds) {
+        await lock();
+        return;
+      }
+    }
+
+    if (_isLocked || _kickedByOtherDevice) return;
+
+    if (!_connected || _channel == null) {
+      await reconnectNow();
+      return;
+    }
+
+    // 切后台后移动系统常遗留半开 TCP 连接：立刻发送 ping 探活，3 秒内未回 pong 则强制重连
+    final activeCh = _channel;
+    final probeSentAt = DateTime.now();
+    _resumeProbeTimer?.cancel();
+    try {
+      activeCh?.sink.add(jsonEncode({'type': 'ping'}));
+    } catch (_) {
+      if (activeCh != null) _handleDisconnect(activeCh);
+      return;
+    }
+    _resumeProbeTimer = Timer(_resumeProbeTimeout, () {
+      if (_disposed || _isLocked || _kickedByOtherDevice) return;
+      if (!identical(_channel, activeCh)) return;
+      final last = _lastPongAt;
+      if (last == null || last.isBefore(probeSentAt)) {
+        debugPrint('切回前台探活超时，判定为半开连接并自动重连');
+        _reconnectAttempt = 0;
+        _handleDisconnect(activeCh!);
+      }
+    });
+  }
+
+  Future<void> _syncKeys() async {
+    if (_isLocked || _crypto == null || _api == null) return;
+    final bundle = await _crypto!.generateBundle();
+    await _api!.uploadKeys(bundle);
+    _keysUploaded = true;
+  }
+
+  /// 登出：仅吊销服务端令牌、清理登录态并锁定擦除内存密钥；保留加密后的本地记录与密钥。
+  Future<void> logout() async {
+    final api = _api;
+    if (api != null) {
+      unawaited(api.logout());
+    }
+    await lock();
+    try {
+      await clearSavedSession();
+    } catch (e) {
+      debugPrint('清理登录态失败: $e');
+    }
+  }
+
+  /// 危险操作：彻底物理删除该用户的本地聊天数据库、保险库元数据、快捷解锁槽和全部 Signal 密钥。
+  Future<void> wipeLocalData() async {
+    final api = _api;
+    if (api != null) {
+      unawaited(api.logout());
+    }
+    await lock();
+    await ChatDatabase.deleteDatabaseFiles(username);
+    await VaultManager.instance.wipeVault(username);
+    await wipeUserKeys(username);
     try {
       await clearSavedSession();
     } catch (e) {
@@ -282,21 +465,46 @@ class ChatClient extends ChangeNotifier {
     await _storage.delete(key: _baseKey);
   }
 
-  /// 立即触发重连（UI 手动重试或重新接管用）。
+  /// 立即触发重连（UI 手动重试、切回前台恢复或重新接管用）。
   Future<void> reconnectNow() async {
-    if (_disposed || _connected) return;
+    if (_disposed || _isLocked || _connected) return;
     _reconnectTimer?.cancel();
+    _resumeProbeTimer?.cancel();
     _reconnectAttempt = 0;
     _kickedByOtherDevice = false;
+    _reconnecting = true;
     _error = null;
     notifyListeners();
     await _connectWs();
   }
 
+  /// 发送前若未连接（且非被踢/锁定），自动尝试重连并短暂等待 auth_ok。
+  Future<void> _ensureConnected() async {
+    if (_isLocked) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    if (_connected && _channel != null) return;
+    if (_kickedByOtherDevice) {
+      throw Exception('该账号已在其他设备登录，请先点击顶部横幅重新接管');
+    }
+    final waiter = Completer<void>();
+    _authOkCompleter = waiter;
+    await reconnectNow();
+    if (_connected && _channel != null) return;
+    try {
+      await waiter.future.timeout(const Duration(seconds: 5));
+    } catch (_) {
+      if (!_connected || _channel == null) {
+        throw Exception('当前未连接到服务器，自动重连未成功，请检查网络后重试');
+      }
+    }
+  }
+
   Future<void> _connectWs() async {
-    if (_disposed || _api == null) return;
+    if (_disposed || _isLocked || _api == null) return;
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
+    _resumeProbeTimer?.cancel();
     await _wsSub?.cancel();
     _wsSub = null;
     try {
@@ -330,7 +538,7 @@ class ChatClient extends ChangeNotifier {
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) {
-      if (_disposed || !_connected || _channel == null) return;
+      if (_disposed || _isLocked || !_connected || _channel == null) return;
       final last = _lastPongAt;
       if (last != null && DateTime.now().difference(last) > _heartbeatTimeout) {
         debugPrint('WebSocket 心跳超时，主动重连');
@@ -349,9 +557,9 @@ class ChatClient extends ChangeNotifier {
     if (!identical(_channel, channel)) return;
     final closeCode = channel.closeCode;
     _heartbeatTimer?.cancel();
+    _resumeProbeTimer?.cancel();
     _connected = false;
     _channel = null;
-    // 失败所有等待服务端确认的发送
     for (final c in _pendingSends.values) {
       if (!c.isCompleted) {
         c.completeError(Exception('连接已断开，请重试'));
@@ -359,9 +567,8 @@ class ChatClient extends ChangeNotifier {
     }
     _pendingSends.clear();
 
-    if (!_disposed) {
+    if (!_disposed && !_isLocked) {
       if (closeCode == 4000) {
-        // 同账号已在其他设备上线：停止自动重连，避免双端互踢死循环
         _kickedByOtherDevice = true;
         _reconnecting = false;
         _error = '账号已在其他设备登录';
@@ -376,13 +583,13 @@ class ChatClient extends ChangeNotifier {
   }
 
   void _scheduleReconnect() {
-    if (_disposed) return;
+    if (_disposed || _isLocked) return;
     _reconnectTimer?.cancel();
     _reconnecting = true;
     final delaySec = min(30, 1 << min(_reconnectAttempt + 1, 5));
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(seconds: delaySec), () async {
-      if (_disposed || _connected) return;
+      if (_disposed || _isLocked || _connected) return;
       if (!_keysUploaded) {
         try {
           await _syncKeys();
@@ -400,7 +607,9 @@ class ChatClient extends ChangeNotifier {
   }
 
   void _handleIncoming(dynamic data) {
+    if (_isLocked) return;
     _lastPongAt = DateTime.now();
+    _resumeProbeTimer?.cancel();
     Map<String, dynamic> msg;
     try {
       final decoded = jsonDecode(data as String);
@@ -418,7 +627,11 @@ class ChatClient extends ChangeNotifier {
       _reconnectAttempt = 0;
       _error = null;
       _startHeartbeat();
-      // 每次建连/重连/接管成功后重新同步本机公钥包与群列表
+      final waiter = _authOkCompleter;
+      _authOkCompleter = null;
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.complete();
+      }
       unawaited(_syncKeys().catchError((Object e) {
         debugPrint('重连后同步公钥失败: $e');
       }));
@@ -476,6 +689,7 @@ class ChatClient extends ChangeNotifier {
     String ciphertext,
     Map<String, dynamic> raw,
   ) async {
+    if (_isLocked || _crypto == null) return;
     try {
       final plaintext = await _crypto!.decrypt(from, ciphertext);
       final payload = MessagePayload.decode(plaintext);
@@ -492,25 +706,35 @@ class ChatClient extends ChangeNotifier {
           unawaited(_fetchGroupQuietly(gid));
         }
         final dbRaw = MessagePayload.attachSender(plaintext, from);
-        await _add(
-          Message.fromPayload(
-            peer: convId,
-            payload: payload,
-            outgoing: false,
-            time: DateTime.now(),
-            senderOverride: from,
+        final incomingMsg = Message.fromPayload(
+          peer: convId,
+          payload: payload,
+          outgoing: false,
+          time: DateTime.now(),
+          senderOverride: from,
+        );
+        await _add(incomingMsg, rawForDb: dbRaw);
+        unawaited(
+          NotificationService.instance.showMessageNotification(
+            conversationId: convId,
+            title: conversationTitle(convId),
+            body: '$from: ${incomingMsg.previewText}',
           ),
-          rawForDb: dbRaw,
         );
       } else {
-        await _add(
-          Message.fromPayload(
-            peer: from,
-            payload: payload,
-            outgoing: false,
-            time: DateTime.now(),
+        final incomingMsg = Message.fromPayload(
+          peer: from,
+          payload: payload,
+          outgoing: false,
+          time: DateTime.now(),
+        );
+        await _add(incomingMsg, rawForDb: plaintext);
+        unawaited(
+          NotificationService.instance.showMessageNotification(
+            conversationId: from,
+            title: from,
+            body: incomingMsg.previewText,
           ),
-          rawForDb: plaintext,
         );
       }
       // 统一 ACK，通知服务端删除已落盘密文
@@ -768,9 +992,7 @@ class ChatClient extends ChangeNotifier {
     required String name,
     required String mime,
   }) async {
-    if (!_connected || _channel == null) {
-      throw Exception('当前未连接到服务器，请等待重连后再发');
-    }
+    await _ensureConnected();
     if (bytes.isEmpty) {
       throw Exception('文件为空，无法发送');
     }
@@ -822,9 +1044,7 @@ class ChatClient extends ChangeNotifier {
     String localRawForDb,
     Message localMsg,
   ) async {
-    if (!_connected || _channel == null) {
-      throw Exception('当前未连接到服务器，请等待重连后再发');
-    }
+    await _ensureConnected();
     try {
       if (isGroupConversation(target)) {
         final gid = groupIdOf(target);
@@ -1107,9 +1327,14 @@ class ChatClient extends ChangeNotifier {
     _disposed = true;
     _heartbeatTimer?.cancel();
     _reconnectTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _autoLockTimer?.cancel();
     _wsSub?.cancel();
     _channel?.sink.close();
-    _db?.close();
+    _db?.lock();
+    SignalStoreKeyRing.clearKey();
+    _vaultSession?.lock();
+    _vaultSession = null;
     for (final c in _pendingSends.values) {
       if (!c.isCompleted) {
         c.completeError(Exception('客户端已关闭'));

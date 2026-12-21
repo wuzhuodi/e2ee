@@ -13,6 +13,7 @@ import '../chat_client.dart';
 import '../crypto.dart';
 import '../image_utils.dart';
 import '../message_payload.dart';
+import '../notifications.dart';
 import 'video_player_page.dart';
 
 class _PendingAttachment {
@@ -54,11 +55,15 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
+    NotificationService.instance.activeConversationId = widget.peer;
     widget.client.ensureMessagesLoaded(widget.peer);
   }
 
   @override
   void dispose() {
+    if (NotificationService.instance.activeConversationId == widget.peer) {
+      NotificationService.instance.activeConversationId = null;
+    }
     _input.dispose();
     super.dispose();
   }
@@ -956,6 +961,16 @@ class _ChatPageState extends State<ChatPage> {
     return ListenableBuilder(
       listenable: widget.client,
       builder: (context, _) {
+        if (widget.client.isLocked) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && Navigator.of(context).canPop()) {
+              Navigator.of(context).pop();
+            }
+          });
+          return const Scaffold(
+            body: Center(child: Icon(Icons.lock_outline, size: 48)),
+          );
+        }
         final group = widget.client.groupOf(widget.peer);
         final title = widget.client.conversationTitle(widget.peer);
         final hasPendingKey =

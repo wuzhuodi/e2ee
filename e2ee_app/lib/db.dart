@@ -3,7 +3,6 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -26,39 +25,37 @@ class StoredMessage {
   final DateTime time;
 }
 
-/// 跨平台加密聊天记录存储。
+/// 跨平台加密聊天记录存储（由 VaultSession 内存态 db_subkey 驱动，绝不持久化明文库密钥）。
 ///
 /// - Android / iOS：SQLCipher（整库加密，原生支持）
 /// - Windows / Linux / macOS：sqflite_common_ffi + 逐字段 AES-256-GCM-SIV 加密
-///   （sqflite_sqlcipher 不支持 Windows）
-///
-/// 密钥均存于 flutter_secure_storage（Windows 上为 DPAPI，Android 为 Keystore，
-/// iOS 为 Keychain）。
 class ChatDatabase {
   ChatDatabase._(this._impl);
 
   final _ChatDbImpl _impl;
 
-  static const _storage = FlutterSecureStorage();
-  static const _legacyDbKeyName = 'db_key';
-  static String _dbKeyFor(String username) => 'db_key_$username';
+  static bool get _usesFfi =>
+      !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
 
-  /// 打开（或创建）加密数据库，并初始化表结构与索引。
-  static Future<ChatDatabase> open(String username) async {
-    final keyName = _dbKeyFor(username);
-    var key = await _storage.read(key: keyName);
-    if (key == null) {
-      // 兼容旧版本共用 db_key，平滑迁移到按用户隔离的密钥名
-      final legacy = await _storage.read(key: _legacyDbKeyName);
-      key = legacy ?? _randomHex(32);
-      await _storage.write(key: keyName, value: key);
-    }
-
-    if (!kIsWeb && (Platform.isWindows || Platform.isLinux)) {
-      // Windows / Linux：普通 SQLite + 字段级加密
+  static Future<String> _dbPath(String username) async {
+    if (_usesFfi) {
       sqfliteFfiInit();
-      final path = p.join(await databaseFactoryFfi.getDatabasesPath(),
-          'chat_$username.db');
+      return p.join(
+        await databaseFactoryFfi.getDatabasesPath(),
+        'chat_$username.db',
+      );
+    }
+    return p.join(await sqlcipher.getDatabasesPath(), 'chat_$username.db');
+  }
+
+  /// 使用解锁态派生的 db_subkey 打开（或创建）加密数据库。
+  static Future<ChatDatabase> open(
+    String username, {
+    required Uint8List dbSubkey,
+    required String dbSubkeyHex,
+  }) async {
+    final path = await _dbPath(username);
+    if (_usesFfi) {
       final db = await databaseFactoryFfi.openDatabase(
         path,
         options: OpenDatabaseOptions(
@@ -84,14 +81,13 @@ class ChatDatabase {
           },
         ),
       );
-      return ChatDatabase._(_FfiImpl(db, key));
+      return ChatDatabase._(_FfiImpl(db, Uint8List.fromList(dbSubkey)));
     }
 
     // Android / iOS：SQLCipher 整库加密
-    final path = p.join(await sqlcipher.getDatabasesPath(), 'chat_$username.db');
     final db = await sqlcipher.openDatabase(
       path,
-      password: key,
+      password: dbSubkeyHex,
       version: 1,
       onCreate: (db, version) async {
         await db.execute('''
@@ -116,6 +112,75 @@ class ChatDatabase {
     return ChatDatabase._(_SqlCipherImpl(db));
   }
 
+  /// 将旧版明文 db_key 加密的数据库平滑重加密到新的 HKDF 派生 db_subkey。
+  static Future<void> migrateLegacyDatabase(
+    String username, {
+    required String legacyKeyHex,
+    required Uint8List newDbSubkey,
+    required String newDbSubkeyHex,
+  }) async {
+    final path = await _dbPath(username);
+    if (!await File(path).exists()) return;
+
+    if (_usesFfi) {
+      sqfliteFfiInit();
+      final db = await databaseFactoryFfi.openDatabase(path);
+      final oldKey = _hexToBytes(legacyKeyHex);
+      final oldCipher = Aes256GcmSiv(key: oldKey);
+      final newCipher = Aes256GcmSiv(key: newDbSubkey);
+      try {
+        final rows = await db.query('messages', columns: ['id', 'ciphertext']);
+        await db.transaction((txn) async {
+          for (final r in rows) {
+            final id = r['id'] as int;
+            final ct = r['ciphertext'] as String?;
+            if (ct == null || ct.isEmpty) continue;
+            try {
+              final plain = _decryptWith(oldCipher, ct);
+              final reEncrypted = _encryptWith(newCipher, plain);
+              await txn.update(
+                'messages',
+                {'ciphertext': reEncrypted},
+                where: 'id = ?',
+                whereArgs: [id],
+              );
+            } catch (e) {
+              debugPrint('迁移单条消息失败(id=$id): $e');
+            }
+          }
+        });
+      } finally {
+        oldKey.fillRange(0, oldKey.length, 0);
+        await db.close();
+      }
+      return;
+    }
+
+    // Android / iOS SQLCipher：使用 PRAGMA rekey 就地更换数据库密钥
+    final db = await sqlcipher.openDatabase(path, password: legacyKeyHex);
+    try {
+      final safeHex = newDbSubkeyHex.replaceAll("'", "''");
+      await db.rawQuery("PRAGMA rekey = '$safeHex'");
+    } finally {
+      await db.close();
+    }
+  }
+
+  /// 物理删除该用户的聊天数据库文件（含 -wal 与 -shm 附属文件）。
+  static Future<void> deleteDatabaseFiles(String username) async {
+    final basePath = await _dbPath(username);
+    for (final suffix in const ['', '-wal', '-shm', '-journal']) {
+      final file = File('$basePath$suffix');
+      try {
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (e) {
+        debugPrint('删除数据库文件失败($basePath$suffix): $e');
+      }
+    }
+  }
+
   Future<int> insertMessage({
     required String peer,
     required bool outgoing,
@@ -135,16 +200,10 @@ class ChatDatabase {
 
   Future<List<String>> getPeers() => _impl.getPeers();
 
-  Future<void> close() => _impl.close();
+  /// 锁定数据库：关闭连接并清零内存中的密钥副本。
+  Future<void> lock() => _impl.lock();
 
-  static String _randomHex(int bytes) {
-    final r = Random.secure();
-    final buf = StringBuffer();
-    for (var i = 0; i < bytes; i++) {
-      buf.write(r.nextInt(256).toRadixString(16).padLeft(2, '0'));
-    }
-    return buf.toString();
-  }
+  Future<void> close() => _impl.lock();
 }
 
 abstract class _ChatDbImpl {
@@ -164,7 +223,7 @@ abstract class _ChatDbImpl {
 
   Future<List<String>> getPeers();
 
-  Future<void> close();
+  Future<void> lock();
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +233,7 @@ class _SqlCipherImpl implements _ChatDbImpl {
   _SqlCipherImpl(this._db);
 
   final sqlcipher.Database _db;
+  bool _closed = false;
 
   @override
   Future<int> insertMessage({
@@ -181,6 +241,7 @@ class _SqlCipherImpl implements _ChatDbImpl {
     required bool outgoing,
     required String text,
   }) async {
+    if (_closed) throw StateError('数据库已锁定');
     return _db.insert('messages', {
       'peer_id': peer,
       'direction': outgoing ? 0 : 1,
@@ -195,6 +256,7 @@ class _SqlCipherImpl implements _ChatDbImpl {
     int limit = 50,
     int? beforeId,
   }) async {
+    if (_closed) throw StateError('数据库已锁定');
     final rows = await _db.query(
       'messages',
       where: beforeId == null ? 'peer_id = ?' : 'peer_id = ? AND id < ?',
@@ -221,6 +283,7 @@ class _SqlCipherImpl implements _ChatDbImpl {
 
   @override
   Future<List<String>> getPeers() async {
+    if (_closed) throw StateError('数据库已锁定');
     final rows = await _db.rawQuery(
       'SELECT peer_id FROM messages GROUP BY peer_id ORDER BY MAX(timestamp) DESC',
     );
@@ -228,54 +291,27 @@ class _SqlCipherImpl implements _ChatDbImpl {
   }
 
   @override
-  Future<void> close() => _db.close();
+  Future<void> lock() async {
+    if (_closed) return;
+    _closed = true;
+    await _db.close();
+  }
 }
 
 // ---------------------------------------------------------------------------
-// FFI 实现（Windows / Linux，逐字段 AES-GCM-SIV 加密）
+// FFI 实现（Windows / Linux / macOS，逐字段 AES-GCM-SIV 加密）
 // ---------------------------------------------------------------------------
 class _FfiImpl implements _ChatDbImpl {
-  _FfiImpl(this._db, this._keyHex);
+  _FfiImpl(this._db, this._keyBytes) : _cipher = Aes256GcmSiv(key: _keyBytes);
 
   final Database _db;
-  final String _keyHex;
+  final Uint8List _keyBytes;
+  Aes256GcmSiv? _cipher;
+  bool _closed = false;
 
-  late final Aes256GcmSiv _cipher =
-      Aes256GcmSiv(key: Uint8List.fromList(_hexToBytes(_keyHex)));
-
-  static Uint8List _hexToBytes(String hex) {
-    final out = Uint8List(hex.length ~/ 2);
-    for (var i = 0; i < out.length; i++) {
-      out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
-    }
-    return out;
-  }
-
-  /// 加密：随机 12 字节 nonce + AES-GCM-SIV，返回 base64(nonce|ciphertext)
-  String _encrypt(String plaintext) {
-    final r = Random.secure();
-    final nonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
-    final ct = _cipher.encrypt(
-      plaintext: Uint8List.fromList(utf8.encode(plaintext)),
-      nonce: nonce,
-      associatedData: Uint8List(0),
-    );
-    final out = Uint8List(12 + ct.length);
-    out.setRange(0, 12, nonce);
-    out.setRange(12, out.length, ct);
-    return base64Encode(out);
-  }
-
-  String _decrypt(String encoded) {
-    final raw = base64Decode(encoded);
-    final nonce = Uint8List.fromList(raw.sublist(0, 12));
-    final ct = Uint8List.fromList(raw.sublist(12));
-    final pt = _cipher.decrypt(
-      ciphertext: ct,
-      nonce: nonce,
-      associatedData: Uint8List(0),
-    );
-    return utf8.decode(pt);
+  Aes256GcmSiv get _activeCipher {
+    if (_closed || _cipher == null) throw StateError('数据库已锁定');
+    return _cipher!;
   }
 
   @override
@@ -287,7 +323,7 @@ class _FfiImpl implements _ChatDbImpl {
     return _db.insert('messages', {
       'peer_id': peer,
       'direction': outgoing ? 0 : 1,
-      'ciphertext': _encrypt(text),
+      'ciphertext': _encryptWith(_activeCipher, text),
       'timestamp': DateTime.now().millisecondsSinceEpoch,
     });
   }
@@ -298,6 +334,7 @@ class _FfiImpl implements _ChatDbImpl {
     int limit = 50,
     int? beforeId,
   }) async {
+    final cipher = _activeCipher;
     final rows = await _db.query(
       'messages',
       where: beforeId == null ? 'peer_id = ?' : 'peer_id = ? AND id < ?',
@@ -309,7 +346,7 @@ class _FfiImpl implements _ChatDbImpl {
       final ct = r['ciphertext'] as String?;
       String text;
       try {
-        text = ct == null ? '' : _decrypt(ct);
+        text = ct == null ? '' : _decryptWith(cipher, ct);
       } catch (e) {
         text = '[解密失败]';
         debugPrint('消息解密失败: $e');
@@ -332,6 +369,7 @@ class _FfiImpl implements _ChatDbImpl {
 
   @override
   Future<List<String>> getPeers() async {
+    if (_closed) throw StateError('数据库已锁定');
     final rows = await _db.rawQuery(
       'SELECT peer_id FROM messages GROUP BY peer_id ORDER BY MAX(timestamp) DESC',
     );
@@ -339,5 +377,45 @@ class _FfiImpl implements _ChatDbImpl {
   }
 
   @override
-  Future<void> close() => _db.close();
+  Future<void> lock() async {
+    if (_closed) return;
+    _closed = true;
+    _cipher = null;
+    _keyBytes.fillRange(0, _keyBytes.length, 0);
+    await _db.close();
+  }
+}
+
+Uint8List _hexToBytes(String hex) {
+  final out = Uint8List(hex.length ~/ 2);
+  for (var i = 0; i < out.length; i++) {
+    out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+  }
+  return out;
+}
+
+String _encryptWith(Aes256GcmSiv cipher, String plaintext) {
+  final r = Random.secure();
+  final nonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
+  final ct = cipher.encrypt(
+    plaintext: Uint8List.fromList(utf8.encode(plaintext)),
+    nonce: nonce,
+    associatedData: Uint8List(0),
+  );
+  final out = Uint8List(12 + ct.length);
+  out.setRange(0, 12, nonce);
+  out.setRange(12, out.length, ct);
+  return base64Encode(out);
+}
+
+String _decryptWith(Aes256GcmSiv cipher, String encoded) {
+  final raw = base64Decode(encoded);
+  final nonce = Uint8List.fromList(raw.sublist(0, 12));
+  final ct = Uint8List.fromList(raw.sublist(12));
+  final pt = cipher.decrypt(
+    ciphertext: ct,
+    nonce: nonce,
+    associatedData: Uint8List(0),
+  );
+  return utf8.decode(pt);
 }
