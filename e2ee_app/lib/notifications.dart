@@ -66,16 +66,20 @@ class NotificationService {
     }
   }
 
-  /// 收到新消息时弹出系统通知：
-  /// - 若当前正在前台且正打开该会话，则不打扰；
-  /// - 若应用在后台或正在其他页面，则立即发送通知。
+  /// 收到新消息时弹出隐私保护系统通知（绝不在通知栏暴露发送者与消息内容）：
+  /// - 锁定态（[forceShow] == true）：无论前台或后台均弹出通知；
+  /// - 解锁态：仅当前台正打开该会话时不打扰，其余情况均弹出通知。
   Future<void> showMessageNotification({
-    required String conversationId,
-    required String title,
-    required String body,
+    String? conversationId,
+    bool forceShow = false,
   }) async {
     if (!enabled || kIsWeb) return;
-    if (isAppForeground && activeConversationId == conversationId) return;
+    if (!forceShow &&
+        isAppForeground &&
+        conversationId != null &&
+        activeConversationId == conversationId) {
+      return;
+    }
     if (!_initialized) {
       await init();
       if (!_initialized) return;
@@ -88,9 +92,12 @@ class NotificationService {
         channelDescription: '收到新的端到端加密聊天消息时通知',
         importance: Importance.high,
         priority: Priority.high,
+        visibility: NotificationVisibility.private,
       );
       const darwinDetails = DarwinNotificationDetails(
         presentAlert: true,
+        presentBanner: true,
+        presentList: true,
         presentBadge: true,
         presentSound: true,
       );
@@ -106,8 +113,8 @@ class NotificationService {
       if (_nextId > 100000) _nextId = 100;
       await _plugin.show(
         id: id,
-        title: title,
-        body: body,
+        title: '新消息通知',
+        body: '您收到一条新加密消息，请进入应用查看',
         notificationDetails: details,
         payload: conversationId,
       );

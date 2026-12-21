@@ -154,6 +154,8 @@ class ChatClient extends ChangeNotifier {
   final Map<String, Uint8List> _attachmentCache = {};
   final Map<String, DateTime> _lastKeyChecked = {};
   final Map<String, Completer<void>> _pendingSends = {};
+  /// 锁屏期间通过 WebSocket 收到的未解密密文包（不解密、不 ACK，仅弹隐私通知；解锁后立即补解密并 ACK）。
+  final Map<String, Map<String, dynamic>> _lockedPendingMessages = {};
   String? _error;
   bool _connected = false;
 
@@ -225,6 +227,22 @@ class ChatClient extends ChangeNotifier {
     return SavedSessionInfo(base: base, username: username, token: api.token);
   }
 
+  /// 以锁定态创建客户端（冷启动用）：不触碰本地密钥与数据库，仅保持 WebSocket 监听以在锁屏期间弹出无内容泄露的新消息通知。
+  static Future<ChatClient> createLocked({
+    required String base,
+    required String username,
+    required String token,
+  }) async {
+    final client = ChatClient(base, username);
+    client._api = Api(base, token);
+    client._isLocked = true;
+    client._prefs = await VaultManager.instance.loadPrefs(username);
+    NotificationService.instance.enabled = client._prefs.notificationsEnabled;
+    unawaited(NotificationService.instance.init());
+    unawaited(client._connectWs());
+    return client;
+  }
+
   /// 使用已解锁的 [VaultSession] 初始化并打开完整客户端。
   static Future<ChatClient> openUnlocked({
     required String base,
@@ -245,11 +263,11 @@ class ChatClient extends ChangeNotifier {
       if (e.isUnauthorized) {
         await clearSavedSession();
       }
-      await client.lock();
+      await client.lock(disconnectWs: true);
       client.dispose();
       rethrow;
     } catch (_) {
-      await client.lock();
+      await client.lock(disconnectWs: true);
       client.dispose();
       rethrow;
     }
@@ -277,18 +295,35 @@ class ChatClient extends ChangeNotifier {
       dbSubkeyHex: vaultSession.dbSubkeyHex,
     );
     await _loadHistorySummary();
+    await _drainLockedPendingMessages();
     if (allowOffline) {
       // 本地解锁完成后立即进入主页，公钥同步与群组拉取在后台异步执行，避免网络不通时卡在解锁页
       unawaited(_syncInitialOnline());
-      unawaited(_connectWs());
+      if (!_connected || _channel == null) {
+        unawaited(_connectWs());
+      }
     } else {
       await _syncKeys();
       unawaited(refreshGroups().catchError((Object e) {
         debugPrint('初始化刷新群组失败: $e');
       }));
-      await _connectWs();
+      if (!_connected || _channel == null) {
+        await _connectWs();
+      }
     }
     notifyListeners();
+  }
+
+  Future<void> _drainLockedPendingMessages() async {
+    if (_lockedPendingMessages.isEmpty || _isLocked) return;
+    final pending = _lockedPendingMessages.values.toList();
+    _lockedPendingMessages.clear();
+    for (final msg in pending) {
+      final from = msg['from'] as String?;
+      final ct = msg['ciphertext'] as String?;
+      if (from == null || ct == null) continue;
+      await _decryptAndStore(from, ct, msg, suppressNotification: true);
+    }
   }
 
   Future<void> _syncInitialOnline() async {
@@ -317,27 +352,36 @@ class ChatClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 锁定客户端：停止定时器、断开 WebSocket、关闭数据库连接、擦除内存密钥。
-  Future<void> lock() async {
-    if (_isLocked && _vaultSession == null && _db == null) return;
+  /// 锁定客户端：关闭数据库连接并擦除内存密钥；
+  /// 默认保持 WebSocket 连接存活（仅持服务端 token、无任何本地解密密钥），以便锁屏期间仍可收到无内容泄露的新消息通知。
+  /// 登出、清除数据或销毁客户端时传 [disconnectWs] = true 彻底断开连接。
+  Future<void> lock({bool disconnectWs = false}) async {
+    if (_isLocked && _vaultSession == null && _db == null && !disconnectWs) {
+      return;
+    }
     _isLocked = true;
-    _heartbeatTimer?.cancel();
-    _reconnectTimer?.cancel();
-    _resumeProbeTimer?.cancel();
     _autoLockTimer?.cancel();
-    _connected = false;
-    _reconnecting = false;
 
-    final sub = _wsSub;
-    _wsSub = null;
-    if (sub != null) {
-      unawaited(sub.cancel().catchError((_) {}));
+    if (disconnectWs) {
+      _heartbeatTimer?.cancel();
+      _reconnectTimer?.cancel();
+      _resumeProbeTimer?.cancel();
+      _connected = false;
+      _reconnecting = false;
+      _lockedPendingMessages.clear();
+
+      final sub = _wsSub;
+      _wsSub = null;
+      if (sub != null) {
+        unawaited(sub.cancel().catchError((_) {}));
+      }
+      final ch = _channel;
+      _channel = null;
+      if (ch != null) {
+        unawaited(ch.sink.close().catchError((_) {}));
+      }
     }
-    final ch = _channel;
-    _channel = null;
-    if (ch != null) {
-      unawaited(ch.sink.close().catchError((_) {}));
-    }
+
     for (final c in _pendingSends.values) {
       if (!c.isCompleted) {
         c.completeError(Exception('应用已锁定'));
@@ -405,11 +449,10 @@ class ChatClient extends ChangeNotifier {
       final elapsed = DateTime.now().difference(pausedAt).inSeconds;
       if (elapsed >= _prefs.autoLockSeconds) {
         await lock();
-        return;
       }
     }
 
-    if (_isLocked || _kickedByOtherDevice) return;
+    if (_kickedByOtherDevice) return;
 
     if (!_connected || _channel == null) {
       await reconnectNow();
@@ -427,7 +470,7 @@ class ChatClient extends ChangeNotifier {
       return;
     }
     _resumeProbeTimer = Timer(_resumeProbeTimeout, () {
-      if (_disposed || _isLocked || _kickedByOtherDevice) return;
+      if (_disposed || _kickedByOtherDevice) return;
       if (!identical(_channel, activeCh)) return;
       final last = _lastPongAt;
       if (last == null || last.isBefore(probeSentAt)) {
@@ -451,7 +494,7 @@ class ChatClient extends ChangeNotifier {
     if (api != null) {
       unawaited(api.logout());
     }
-    await lock();
+    await lock(disconnectWs: true);
     try {
       await clearSavedSession();
     } catch (e) {
@@ -465,7 +508,7 @@ class ChatClient extends ChangeNotifier {
     if (api != null) {
       unawaited(api.logout());
     }
-    await lock();
+    await lock(disconnectWs: true);
     await ChatDatabase.deleteDatabaseFiles(username);
     await VaultManager.instance.wipeVault(username);
     await wipeUserKeys(username);
@@ -485,7 +528,7 @@ class ChatClient extends ChangeNotifier {
 
   /// 立即触发重连（UI 手动重试、切回前台恢复或重新接管用）。
   Future<void> reconnectNow() async {
-    if (_disposed || _isLocked || _connected) return;
+    if (_disposed || _connected) return;
     _reconnectTimer?.cancel();
     _resumeProbeTimer?.cancel();
     _reconnectAttempt = 0;
@@ -519,7 +562,7 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _connectWs() async {
-    if (_disposed || _isLocked || _api == null) return;
+    if (_disposed || _api == null) return;
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
     _resumeProbeTimer?.cancel();
@@ -556,7 +599,7 @@ class ChatClient extends ChangeNotifier {
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) {
-      if (_disposed || _isLocked || !_connected || _channel == null) return;
+      if (_disposed || !_connected || _channel == null) return;
       final last = _lastPongAt;
       if (last != null && DateTime.now().difference(last) > _heartbeatTimeout) {
         debugPrint('WebSocket 心跳超时，主动重连');
@@ -585,7 +628,7 @@ class ChatClient extends ChangeNotifier {
     }
     _pendingSends.clear();
 
-    if (!_disposed && !_isLocked) {
+    if (!_disposed) {
       if (closeCode == 4000) {
         _kickedByOtherDevice = true;
         _reconnecting = false;
@@ -601,14 +644,14 @@ class ChatClient extends ChangeNotifier {
   }
 
   void _scheduleReconnect() {
-    if (_disposed || _isLocked) return;
+    if (_disposed) return;
     _reconnectTimer?.cancel();
     _reconnecting = true;
     final delaySec = min(30, 1 << min(_reconnectAttempt + 1, 5));
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(seconds: delaySec), () async {
-      if (_disposed || _isLocked || _connected) return;
-      if (!_keysUploaded) {
+      if (_disposed || _connected) return;
+      if (!_isLocked && !_keysUploaded) {
         try {
           await _syncKeys();
         } on ApiException catch (e) {
@@ -625,7 +668,7 @@ class ChatClient extends ChangeNotifier {
   }
 
   void _handleIncoming(dynamic data) {
-    if (_isLocked) return;
+    if (_disposed) return;
     _lastPongAt = DateTime.now();
     _resumeProbeTimer?.cancel();
     Map<String, dynamic> msg;
@@ -650,12 +693,14 @@ class ChatClient extends ChangeNotifier {
       if (waiter != null && !waiter.isCompleted) {
         waiter.complete();
       }
-      unawaited(_syncKeys().catchError((Object e) {
-        debugPrint('重连后同步公钥失败: $e');
-      }));
-      unawaited(refreshGroups().catchError((Object e) {
-        debugPrint('重连后刷新群组失败: $e');
-      }));
+      if (!_isLocked) {
+        unawaited(_syncKeys().catchError((Object e) {
+          debugPrint('重连后同步公钥失败: $e');
+        }));
+        unawaited(refreshGroups().catchError((Object e) {
+          debugPrint('重连后刷新群组失败: $e');
+        }));
+      }
       notifyListeners();
       return;
     }
@@ -687,6 +732,20 @@ class ChatClient extends ChangeNotifier {
         _reconnectAttempt = 0;
         _startHeartbeat();
       }
+      if (_isLocked) {
+        // 锁定态：不解密、不 ACK，仅记录待解锁后处理，并弹出无发送者/无内容的隐私通知
+        final msgKey = msg['id']?.toString() ?? _genId();
+        final isNew = !_lockedPendingMessages.containsKey(msgKey);
+        _lockedPendingMessages[msgKey] = msg;
+        if (isNew) {
+          unawaited(
+            NotificationService.instance.showMessageNotification(
+              forceShow: true,
+            ),
+          );
+        }
+        return;
+      }
       _decryptAndStore(
         msg['from'] as String,
         msg['ciphertext'] as String,
@@ -705,8 +764,9 @@ class ChatClient extends ChangeNotifier {
   Future<void> _decryptAndStore(
     String from,
     String ciphertext,
-    Map<String, dynamic> raw,
-  ) async {
+    Map<String, dynamic> raw, {
+    bool suppressNotification = false,
+  }) async {
     if (_isLocked || _crypto == null) return;
     try {
       final plaintext = await _crypto!.decrypt(from, ciphertext);
@@ -732,13 +792,13 @@ class ChatClient extends ChangeNotifier {
           senderOverride: from,
         );
         await _add(incomingMsg, rawForDb: dbRaw);
-        unawaited(
-          NotificationService.instance.showMessageNotification(
-            conversationId: convId,
-            title: conversationTitle(convId),
-            body: '$from: ${incomingMsg.previewText}',
-          ),
-        );
+        if (!suppressNotification) {
+          unawaited(
+            NotificationService.instance.showMessageNotification(
+              conversationId: convId,
+            ),
+          );
+        }
       } else {
         final incomingMsg = Message.fromPayload(
           peer: from,
@@ -747,13 +807,13 @@ class ChatClient extends ChangeNotifier {
           time: DateTime.now(),
         );
         await _add(incomingMsg, rawForDb: plaintext);
-        unawaited(
-          NotificationService.instance.showMessageNotification(
-            conversationId: from,
-            title: from,
-            body: incomingMsg.previewText,
-          ),
-        );
+        if (!suppressNotification) {
+          unawaited(
+            NotificationService.instance.showMessageNotification(
+              conversationId: from,
+            ),
+          );
+        }
       }
       // 统一 ACK，通知服务端删除已落盘密文
       _sendAck(raw['id']);
@@ -1359,6 +1419,7 @@ class ChatClient extends ChangeNotifier {
       }
     }
     _pendingSends.clear();
+    _lockedPendingMessages.clear();
     super.dispose();
   }
 

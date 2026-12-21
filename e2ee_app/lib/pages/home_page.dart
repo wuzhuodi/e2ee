@@ -201,7 +201,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (widget.client.isLocked) {
           return UnlockPage(
             username: widget.client.username,
-            title: '应用已锁定',
             onUnlocked: (_, session) => widget.client.unlockWithSession(session),
             onSwitchAccount: (unlockContext) async {
               final client = widget.client;

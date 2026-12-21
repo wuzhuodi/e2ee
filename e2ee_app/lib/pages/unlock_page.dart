@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../db.dart';
+import '../stores.dart';
 import '../vault.dart';
 
 /// 本地保险库创建、旧密钥迁移与解锁页面（支持主密码 / PIN 码 / 生物验证）。
@@ -255,6 +256,61 @@ class _UnlockPageState extends State<UnlockPage> {
     }
   }
 
+  Future<void> _handleResetLocalVault() async {
+    if (_busy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.delete_forever, color: Colors.red),
+            SizedBox(width: 8),
+            Text('重置本地加密数据'),
+          ],
+        ),
+        content: Text(
+          '若忘记本地主密码或本地密钥损坏，可清除账号“${widget.username}”在本机上的：\n'
+          '• 本地聊天历史数据库\n'
+          '• 本地保险库主密钥与快捷解锁槽\n'
+          '• 本机 Signal 身份钥与会话密钥\n\n'
+          '清除后可重新设置本地主密码并正常使用（对方需重新核对你的安全码）。确定继续吗？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认重置'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      SignalStoreKeyRing.clearKey();
+      await ChatDatabase.deleteDatabaseFiles(widget.username);
+      await VaultManager.instance.wipeVault(widget.username);
+      await wipeUserKeys(widget.username);
+      _passwordCtrl.clear();
+      _confirmCtrl.clear();
+      _pinCtrl.clear();
+      await _loadState();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '重置失败: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_initializing) {
@@ -503,6 +559,14 @@ class _UnlockPageState extends State<UnlockPage> {
                 child: const Text('改用生物验证'),
               ),
           ],
+        ),
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: _busy ? null : _handleResetLocalVault,
+          style: TextButton.styleFrom(
+            foregroundColor: Theme.of(context).colorScheme.error,
+          ),
+          child: const Text('忘记主密码 / 重置本地数据'),
         ),
       ],
     );

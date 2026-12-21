@@ -26,12 +26,25 @@ class _LoginPageState extends State<LoginPage> {
     _tryRestore();
   }
 
-  /// 冷启动检查已保存的登录态：始终先进入本地保险库解锁页（绝不在未解锁前读取数据库或私钥）。
+  /// 冷启动检查已保存的登录态：以锁定态创建客户端并进入解锁页，
+  /// 在不触碰本地密钥与数据库的前提下保持 WebSocket 监听，以便锁屏期间也能收到无内容泄露的新消息通知。
   Future<void> _tryRestore() async {
     final saved = await ChatClient.readSavedSession();
     if (!mounted) return;
     if (saved != null) {
-      _goToUnlock(saved, allowOffline: true);
+      final client = await ChatClient.createLocked(
+        base: saved.base,
+        username: saved.username,
+        token: saved.token,
+      );
+      if (!mounted) {
+        client.dispose();
+        return;
+      }
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => HomePage(client: client)),
+      );
     } else {
       setState(() => _restoring = false);
     }

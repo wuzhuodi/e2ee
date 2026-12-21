@@ -362,6 +362,9 @@ class VaultManager {
     if (password.length < minMasterPasswordLength) {
       throw ArgumentError('本地主密码长度至少 $minMasterPasswordLength 位');
     }
+    if (await hasVault(username)) {
+      throw StateError('该账号已存在本地保险库，请直接解锁或重置本地数据');
+    }
     final dek = _randomBytes(32);
     await _writeVaultMeta(username, dek, password);
     return _buildSession(username, dek);
