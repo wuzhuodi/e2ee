@@ -6,9 +6,11 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "chat.db"
+ATTACHMENTS_DIR = DATA_DIR / "attachments"
 
-# 未投递密文的保留天数，超期自动清理（方案第 5.2 节兜底规则）。
+# 未投递密文与加密附件的保留天数，超期自动清理。
 PENDING_RETENTION_DAYS = 7
+ATTACHMENT_RETENTION_DAYS = 7
 
 # 服务器只存：账号、会话令牌哈希、公钥包、未投递密文。
 # 不存：明文、私钥、聊天历史。
@@ -50,8 +52,31 @@ CREATE TABLE IF NOT EXISTS pending_messages (
     created_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS attachments (
+    id          TEXT PRIMARY KEY,
+    uploader_id INTEGER NOT NULL REFERENCES users(id),
+    size        INTEGER NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id  TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    user_id   INTEGER NOT NULL REFERENCES users(id),
+    joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (group_id, user_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_pending_to_user ON pending_messages (to_user_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments (created_at);
+CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
 """
 
 
@@ -71,6 +96,7 @@ def get_conn() -> sqlite3.Connection:
 
 
 def init_db() -> None:
+    ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
@@ -87,3 +113,26 @@ def cleanup_pending_messages() -> int:
             (f'-{PENDING_RETENTION_DAYS} days',),
         )
         return cur.rowcount
+
+
+def cleanup_expired_attachments() -> int:
+    """删除超过保留期的加密附件（数据库记录 + 磁盘密文文件），返回删除条数。"""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id FROM attachments
+            WHERE created_at < datetime('now', ?)
+            """,
+            (f'-{ATTACHMENT_RETENTION_DAYS} days',),
+        ).fetchall()
+        if not rows:
+            return 0
+        ids = [r["id"] for r in rows]
+        conn.executemany("DELETE FROM attachments WHERE id = ?", [(i,) for i in ids])
+
+    for att_id in ids:
+        try:
+            (ATTACHMENTS_DIR / f"{att_id}.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
+    return len(ids)

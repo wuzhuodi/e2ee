@@ -8,11 +8,12 @@ import 'package:libsignal/libsignal.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'api.dart';
+import 'attachment_crypto.dart';
 import 'crypto.dart';
 import 'db.dart';
 import 'message_payload.dart';
 
-/// 一条聊天消息（支持纯文本与图片）。
+/// 一条聊天消息（支持纯文本、图片、视频、文件，以及群聊发送者信息）。
 class Message {
   Message({
     this.dbId,
@@ -20,9 +21,15 @@ class Message {
     required this.text,
     required this.outgoing,
     required this.time,
+    this.kind = MessageKind.text,
+    this.sender,
     this.imageBytes,
     this.imageMime,
     this.imageName,
+    this.attachmentId,
+    this.attachmentKey,
+    this.attachmentNonce,
+    this.fileSize,
   });
 
   factory Message.fromPayload({
@@ -31,6 +38,7 @@ class Message {
     required MessagePayload payload,
     required bool outgoing,
     required DateTime time,
+    String? senderOverride,
   }) {
     return Message(
       dbId: dbId,
@@ -38,9 +46,15 @@ class Message {
       text: payload.text,
       outgoing: outgoing,
       time: time,
+      kind: payload.kind,
+      sender: senderOverride ?? payload.sender,
       imageBytes: payload.imageBytes,
       imageMime: payload.imageMime,
       imageName: payload.imageName,
+      attachmentId: payload.attachmentId,
+      attachmentKey: payload.attachmentKey,
+      attachmentNonce: payload.attachmentNonce,
+      fileSize: payload.fileSize,
     );
   }
 
@@ -49,12 +63,27 @@ class Message {
   final String text;
   final bool outgoing;
   final DateTime time;
+  final MessageKind kind;
+  final String? sender;
   final Uint8List? imageBytes;
   final String? imageMime;
   final String? imageName;
+  final String? attachmentId;
+  final String? attachmentKey;
+  final String? attachmentNonce;
+  final int? fileSize;
 
-  bool get isImage => imageBytes != null;
-  String get previewText => isImage ? '[图片]' : text;
+  bool get isImage => kind == MessageKind.image && imageBytes != null;
+  bool get isVideo => kind == MessageKind.video && attachmentId != null;
+  bool get isFile => kind == MessageKind.file && attachmentId != null;
+  bool get isAttachment => isVideo || isFile;
+
+  String get previewText {
+    if (isImage) return '[图片]';
+    if (isVideo) return '[视频] ${imageName ?? ''}';
+    if (isFile) return '[文件] ${imageName ?? ''}';
+    return text;
+  }
 }
 
 /// 核心业务：登录、密钥、WebSocket、收发消息、会话管理。
@@ -97,6 +126,8 @@ class ChatClient extends ChangeNotifier {
   final Set<String> _loadedPeers = {};
   final Map<String, bool> _hasMoreHistory = {};
   final List<String> _contacts = [];
+  final Map<String, GroupInfo> _groups = {};
+  final Map<String, Uint8List> _attachmentCache = {};
   final Map<String, DateTime> _lastKeyChecked = {};
   final Map<String, Completer<void>> _pendingSends = {};
   String? _error;
@@ -106,6 +137,9 @@ class ChatClient extends ChangeNotifier {
   final Map<String, String> _pendingIdentityChange = {};
   /// 待核对身份钥变化的联系人 -> 对应的公钥包（确保核对与信任的是同一份公钥）。
   final Map<String, Map<String, dynamic>> _pendingIdentityBundles = {};
+
+  static bool isGroupConversation(String convId) => convId.startsWith('group:');
+  static String groupIdOf(String convId) => convId.substring('group:'.length);
 
   /// 有身份钥变化待核对的联系人列表。
   List<String> get pendingIdentityChanges =>
@@ -119,10 +153,26 @@ class ChatClient extends ChangeNotifier {
   List<Message> messagesOf(String peer) => _conversations[peer] ?? const [];
   bool hasMoreHistory(String peer) => _hasMoreHistory[peer] ?? false;
 
+  GroupInfo? groupOf(String convId) {
+    if (!isGroupConversation(convId)) return null;
+    return _groups[groupIdOf(convId)];
+  }
+
+  String conversationTitle(String convId) {
+    if (isGroupConversation(convId)) {
+      return _groups[groupIdOf(convId)]?.name ?? '群聊';
+    }
+    return convId;
+  }
+
   String lastPreviewOf(String peer) {
     final msgs = _conversations[peer];
     if (msgs != null && msgs.isNotEmpty) {
-      return msgs.last.previewText;
+      final last = msgs.last;
+      if (isGroupConversation(peer) && !last.outgoing && last.sender != null) {
+        return '${last.sender}: ${last.previewText}';
+      }
+      return last.previewText;
     }
     return _lastPreviews[peer] ?? '';
   }
@@ -173,6 +223,7 @@ class ChatClient extends ChangeNotifier {
     await _loadHistorySummary();
     try {
       await _syncKeys();
+      await refreshGroups();
     } on ApiException catch (e) {
       if (e.isUnauthorized || !allowOffline) rethrow;
       debugPrint('上传公钥失败（将稍后重试）: $e');
@@ -367,9 +418,12 @@ class ChatClient extends ChangeNotifier {
       _reconnectAttempt = 0;
       _error = null;
       _startHeartbeat();
-      // 每次建连/重连/接管成功后重新同步本机公钥包，避免先前其他设备登录同账号覆盖服务端公钥
+      // 每次建连/重连/接管成功后重新同步本机公钥包与群列表
       unawaited(_syncKeys().catchError((Object e) {
         debugPrint('重连后同步公钥失败: $e');
+      }));
+      unawaited(refreshGroups().catchError((Object e) {
+        debugPrint('重连后刷新群组失败: $e');
       }));
       notifyListeners();
       return;
@@ -425,15 +479,40 @@ class ChatClient extends ChangeNotifier {
     try {
       final plaintext = await _crypto!.decrypt(from, ciphertext);
       final payload = MessagePayload.decode(plaintext);
-      await _add(
-        Message.fromPayload(
-          peer: from,
-          payload: payload,
-          outgoing: false,
-          time: DateTime.now(),
-        ),
-        rawForDb: plaintext,
-      );
+      if (payload.isGroup) {
+        final gid = payload.groupId!;
+        final convId = 'group:$gid';
+        if (!_groups.containsKey(gid)) {
+          _groups[gid] = GroupInfo(
+            id: gid,
+            name: payload.groupName ?? '群聊',
+            createdBy: '',
+            members: [from, username],
+          );
+          unawaited(_fetchGroupQuietly(gid));
+        }
+        final dbRaw = MessagePayload.attachSender(plaintext, from);
+        await _add(
+          Message.fromPayload(
+            peer: convId,
+            payload: payload,
+            outgoing: false,
+            time: DateTime.now(),
+            senderOverride: from,
+          ),
+          rawForDb: dbRaw,
+        );
+      } else {
+        await _add(
+          Message.fromPayload(
+            peer: from,
+            payload: payload,
+            outgoing: false,
+            time: DateTime.now(),
+          ),
+          rawForDb: plaintext,
+        );
+      }
       // 统一 ACK，通知服务端删除已落盘密文
       _sendAck(raw['id']);
       // 若一次性预钥被消费，后台补充上传新预钥
@@ -519,90 +598,274 @@ class ChatClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 发送文本消息（必要时先建立会话）。
-  ///
-  /// 每次发送前按缓存周期校验对方身份钥；若变化抛 [IdentityChangedException]，不发送。
-  Future<void> send(String to, String text) {
+  /// 刷新当前用户所在的群组列表。
+  Future<void> refreshGroups() async {
+    if (_disposed || _api == null) return;
+    final list = await _api!.listGroups();
+    for (final g in list) {
+      _groups[g.id] = g;
+      if (!_contacts.contains(g.conversationId)) {
+        _contacts.add(g.conversationId);
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> _fetchGroupQuietly(String groupId) async {
+    if (_disposed || _api == null) return;
+    try {
+      final g = await _api!.getGroup(groupId);
+      _groups[g.id] = g;
+      if (!_contacts.contains(g.conversationId)) {
+        _contacts.insert(0, g.conversationId);
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('拉取群组信息失败($groupId): $e');
+    }
+  }
+
+  /// 创建新群组。
+  Future<GroupInfo> createGroup(String name, List<String> members) async {
+    final g = await _api!.createGroup(name, members);
+    _groups[g.id] = g;
+    _bumpContact(g.conversationId);
+    notifyListeners();
+    return g;
+  }
+
+  /// 邀请新成员加入群组。
+  Future<GroupInfo> addGroupMember(String groupId, String memberUsername) async {
+    final g = await _api!.addGroupMember(groupId, memberUsername);
+    _groups[g.id] = g;
+    notifyListeners();
+    return g;
+  }
+
+  /// 退出群组并从会话列表移除。
+  Future<void> leaveGroup(String groupId) async {
+    await _api!.leaveGroup(groupId);
+    final convId = 'group:$groupId';
+    _groups.remove(groupId);
+    _contacts.remove(convId);
+    _conversations.remove(convId);
+    notifyListeners();
+  }
+
+  /// 下载并端到端解密视频/文件附件（带内存缓存）。
+  Future<Uint8List> downloadAndDecryptAttachment(Message msg) async {
+    final attId = msg.attachmentId;
+    final key = msg.attachmentKey;
+    final nonce = msg.attachmentNonce;
+    if (attId == null || key == null || nonce == null) {
+      throw Exception('附件元信息缺失');
+    }
+    final cached = _attachmentCache[attId];
+    if (cached != null) return cached;
+
+    final ciphertext = await _api!.downloadAttachment(attId);
+    final plaintext = decryptAttachmentBytes(
+      ciphertext: ciphertext,
+      keyBase64: key,
+      nonceBase64: nonce,
+    );
+    if (plaintext.length <= 20 * 1024 * 1024) {
+      _attachmentCache[attId] = plaintext;
+    }
+    return plaintext;
+  }
+
+  /// 发送文本消息（支持单聊与群聊）。
+  Future<void> send(String target, String text) {
+    final group = groupOf(target);
+    final wire = MessagePayload.encodeText(
+      text,
+      groupId: group?.id,
+      groupName: group?.name,
+    );
+    final localRaw = group == null
+        ? wire
+        : MessagePayload.attachSender(wire, username);
     final msg = Message(
-      peer: to,
+      peer: target,
       text: text,
       outgoing: true,
       time: DateTime.now(),
+      kind: MessageKind.text,
+      sender: username,
     );
-    return _encryptAndSend(to, text, msg);
+    return _encryptAndSend(target, wire, localRaw, msg);
   }
 
-  /// 发送图片消息（图片 bytes 将作为加密载荷通过 Signal 会话发送）。
+  /// 发送图片消息（支持单聊与群聊）。
   Future<void> sendImage(
-    String to,
+    String target,
     Uint8List imageBytes, {
     String mime = 'image/jpeg',
     String? name,
   }) {
+    final group = groupOf(target);
     final wire = MessagePayload.encodeImage(
       bytes: imageBytes,
       mime: mime,
       name: name,
+      groupId: group?.id,
+      groupName: group?.name,
     );
+    final localRaw = group == null
+        ? wire
+        : MessagePayload.attachSender(wire, username);
     final msg = Message(
-      peer: to,
+      peer: target,
       text: '[图片]',
       outgoing: true,
       time: DateTime.now(),
+      kind: MessageKind.image,
+      sender: username,
       imageBytes: imageBytes,
       imageMime: mime,
       imageName: name,
     );
-    return _encryptAndSend(to, wire, msg);
+    return _encryptAndSend(target, wire, localRaw, msg);
   }
 
-  Future<void> _encryptAndSend(String to, String rawPayload, Message localMsg) async {
+  /// 发送视频消息（先在本地 AES-256-GCM-SIV 加密上传密文，再经 Signal 发送密钥与指针）。
+  Future<void> sendVideo(
+    String target,
+    Uint8List videoBytes, {
+    required String name,
+    String mime = 'video/mp4',
+  }) {
+    return _sendEncryptedAttachment(
+      target: target,
+      bytes: videoBytes,
+      isVideo: true,
+      name: name,
+      mime: mime,
+    );
+  }
+
+  /// 发送通用文件消息（同样全链路端到端加密）。
+  Future<void> sendFile(
+    String target,
+    Uint8List fileBytes, {
+    required String name,
+    String mime = 'application/octet-stream',
+  }) {
+    return _sendEncryptedAttachment(
+      target: target,
+      bytes: fileBytes,
+      isVideo: false,
+      name: name,
+      mime: mime,
+    );
+  }
+
+  Future<void> _sendEncryptedAttachment({
+    required String target,
+    required Uint8List bytes,
+    required bool isVideo,
+    required String name,
+    required String mime,
+  }) async {
+    if (!_connected || _channel == null) {
+      throw Exception('当前未连接到服务器，请等待重连后再发');
+    }
+    if (bytes.isEmpty) {
+      throw Exception('文件为空，无法发送');
+    }
+    if (bytes.length > MessagePayload.maxAttachmentBytes) {
+      throw Exception('文件超过 50 MB 限制');
+    }
+
+    final enc = encryptAttachmentBytes(bytes);
+    final attId = await _api!.uploadAttachment(enc.ciphertext);
+    if (bytes.length <= 20 * 1024 * 1024) {
+      _attachmentCache[attId] = bytes;
+    }
+
+    final group = groupOf(target);
+    final wire = MessagePayload.encodeAttachment(
+      isVideo: isVideo,
+      attachmentId: attId,
+      key: enc.keyBase64,
+      nonce: enc.nonceBase64,
+      name: name,
+      mime: mime,
+      size: bytes.length,
+      groupId: group?.id,
+      groupName: group?.name,
+    );
+    final localRaw = group == null
+        ? wire
+        : MessagePayload.attachSender(wire, username);
+    final msg = Message(
+      peer: target,
+      text: isVideo ? '[视频] $name' : '[文件] $name',
+      outgoing: true,
+      time: DateTime.now(),
+      kind: isVideo ? MessageKind.video : MessageKind.file,
+      sender: username,
+      imageMime: mime,
+      imageName: name,
+      attachmentId: attId,
+      attachmentKey: enc.keyBase64,
+      attachmentNonce: enc.nonceBase64,
+      fileSize: bytes.length,
+    );
+    await _encryptAndSend(target, wire, localRaw, msg);
+  }
+
+  Future<void> _encryptAndSend(
+    String target,
+    String wirePayload,
+    String localRawForDb,
+    Message localMsg,
+  ) async {
     if (!_connected || _channel == null) {
       throw Exception('当前未连接到服务器，请等待重连后再发');
     }
     try {
-      final hasSess = await _crypto!.hasSession(to);
-      final lastChecked = _lastKeyChecked[to];
-      final needKeyCheck = !hasSess ||
-          lastChecked == null ||
-          DateTime.now().difference(lastChecked) > _keyCheckTtl;
-
-      if (needKeyCheck) {
-        final bundle = await _api!.fetchKeys(to);
-        if (!await _crypto!.verifyIdentity(to, bundle)) {
-          throw IdentityChangedException(to, bundle);
+      if (isGroupConversation(target)) {
+        final gid = groupIdOf(target);
+        var group = _groups[gid];
+        if (group == null) {
+          group = await _api!.getGroup(gid);
+          _groups[gid] = group;
         }
-        if (!hasSess) {
-          await _crypto!.establishSession(to, bundle);
+        final others = group.members.where((m) => m != username).toList();
+        if (others.isEmpty) {
+          throw Exception('群内没有其他成员');
         }
-        _lastKeyChecked[to] = DateTime.now();
+        final failedPeers = <String>[];
+        var sentCount = 0;
+        for (final member in others) {
+          try {
+            await _sendToSinglePeer(member, wirePayload);
+            sentCount++;
+          } on IdentityChangedException {
+            rethrow;
+          } catch (e) {
+            debugPrint('群消息发给 $member 失败: $e');
+            failedPeers.add(member);
+          }
+        }
+        if (sentCount == 0) {
+          throw Exception(
+            '群内所有成员均发送失败（可能尚未登录初始化密钥）: ${failedPeers.join(", ")}',
+          );
+        }
+        await _add(localMsg, rawForDb: localRawForDb);
+        if (failedPeers.isNotEmpty) {
+          _addSystemNotice(
+            target,
+            '⚠ 以下成员暂未初始化密钥，本次未送达: ${failedPeers.join(", ")}',
+          );
+        }
+      } else {
+        await _sendToSinglePeer(target, wirePayload);
+        await _add(localMsg, rawForDb: localRawForDb);
       }
-
-      final b64 = await _crypto!.encrypt(to, rawPayload);
-      final msgId = _genId();
-      final sentCompleter = Completer<void>();
-      _pendingSends[msgId] = sentCompleter;
-
-      try {
-        _channel!.sink.add(jsonEncode({
-          'type': 'message',
-          'to': to,
-          'id': msgId,
-          'ciphertext': b64,
-        }));
-        await sentCompleter.future.timeout(
-          _sendAckTimeout,
-          onTimeout: () {
-            _pendingSends.remove(msgId);
-            throw TimeoutException('服务器未响应，请检查网络');
-          },
-        );
-      } catch (e) {
-        _pendingSends.remove(msgId);
-        rethrow;
-      }
-
-      await _add(localMsg, rawForDb: rawPayload);
     } on IdentityChangedException catch (e) {
       // 记下待核对状态与对应公钥包，供 UI 弹窗核对与确认
       final peerIdentity = PublicKey.deserialize(
@@ -612,6 +875,49 @@ class ChatClient extends ChangeNotifier {
       _pendingIdentityChange[e.peer] =
           await _crypto!.safetyNumberWithKey(e.peer, peerIdentity);
       notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<void> _sendToSinglePeer(String to, String wirePayload) async {
+    final hasSess = await _crypto!.hasSession(to);
+    final lastChecked = _lastKeyChecked[to];
+    final needKeyCheck = !hasSess ||
+        lastChecked == null ||
+        DateTime.now().difference(lastChecked) > _keyCheckTtl;
+
+    if (needKeyCheck) {
+      final bundle = await _api!.fetchKeys(to);
+      if (!await _crypto!.verifyIdentity(to, bundle)) {
+        throw IdentityChangedException(to, bundle);
+      }
+      if (!hasSess) {
+        await _crypto!.establishSession(to, bundle);
+      }
+      _lastKeyChecked[to] = DateTime.now();
+    }
+
+    final b64 = await _crypto!.encrypt(to, wirePayload);
+    final msgId = _genId();
+    final sentCompleter = Completer<void>();
+    _pendingSends[msgId] = sentCompleter;
+
+    try {
+      _channel!.sink.add(jsonEncode({
+        'type': 'message',
+        'to': to,
+        'id': msgId,
+        'ciphertext': b64,
+      }));
+      await sentCompleter.future.timeout(
+        _sendAckTimeout,
+        onTimeout: () {
+          _pendingSends.remove(msgId);
+          throw TimeoutException('服务器未响应，请检查网络');
+        },
+      );
+    } catch (e) {
+      _pendingSends.remove(msgId);
       rethrow;
     }
   }
@@ -681,12 +987,21 @@ class ChatClient extends ChangeNotifier {
       text: m.text,
       outgoing: m.outgoing,
       time: m.time,
+      kind: m.kind,
+      sender: m.sender,
       imageBytes: m.imageBytes,
       imageMime: m.imageMime,
       imageName: m.imageName,
+      attachmentId: m.attachmentId,
+      attachmentKey: m.attachmentKey,
+      attachmentNonce: m.attachmentNonce,
+      fileSize: m.fileSize,
     );
     _conversations.putIfAbsent(m.peer, () => []).add(stored);
-    _lastPreviews[m.peer] = stored.previewText;
+    _lastPreviews[m.peer] =
+        (isGroupConversation(m.peer) && !stored.outgoing && stored.sender != null)
+            ? '${stored.sender}: ${stored.previewText}'
+            : stored.previewText;
     _bumpContact(m.peer);
     notifyListeners();
   }
@@ -699,7 +1014,25 @@ class ChatClient extends ChangeNotifier {
       final last = await _db!.loadLastMessage(peer);
       if (last != null) {
         final payload = MessagePayload.decode(last.text);
-        _lastPreviews[peer] = payload.isImage ? '[图片]' : payload.text;
+        if (payload.isGroup && !_groups.containsKey(payload.groupId!)) {
+          _groups[payload.groupId!] = GroupInfo(
+            id: payload.groupId!,
+            name: payload.groupName ?? '群聊',
+            createdBy: '',
+            members: [username],
+          );
+        }
+        final preview = payload.isImage
+            ? '[图片]'
+            : payload.isVideo
+                ? '[视频] ${payload.imageName ?? ''}'
+                : payload.isFile
+                    ? '[文件] ${payload.imageName ?? ''}'
+                    : payload.text;
+        _lastPreviews[peer] =
+            (isGroupConversation(peer) && !last.outgoing && payload.sender != null)
+                ? '${payload.sender}: $preview'
+                : preview;
       }
     }
   }

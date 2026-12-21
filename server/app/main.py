@@ -2,16 +2,27 @@
 import asyncio
 import base64
 import json
+import re
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from . import messaging, security
-from .db import cleanup_pending_messages, get_conn, init_db
+from .db import (
+    ATTACHMENTS_DIR,
+    cleanup_expired_attachments,
+    cleanup_pending_messages,
+    get_conn,
+    init_db,
+)
 
 SESSION_DAYS = 30
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MB 加密附件上限
+_SAFE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 # 过期会话与未投递密文的清理间隔（秒）。
 _CLEANUP_INTERVAL_SECONDS = 60 * 60  # 每小时
@@ -28,11 +39,14 @@ async def _cleanup_loop() -> None:
                     (datetime.now(timezone.utc).isoformat(),),
                 )
             removed = cleanup_pending_messages()
-            if removed:
+            removed_att = cleanup_expired_attachments()
+            if removed or removed_att:
                 import logging
 
                 logging.getLogger("uvicorn").info(
-                    "cleaned %d expired pending messages", removed
+                    "cleaned %d expired pending messages, %d expired attachments",
+                    removed,
+                    removed_att,
                 )
         except Exception:
             # 清理失败不影响主流程
@@ -229,6 +243,233 @@ def get_keys(username: str, user: dict = Depends(get_current_user)) -> dict:
         "kyber_prekey_pub": base64.b64encode(row["kyber_prekey_pub"]).decode(),
         "kyber_prekey_sig": base64.b64encode(row["kyber_prekey_sig"]).decode(),
     }
+
+
+# ---------- 加密附件（视频 / 文件密文暂存） ----------
+
+@app.post("/api/attachments")
+async def upload_attachment(
+    request: Request,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    """上传客户端已端到端加密的二进制密文，服务端不保存文件名与明文。"""
+    ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+    att_id = uuid.uuid4().hex
+    target = ATTACHMENTS_DIR / f"{att_id}.bin"
+    total = 0
+    try:
+        with target.open("wb") as f:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_ATTACHMENT_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"附件过大，上限 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB",
+                    )
+                f.write(chunk)
+    except HTTPException:
+        target.unlink(missing_ok=True)
+        raise
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="上传附件失败")
+
+    if total == 0:
+        target.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="附件为空")
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO attachments (id, uploader_id, size) VALUES (?, ?, ?)",
+            (att_id, user["user_id"], total),
+        )
+    return {"id": att_id, "size": total}
+
+
+@app.get("/api/attachments/{attachment_id}")
+def download_attachment(
+    attachment_id: str,
+    user: dict = Depends(get_current_user),
+):
+    if not _SAFE_ID_RE.match(attachment_id):
+        raise HTTPException(status_code=400, detail="无效的附件 ID")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM attachments WHERE id = ?",
+            (attachment_id,),
+        ).fetchone()
+    target = ATTACHMENTS_DIR / f"{attachment_id}.bin"
+    if row is None or not target.is_file():
+        raise HTTPException(status_code=404, detail="附件不存在或已过期")
+    return FileResponse(target, media_type="application/octet-stream")
+
+
+# ---------- 群组管理（仅存成员关系元数据，消息端到端加密） ----------
+
+class CreateGroupRequest(BaseModel):
+    name: str
+    members: list[str]
+
+
+class AddMemberRequest(BaseModel):
+    username: str
+
+
+def _serialize_group(conn, group_id: str) -> dict | None:
+    g = conn.execute(
+        """
+        SELECT g.id, g.name, u.username AS created_by
+        FROM groups g JOIN users u ON u.id = g.created_by
+        WHERE g.id = ?
+        """,
+        (group_id,),
+    ).fetchone()
+    if g is None:
+        return None
+    members = [
+        r["username"]
+        for r in conn.execute(
+            """
+            SELECT u.username
+            FROM group_members gm JOIN users u ON u.id = gm.user_id
+            WHERE gm.group_id = ?
+            ORDER BY gm.joined_at, u.username
+            """,
+            (group_id,),
+        ).fetchall()
+    ]
+    return {
+        "id": g["id"],
+        "name": g["name"],
+        "created_by": g["created_by"],
+        "members": members,
+    }
+
+
+@app.post("/api/groups")
+def create_group(
+    req: CreateGroupRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    name = req.name.strip()
+    if not name or len(name) > 64:
+        raise HTTPException(status_code=400, detail="群名称长度需在 1~64 字符之间")
+
+    requested = {m.strip() for m in req.members if m.strip()}
+    requested.add(user["username"])
+    if len(requested) < 2:
+        raise HTTPException(status_code=400, detail="群组至少需要 2 名成员")
+
+    with get_conn() as conn:
+        placeholders = ",".join("?" for _ in requested)
+        rows = conn.execute(
+            f"SELECT id, username FROM users WHERE username IN ({placeholders})",
+            tuple(requested),
+        ).fetchall()
+        found = {r["username"]: r["id"] for r in rows}
+        missing = sorted(requested - found.keys())
+        if missing:
+            raise HTTPException(
+                status_code=404,
+                detail=f"以下用户不存在: {', '.join(missing)}",
+            )
+
+        group_id = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO groups (id, name, created_by) VALUES (?, ?, ?)",
+            (group_id, name, user["user_id"]),
+        )
+        for uid in found.values():
+            conn.execute(
+                "INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)",
+                (group_id, uid),
+            )
+        return _serialize_group(conn, group_id)
+
+
+@app.get("/api/groups")
+def list_groups(user: dict = Depends(get_current_user)) -> list[dict]:
+    with get_conn() as conn:
+        gids = [
+            r["group_id"]
+            for r in conn.execute(
+                """
+                SELECT gm.group_id
+                FROM group_members gm JOIN groups g ON g.id = gm.group_id
+                WHERE gm.user_id = ?
+                ORDER BY g.created_at DESC
+                """,
+                (user["user_id"],),
+            ).fetchall()
+        ]
+        result = []
+        for gid in gids:
+            g = _serialize_group(conn, gid)
+            if g is not None:
+                result.append(g)
+        return result
+
+
+@app.get("/api/groups/{group_id}")
+def get_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
+    with get_conn() as conn:
+        is_member = conn.execute(
+            "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, user["user_id"]),
+        ).fetchone()
+        if is_member is None:
+            raise HTTPException(status_code=404, detail="群组不存在或无权访问")
+        g = _serialize_group(conn, group_id)
+        if g is None:
+            raise HTTPException(status_code=404, detail="群组不存在")
+        return g
+
+
+@app.post("/api/groups/{group_id}/members")
+def add_group_member(
+    group_id: str,
+    req: AddMemberRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    target_name = req.username.strip()
+    if not target_name:
+        raise HTTPException(status_code=400, detail="用户名不能为空")
+    with get_conn() as conn:
+        is_member = conn.execute(
+            "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, user["user_id"]),
+        ).fetchone()
+        if is_member is None:
+            raise HTTPException(status_code=403, detail="非群成员无法邀请")
+        target = conn.execute(
+            "SELECT id FROM users WHERE username = ?",
+            (target_name,),
+        ).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"用户 {target_name} 不存在")
+        conn.execute(
+            "INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)",
+            (group_id, target["id"]),
+        )
+        return _serialize_group(conn, group_id)
+
+
+@app.delete("/api/groups/{group_id}/members/me")
+def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
+    with get_conn() as conn:
+        conn.execute(
+            "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
+            (group_id, user["user_id"]),
+        )
+        remain = conn.execute(
+            "SELECT COUNT(*) FROM group_members WHERE group_id = ?",
+            (group_id,),
+        ).fetchone()[0]
+        if remain == 0:
+            conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+    return {"status": "ok"}
 
 
 # ---------- WebSocket ----------

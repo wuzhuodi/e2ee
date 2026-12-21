@@ -1,15 +1,33 @@
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../chat_client.dart';
 import '../crypto.dart';
 import '../image_utils.dart';
+import '../message_payload.dart';
+import 'video_player_page.dart';
+
+class _PendingAttachment {
+  const _PendingAttachment({
+    required this.bytes,
+    required this.name,
+    required this.mime,
+    required this.isVideo,
+  });
+
+  final Uint8List bytes;
+  final String name;
+  final String mime;
+  final bool isVideo;
+}
 
 class ChatPage extends StatefulWidget {
   const ChatPage({super.key, required this.client, required this.peer});
@@ -25,9 +43,13 @@ class _ChatPageState extends State<ChatPage> {
   final _input = TextEditingController();
   final _picker = ImagePicker();
   PreparedImage? _pendingImage;
-  bool _preparingImage = false;
+  _PendingAttachment? _pendingAttachment;
+  final Set<String> _downloadingAttachments = {};
+  bool _preparingMedia = false;
   bool _sending = false;
   bool _loadingMore = false;
+
+  bool get _isGroup => ChatClient.isGroupConversation(widget.peer);
 
   @override
   void initState() {
@@ -52,26 +74,32 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _send() async {
-    if (_sending || _preparingImage) return;
-    final pending = _pendingImage;
+    if (_sending || _preparingMedia) return;
+    final pendingImg = _pendingImage;
+    final pendingAtt = _pendingAttachment;
     final text = _input.text.trim();
-    if (pending == null && text.isEmpty) return;
+    if (pendingImg == null && pendingAtt == null && text.isEmpty) return;
 
     setState(() => _sending = true);
     try {
-      if (pending != null) {
-        final imageSent = await _sendPendingImage(pending);
-        if (!imageSent) return;
+      if (pendingImg != null) {
+        final sent = await _sendPendingImage(pendingImg);
+        if (!sent) return;
+      }
+
+      if (pendingAtt != null) {
+        final sent = await _sendPendingAttachment(pendingAtt);
+        if (!sent) return;
       }
 
       if (text.isNotEmpty) {
         try {
           await widget.client.send(widget.peer, text);
           _input.clear();
-        } on IdentityChangedException {
-          // 身份钥变化 -> 弹安全码核对
+        } on IdentityChangedException catch (e) {
           if (!mounted) return;
           await _showIdentityChangeDialog(
+            targetPeer: e.peer,
             retrySend: () => widget.client.send(widget.peer, text),
             onSuccess: _input.clear,
           );
@@ -96,10 +124,11 @@ class _ChatPageState extends State<ChatPage> {
       );
       if (mounted) setState(() => _pendingImage = null);
       return true;
-    } on IdentityChangedException {
+    } on IdentityChangedException catch (e) {
       if (!mounted) return false;
       var sent = false;
       await _showIdentityChangeDialog(
+        targetPeer: e.peer,
         retrySend: () => widget.client.sendImage(
           widget.peer,
           prepared.bytes,
@@ -115,7 +144,84 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
-  Future<ImageSource?> _chooseImageSource() async {
+  Future<bool> _sendPendingAttachment(_PendingAttachment att) async {
+    Future<void> doSend() {
+      if (att.isVideo) {
+        return widget.client.sendVideo(
+          widget.peer,
+          att.bytes,
+          name: att.name,
+          mime: att.mime,
+        );
+      }
+      return widget.client.sendFile(
+        widget.peer,
+        att.bytes,
+        name: att.name,
+        mime: att.mime,
+      );
+    }
+
+    try {
+      await doSend();
+      if (mounted) setState(() => _pendingAttachment = null);
+      return true;
+    } on IdentityChangedException catch (e) {
+      if (!mounted) return false;
+      var sent = false;
+      await _showIdentityChangeDialog(
+        targetPeer: e.peer,
+        retrySend: doSend,
+        onSuccess: () {
+          sent = true;
+          if (mounted) setState(() => _pendingAttachment = null);
+        },
+      );
+      return sent;
+    }
+  }
+
+  Future<void> _showAttachMenu() async {
+    if (_preparingMedia || _sending) return;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.image_outlined),
+              title: const Text('发送图片'),
+              subtitle: const Text('相册 / 拍照 / 本地图片'),
+              onTap: () => Navigator.pop(ctx, 'image'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.videocam_outlined),
+              title: const Text('发送视频'),
+              subtitle: const Text('端到端加密传输，上限 50 MB'),
+              onTap: () => Navigator.pop(ctx, 'video'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.attach_file),
+              title: const Text('发送文件'),
+              subtitle: const Text('任意文档/压缩包等，端到端加密，上限 50 MB'),
+              onTap: () => Navigator.pop(ctx, 'file'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'image') {
+      await _pickImage();
+    } else if (choice == 'video') {
+      await _pickVideo();
+    } else if (choice == 'file') {
+      await _pickFile();
+    }
+  }
+
+  Future<ImageSource?> _chooseMediaSource({required bool isVideo}) async {
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       return showModalBottomSheet<ImageSource>(
         context: context,
@@ -124,13 +230,17 @@ class _ChatPageState extends State<ChatPage> {
             mainAxisSize: MainAxisSize.min,
             children: [
               ListTile(
-                leading: const Icon(Icons.photo_library_outlined),
-                title: const Text('从相册选择'),
+                leading: Icon(
+                  isVideo ? Icons.video_library_outlined : Icons.photo_library_outlined,
+                ),
+                title: Text(isVideo ? '从相册选择视频' : '从相册选择图片'),
                 onTap: () => Navigator.pop(ctx, ImageSource.gallery),
               ),
               ListTile(
-                leading: const Icon(Icons.camera_alt_outlined),
-                title: const Text('拍照'),
+                leading: Icon(
+                  isVideo ? Icons.videocam_outlined : Icons.camera_alt_outlined,
+                ),
+                title: Text(isVideo ? '拍摄视频' : '拍照'),
                 onTap: () => Navigator.pop(ctx, ImageSource.camera),
               ),
             ],
@@ -142,8 +252,8 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _pickImage() async {
-    if (_preparingImage || _sending) return;
-    final source = await _chooseImageSource();
+    if (_preparingMedia || _sending) return;
+    final source = await _chooseMediaSource(isVideo: false);
     if (source == null || !mounted) return;
 
     XFile? picked;
@@ -162,7 +272,7 @@ class _ChatPageState extends State<ChatPage> {
     }
     if (picked == null || !mounted) return;
 
-    setState(() => _preparingImage = true);
+    setState(() => _preparingMedia = true);
     try {
       final rawBytes = await picked.readAsBytes();
       final prepared = await prepareImageForSending(
@@ -170,22 +280,143 @@ class _ChatPageState extends State<ChatPage> {
         filename: picked.name,
       );
       if (!mounted) return;
-      setState(() => _pendingImage = prepared);
+      setState(() {
+        _pendingAttachment = null;
+        _pendingImage = prepared;
+      });
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('处理图片失败: $e')));
     } finally {
-      if (mounted) setState(() => _preparingImage = false);
+      if (mounted) setState(() => _preparingMedia = false);
     }
+  }
+
+  Future<void> _pickVideo() async {
+    if (_preparingMedia || _sending) return;
+    XFile? picked;
+    try {
+      if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+        final source = await _chooseMediaSource(isVideo: true);
+        if (source == null || !mounted) return;
+        picked = await _picker.pickVideo(source: source);
+      } else {
+        const videoGroup = XTypeGroup(
+          label: '视频',
+          extensions: ['mp4', 'mov', 'm4v', 'mkv', 'webm', 'avi'],
+        );
+        picked = await openFile(acceptedTypeGroups: [videoGroup]);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('选择视频失败: $e')));
+      return;
+    }
+    if (picked == null || !mounted) return;
+
+    setState(() => _preparingMedia = true);
+    try {
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty) {
+        throw const FormatException('视频文件为空');
+      }
+      if (bytes.length > MessagePayload.maxAttachmentBytes) {
+        throw const FormatException('视频超过 50 MB 上限，请选择更小的视频');
+      }
+      final name = picked.name.isNotEmpty
+          ? picked.name
+          : 'video_${DateTime.now().millisecondsSinceEpoch}.mp4';
+      if (!mounted) return;
+      setState(() {
+        _pendingImage = null;
+        _pendingAttachment = _PendingAttachment(
+          bytes: bytes,
+          name: name,
+          mime: _guessMime(name, isVideo: true),
+          isVideo: true,
+        );
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('读取视频失败: $e')));
+    } finally {
+      if (mounted) setState(() => _preparingMedia = false);
+    }
+  }
+
+  Future<void> _pickFile() async {
+    if (_preparingMedia || _sending) return;
+    XFile? picked;
+    try {
+      picked = await openFile();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('选择文件失败: $e')));
+      return;
+    }
+    if (picked == null || !mounted) return;
+
+    setState(() => _preparingMedia = true);
+    try {
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty) {
+        throw const FormatException('文件为空');
+      }
+      if (bytes.length > MessagePayload.maxAttachmentBytes) {
+        throw const FormatException('文件超过 50 MB 上限');
+      }
+      final name = picked.name.isNotEmpty
+          ? picked.name
+          : 'file_${DateTime.now().millisecondsSinceEpoch}';
+      final lowerExt = p.extension(name).toLowerCase();
+      final isVideo = const {'.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi'}
+          .contains(lowerExt);
+      if (!mounted) return;
+      setState(() {
+        _pendingImage = null;
+        _pendingAttachment = _PendingAttachment(
+          bytes: bytes,
+          name: name,
+          mime: _guessMime(name, isVideo: isVideo),
+          isVideo: isVideo,
+        );
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('读取文件失败: $e')));
+    } finally {
+      if (mounted) setState(() => _preparingMedia = false);
+    }
+  }
+
+  String _guessMime(String name, {required bool isVideo}) {
+    final ext = p.extension(name).toLowerCase();
+    return switch (ext) {
+      '.mp4' || '.m4v' => 'video/mp4',
+      '.mov' => 'video/quicktime',
+      '.webm' => 'video/webm',
+      '.mkv' => 'video/x-matroska',
+      '.avi' => 'video/x-msvideo',
+      '.pdf' => 'application/pdf',
+      '.zip' => 'application/zip',
+      '.txt' => 'text/plain',
+      '.json' => 'application/json',
+      _ => isVideo ? 'video/mp4' : 'application/octet-stream',
+    };
   }
 
   /// 身份钥变化：提示核对安全码，确认后接受并重发。
   Future<void> _showIdentityChangeDialog({
+    required String targetPeer,
     required Future<void> Function() retrySend,
     VoidCallback? onSuccess,
   }) async {
-    final sn = widget.client.pendingSafetyNumber(widget.peer) ?? '';
+    final sn = widget.client.pendingSafetyNumber(targetPeer) ?? '';
     if (!mounted) return;
     final accept = await showDialog<bool>(
       context: context,
@@ -202,8 +433,8 @@ class _ChatPageState extends State<ChatPage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              '对方的安全码发生了变更。这可能是对方更换了设备，'
+            Text(
+              '用户 "$targetPeer" 的安全码发生了变更。这可能是对方更换了设备，'
               '也可能是有人试图冒充（中间人攻击）。',
             ),
             const SizedBox(height: 12),
@@ -234,8 +465,7 @@ class _ChatPageState extends State<ChatPage> {
     if (!mounted) return;
     if (accept == true) {
       try {
-        await widget.client.acceptIdentityChange(widget.peer);
-        // 重发原消息
+        await widget.client.acceptIdentityChange(targetPeer);
         await retrySend();
         onSuccess?.call();
         if (!mounted) return;
@@ -247,21 +477,21 @@ class _ChatPageState extends State<ChatPage> {
             .showSnackBar(SnackBar(content: Text('接受失败: $e')));
       }
     } else {
-      widget.client.rejectIdentityChange(widget.peer);
+      widget.client.rejectIdentityChange(targetPeer);
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('已取消，未发送消息')));
     }
   }
 
-  Future<void> _showSafetyNumber() async {
+  Future<void> _showSafetyNumber(String peer) async {
     try {
-      final sn = await widget.client.safetyNumber(widget.peer);
+      final sn = await widget.client.safetyNumber(peer);
       if (!mounted) return;
       showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('安全码'),
+          title: Text('与 $peer 的安全码'),
           content: SelectableText(
             _format(sn),
             textAlign: TextAlign.center,
@@ -282,6 +512,261 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  Future<void> _showGroupInfo() async {
+    final group = widget.client.groupOf(widget.peer);
+    if (group == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.group),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${group.name}（${group.members.length} 人）',
+                      style: Theme.of(ctx).textTheme.titleMedium,
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      await _inviteMember(group.id);
+                    },
+                    icon: const Icon(Icons.person_add_outlined, size: 18),
+                    label: const Text('邀请'),
+                  ),
+                ],
+              ),
+              const Divider(),
+              ...group.members.map(
+                (m) => ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.person_outline),
+                  title: Text(m == widget.client.username ? '$m（我）' : m),
+                  trailing: m == widget.client.username
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.verified_user_outlined, size: 20),
+                          tooltip: '查看安全码',
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _showSafetyNumber(m);
+                          },
+                        ),
+                ),
+              ),
+              const Divider(),
+              SizedBox(
+                width: double.infinity,
+                child: TextButton.icon(
+                  style: TextButton.styleFrom(foregroundColor: Colors.red),
+                  icon: const Icon(Icons.exit_to_app),
+                  label: const Text('退出群聊'),
+                  onPressed: () async {
+                    Navigator.pop(ctx);
+                    try {
+                      await widget.client.leaveGroup(group.id);
+                      if (mounted) Navigator.pop(context);
+                    } catch (e) {
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('退出失败: $e')),
+                      );
+                    }
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _inviteMember(String groupId) async {
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('邀请新成员'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '对方用户名'),
+          onSubmitted: (_) => Navigator.pop(ctx, ctrl.text.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('邀请'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (name == null || name.isEmpty || !mounted) return;
+    try {
+      await widget.client.addGroupMember(groupId, name);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('已邀请 $name 加入群聊')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('邀请失败: $e')));
+    }
+  }
+
+  Future<void> _handleAttachmentAction(Message m, {required bool openDirectly}) async {
+    final attId = m.attachmentId;
+    if (attId == null || _downloadingAttachments.contains(attId)) return;
+
+    setState(() => _downloadingAttachments.add(attId));
+    try {
+      final bytes = await widget.client.downloadAndDecryptAttachment(m);
+      if (!mounted) return;
+      final fileName = _sanitizeFileName(
+        m.imageName,
+        fallbackExt: m.isVideo ? '.mp4' : '.bin',
+      );
+
+      // 桌面端：直接打开临时文件或弹出另存为
+      if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
+        if (openDirectly) {
+          final tempDir = await getTemporaryDirectory();
+          final outPath = p.join(tempDir.path, 'e2ee_${attId.substring(0, 8)}_$fileName');
+          await File(outPath).writeAsBytes(bytes, flush: true);
+          if (Platform.isWindows) {
+            await Process.run('cmd', ['/c', 'start', '', outPath]);
+          } else if (Platform.isMacOS) {
+            await Process.run('open', [outPath]);
+          } else {
+            await Process.run('xdg-open', [outPath]);
+          }
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已用系统默认程序打开: $fileName')),
+          );
+          return;
+        }
+        final ext = p.extension(fileName).replaceFirst('.', '').toLowerCase();
+        final location = await getSaveLocation(
+          suggestedName: fileName,
+          acceptedTypeGroups: [
+            if (ext.isNotEmpty) XTypeGroup(label: '文件', extensions: [ext]),
+          ],
+        );
+        if (location == null) return;
+        await File(location.path).writeAsBytes(bytes, flush: true);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已保存到: ${location.path}')),
+        );
+        return;
+      }
+
+      // 移动端（Android / iOS）
+      if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+        if (m.isVideo) {
+          final tempDir = await getTemporaryDirectory();
+          final tmpPath =
+              p.join(tempDir.path, 'e2ee_${attId.substring(0, 8)}_$fileName');
+          final tmpFile = File(tmpPath);
+          if (!await tmpFile.exists()) {
+            await tmpFile.writeAsBytes(bytes, flush: true);
+          }
+          if (openDirectly) {
+            if (!mounted) return;
+            await Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => VideoPlayerPage(
+                  file: tmpFile,
+                  title: fileName,
+                  onSave: (feedbackCtx) => _saveVideoFileToGallery(
+                    tmpPath,
+                    feedbackContext: feedbackCtx,
+                  ),
+                ),
+              ),
+            );
+            return;
+          }
+          if (!mounted) return;
+          await _saveVideoFileToGallery(tmpPath, feedbackContext: context);
+          return;
+        }
+
+        // 移动端通用文件：调起系统原生保存对话框（Android SAF / iOS 文件 App），由用户自由选择保存位置
+        final savedUri = await FilePicker.saveFile(
+          dialogTitle: '选择文件保存位置',
+          fileName: fileName,
+          bytes: bytes,
+          mimeType: m.imageMime ?? 'application/octet-stream',
+        );
+        if (!mounted) return;
+        if (savedUri == null) return; // 用户取消保存
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已保存文件: $fileName')),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('下载/解密附件失败: $e')));
+    } finally {
+      if (mounted) {
+        setState(() => _downloadingAttachments.remove(attId));
+      }
+    }
+  }
+
+  Future<void> _saveVideoFileToGallery(
+    String videoPath, {
+    required BuildContext feedbackContext,
+  }) async {
+    try {
+      final hasAccess = await Gal.hasAccess(toAlbum: false);
+      if (!hasAccess) {
+        final granted = await Gal.requestAccess(toAlbum: false);
+        if (!granted) {
+          if (!feedbackContext.mounted) return;
+          ScaffoldMessenger.of(feedbackContext).showSnackBar(
+            const SnackBar(content: Text('未获得相册权限，无法保存视频')),
+          );
+          return;
+        }
+      }
+      await Gal.putVideo(videoPath);
+      if (!feedbackContext.mounted) return;
+      ScaffoldMessenger.of(feedbackContext).showSnackBar(
+        const SnackBar(content: Text('视频已保存到系统相册')),
+      );
+    } on GalException catch (e) {
+      if (!feedbackContext.mounted) return;
+      ScaffoldMessenger.of(feedbackContext).showSnackBar(
+        SnackBar(content: Text('保存视频失败: ${e.type.message}')),
+      );
+    } catch (e) {
+      if (!feedbackContext.mounted) return;
+      ScaffoldMessenger.of(feedbackContext).showSnackBar(
+        SnackBar(content: Text('保存视频失败: $e')),
+      );
+    }
+  }
+
   String _format(String s) {
     final buf = StringBuffer();
     for (var i = 0; i < s.length; i += 5) {
@@ -298,99 +783,275 @@ class _ChatPageState extends State<ChatPage> {
     return '$h:$m';
   }
 
+  String _formatSize(int? bytes) {
+    if (bytes == null || bytes <= 0) return '';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+
+  String _sanitizeFileName(String? name, {required String fallbackExt}) {
+    final sanitized = (name ?? '')
+        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+        .trim();
+    if (sanitized.isEmpty) {
+      return 'e2ee_${DateTime.now().millisecondsSinceEpoch}$fallbackExt';
+    }
+    if (p.extension(sanitized).isEmpty) {
+      return '$sanitized$fallbackExt';
+    }
+    return sanitized;
+  }
+
+  Widget _buildAttachmentBubble(BuildContext context, Message m) {
+    final attId = m.attachmentId ?? '';
+    final busy = _downloadingAttachments.contains(attId);
+    final isDesktop =
+        !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+    final fg = m.outgoing
+        ? Theme.of(context).colorScheme.onPrimary
+        : Theme.of(context).colorScheme.onSurface;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: busy
+          ? null
+          : () => _handleAttachmentAction(
+                m,
+                openDirectly: isDesktop || m.isVideo,
+              ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                busy
+                    ? SizedBox(
+                        width: 28,
+                        height: 28,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.5,
+                          color: fg,
+                        ),
+                      )
+                    : Icon(
+                        m.isVideo
+                            ? Icons.play_circle_filled
+                            : Icons.insert_drive_file_outlined,
+                        size: 32,
+                        color: fg,
+                      ),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        m.imageName ?? (m.isVideo ? '加密视频' : '加密文件'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: fg,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${m.isVideo ? '加密视频' : '加密文件'} · ${_formatSize(m.fileSize)}',
+                        style: TextStyle(
+                          color: fg.withValues(alpha: 0.8),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isDesktop) ...[
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: fg,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 30),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleAttachmentAction(m, openDirectly: true),
+                    icon: Icon(
+                      m.isVideo ? Icons.play_arrow : Icons.open_in_new,
+                      size: 16,
+                    ),
+                    label: Text(m.isVideo ? '播放' : '打开'),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: fg,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 30),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleAttachmentAction(m, openDirectly: false),
+                    icon: const Icon(Icons.download_outlined, size: 16),
+                    label: const Text('另存为'),
+                  ),
+                ] else if (m.isVideo) ...[
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: fg,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 30),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleAttachmentAction(m, openDirectly: true),
+                    icon: const Icon(Icons.play_arrow, size: 16),
+                    label: const Text('播放'),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: fg,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 30),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleAttachmentAction(m, openDirectly: false),
+                    icon: const Icon(Icons.download_outlined, size: 16),
+                    label: const Text('保存到相册'),
+                  ),
+                ] else
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: fg,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 30),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleAttachmentAction(m, openDirectly: false),
+                    icon: const Icon(Icons.download_outlined, size: 16),
+                    label: const Text('解密另存为'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(widget.peer),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.verified_user_outlined),
-            tooltip: '安全码',
-            onPressed: _showSafetyNumber,
+    return ListenableBuilder(
+      listenable: widget.client,
+      builder: (context, _) {
+        final group = widget.client.groupOf(widget.peer);
+        final title = widget.client.conversationTitle(widget.peer);
+        final hasPendingKey =
+            !_isGroup && widget.client.pendingSafetyNumber(widget.peer) != null;
+        final connected = widget.client.connected;
+        final msgs = widget.client.messagesOf(widget.peer);
+        final hasMore = widget.client.hasMoreHistory(widget.peer);
+        final totalCount = msgs.length + (hasMore ? 1 : 0);
+
+        return Scaffold(
+          appBar: AppBar(
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title),
+                if (_isGroup && group != null)
+                  Text(
+                    '${group.members.length} 位成员 · 端到端加密',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+              ],
+            ),
+            actions: [
+              if (_isGroup)
+                IconButton(
+                  icon: const Icon(Icons.group_outlined),
+                  tooltip: '群成员与安全码',
+                  onPressed: _showGroupInfo,
+                )
+              else
+                IconButton(
+                  icon: const Icon(Icons.verified_user_outlined),
+                  tooltip: '安全码',
+                  onPressed: () => _showSafetyNumber(widget.peer),
+                ),
+            ],
           ),
-        ],
-      ),
-      body: Column(
-        children: [
-          ListenableBuilder(
-            listenable: widget.client,
-            builder: (context, _) {
-              final hasPendingKey =
-                  widget.client.pendingSafetyNumber(widget.peer) != null;
-              final connected = widget.client.connected;
-              if (connected && !hasPendingKey) return const SizedBox.shrink();
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (!connected)
-                    Material(
-                      color: Theme.of(context).colorScheme.errorContainer,
-                      child: InkWell(
-                        onTap: () => widget.client.reconnectNow(),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
+          body: Column(
+            children: [
+              if (!connected)
+                Material(
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  child: InkWell(
+                    onTap: () => widget.client.reconnectNow(),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.cloud_off,
+                            size: 15,
+                            color: Theme.of(context).colorScheme.onErrorContainer,
                           ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.cloud_off,
-                                size: 15,
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              widget.client.kickedByOtherDevice
+                                  ? '该账号已在其他设备登录（点此重新接管）'
+                                  : '当前已断线，重连后才能发送消息（点此重试）',
+                              style: TextStyle(
+                                fontSize: 12,
                                 color: Theme.of(context)
                                     .colorScheme
                                     .onErrorContainer,
                               ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  widget.client.kickedByOtherDevice
-                                      ? '该账号已在其他设备登录（点此重新接管）'
-                                      : '当前已断线，重连后才能发送消息（点此重试）',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onErrorContainer,
-                                  ),
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
-                  if (hasPendingKey)
-                    Material(
-                      color: Colors.orange.withValues(alpha: 0.15),
-                      child: ListTile(
-                        dense: true,
-                        leading: const Icon(
-                          Icons.warning_amber,
-                          color: Colors.orange,
-                        ),
-                        title: const Text('对方安全码已变更，需核对后信任'),
-                        trailing: TextButton(
-                          onPressed: () => _showIdentityChangeDialog(
-                            retrySend: () async {},
-                          ),
-                          child: const Text('核对'),
-                        ),
-                      ),
+                  ),
+                ),
+              if (hasPendingKey)
+                Material(
+                  color: Colors.orange.withValues(alpha: 0.15),
+                  child: ListTile(
+                    dense: true,
+                    leading: const Icon(
+                      Icons.warning_amber,
+                      color: Colors.orange,
                     ),
-                ],
-              );
-            },
-          ),
-          Expanded(
-            child: ListenableBuilder(
-              listenable: widget.client,
-              builder: (context, _) {
-                final msgs = widget.client.messagesOf(widget.peer);
-                final hasMore = widget.client.hasMoreHistory(widget.peer);
-                final totalCount = msgs.length + (hasMore ? 1 : 0);
-                return ListView.builder(
+                    title: const Text('对方安全码已变更，需核对后信任'),
+                    trailing: TextButton(
+                      onPressed: () => _showIdentityChangeDialog(
+                        targetPeer: widget.peer,
+                        retrySend: () async {},
+                      ),
+                      child: const Text('核对'),
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: ListView.builder(
                   reverse: true,
                   padding: const EdgeInsets.all(8),
                   itemCount: totalCount,
@@ -421,11 +1082,27 @@ class _ChatPageState extends State<ChatPage> {
                             ? CrossAxisAlignment.end
                             : CrossAxisAlignment.start,
                         children: [
+                          if (_isGroup && !m.outgoing && m.sender != null)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 6, top: 4),
+                              child: Text(
+                                m.sender!,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .labelSmall
+                                    ?.copyWith(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .primary,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                            ),
                           Container(
                             margin: const EdgeInsets.only(top: 4),
                             constraints: BoxConstraints(
                               maxWidth:
-                                  MediaQuery.of(context).size.width * 0.7,
+                                  MediaQuery.of(context).size.width * 0.72,
                             ),
                             decoration: BoxDecoration(
                               color: m.isImage
@@ -437,7 +1114,7 @@ class _ChatPageState extends State<ChatPage> {
                                           .surfaceContainerHighest,
                               borderRadius: BorderRadius.circular(16),
                             ),
-                            padding: m.isImage
+                            padding: (m.isImage || m.isAttachment)
                                 ? EdgeInsets.zero
                                 : const EdgeInsets.symmetric(
                                     horizontal: 12,
@@ -465,16 +1142,18 @@ class _ChatPageState extends State<ChatPage> {
                                       ),
                                     ),
                                   )
-                                : Text(
-                                    m.text,
-                                    style: TextStyle(
-                                      color: m.outgoing
-                                          ? Theme.of(context)
-                                              .colorScheme
-                                              .onPrimary
-                                          : null,
-                                    ),
-                                  ),
+                                : m.isAttachment
+                                    ? _buildAttachmentBubble(context, m)
+                                    : Text(
+                                        m.text,
+                                        style: TextStyle(
+                                          color: m.outgoing
+                                              ? Theme.of(context)
+                                                  .colorScheme
+                                                  .onPrimary
+                                              : null,
+                                        ),
+                                      ),
                           ),
                           Padding(
                             padding: const EdgeInsets.only(
@@ -499,118 +1178,186 @@ class _ChatPageState extends State<ChatPage> {
                       ),
                     );
                   },
-                );
-              },
-            ),
-          ),
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.all(8),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (_pendingImage != null)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 8),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Row(
-                        children: [
-                          GestureDetector(
-                            onTap: () => _showImagePreview(
-                              _pendingImage!.bytes,
-                              name: _pendingImage!.name,
-                              mime: _pendingImage!.mime,
-                            ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(8),
-                              child: Image.memory(
-                                _pendingImage!.bytes,
-                                width: 48,
-                                height: 48,
-                                fit: BoxFit.cover,
-                              ),
-                            ),
+                ),
+              ),
+              SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_pendingImage != null)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
                           ),
-                          const SizedBox(width: 10),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              GestureDetector(
+                                onTap: () => _showImagePreview(
+                                  _pendingImage!.bytes,
+                                  name: _pendingImage!.name,
+                                  mime: _pendingImage!.mime,
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: Image.memory(
+                                    _pendingImage!.bytes,
+                                    width: 48,
+                                    height: 48,
+                                    fit: BoxFit.cover,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _pendingImage!.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium,
+                                    ),
+                                    Text(
+                                      '${_formatSize(_pendingImage!.bytes.length)} · 点击发送按钮发送',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.close, size: 20),
+                                tooltip: '取消图片',
+                                onPressed: _sending
+                                    ? null
+                                    : () =>
+                                        setState(() => _pendingImage = null),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (_pendingAttachment != null)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                _pendingAttachment!.isVideo
+                                    ? Icons.videocam
+                                    : Icons.insert_drive_file,
+                                size: 32,
+                                color: Theme.of(context).colorScheme.primary,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      _pendingAttachment!.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium,
+                                    ),
+                                    Text(
+                                      '${_pendingAttachment!.isVideo ? '视频' : '文件'} · ${_formatSize(_pendingAttachment!.bytes.length)} · 点击发送按钮加密发送',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.close, size: 20),
+                                tooltip: '取消附件',
+                                onPressed: _sending
+                                    ? null
+                                    : () => setState(
+                                        () => _pendingAttachment = null),
+                              ),
+                            ],
+                          ),
+                        ),
+                      Row(
+                        children: [
+                          IconButton(
+                            icon: _preparingMedia
+                                ? const SizedBox(
+                                    width: 20,
+                                    height: 20,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.add_circle_outline),
+                            tooltip: '发送图片/视频/文件',
+                            onPressed: (_preparingMedia || _sending)
+                                ? null
+                                : _showAttachMenu,
+                          ),
                           Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  _pendingImage!.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodyMedium,
-                                ),
-                                Text(
-                                  '${(_pendingImage!.bytes.length / 1024).toStringAsFixed(0)} KB · 点击发送按钮发送',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ],
+                            child: TextField(
+                              controller: _input,
+                              decoration: const InputDecoration(
+                                hintText: '输入消息',
+                                border: OutlineInputBorder(),
+                              ),
+                              onSubmitted: (_) => _send(),
                             ),
                           ),
                           IconButton(
-                            icon: const Icon(Icons.close, size: 20),
-                            tooltip: '取消图片',
-                            onPressed: _sending
-                                ? null
-                                : () => setState(() => _pendingImage = null),
+                            icon: _sending
+                                ? const SizedBox(
+                                    width: 20,
+                                    height: 20,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.send),
+                            tooltip: '发送',
+                            onPressed:
+                                (_sending || _preparingMedia) ? null : _send,
                           ),
                         ],
                       ),
-                    ),
-                  Row(
-                    children: [
-                      IconButton(
-                        icon: _preparingImage
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            : const Icon(Icons.image_outlined),
-                        tooltip: '选择图片',
-                        onPressed:
-                            (_preparingImage || _sending) ? null : _pickImage,
-                      ),
-                      Expanded(
-                        child: TextField(
-                          controller: _input,
-                          decoration: const InputDecoration(
-                            hintText: '输入消息',
-                            border: OutlineInputBorder(),
-                          ),
-                          onSubmitted: (_) => _send(),
-                        ),
-                      ),
-                      IconButton(
-                        icon: _sending
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            : const Icon(Icons.send),
-                        tooltip: '发送',
-                        onPressed:
-                            (_sending || _preparingImage) ? null : _send,
-                      ),
                     ],
                   ),
-                ],
+                ),
               ),
-            ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 
@@ -715,13 +1462,20 @@ class _ChatPageState extends State<ChatPage> {
         final ext = p.extension(fileName).replaceFirst('.', '').toLowerCase();
         final typeGroup = XTypeGroup(
           label: '图片',
-          extensions: [if (ext.isNotEmpty) ext, 'jpg', 'jpeg', 'png', 'gif', 'webp'],
+          extensions: [
+            if (ext.isNotEmpty) ext,
+            'jpg',
+            'jpeg',
+            'png',
+            'gif',
+            'webp',
+          ],
         );
         final location = await getSaveLocation(
           suggestedName: fileName,
           acceptedTypeGroups: [typeGroup],
         );
-        if (location == null) return; // 用户取消了保存
+        if (location == null) return;
         await File(location.path).writeAsBytes(bytes, flush: true);
         if (!feedbackContext.mounted) return;
         ScaffoldMessenger.of(feedbackContext).showSnackBar(
@@ -754,15 +1508,6 @@ class _ChatPageState extends State<ChatPage> {
       'image/webp' => '.webp',
       _ => '.jpg',
     };
-    final sanitized = (name ?? '')
-        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
-        .trim();
-    if (sanitized.isEmpty) {
-      return 'e2ee_${DateTime.now().millisecondsSinceEpoch}$fallbackExt';
-    }
-    if (p.extension(sanitized).isEmpty) {
-      return '$sanitized$fallbackExt';
-    }
-    return sanitized;
+    return _sanitizeFileName(name, fallbackExt: fallbackExt);
   }
 }

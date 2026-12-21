@@ -14,6 +14,35 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  Future<void> _showCreateMenu() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.person_add_outlined),
+              title: const Text('发起单聊'),
+              onTap: () => Navigator.pop(ctx, 'dm'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.group_add_outlined),
+              title: const Text('创建群聊'),
+              onTap: () => Navigator.pop(ctx, 'group'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'dm') {
+      await _newChat();
+    } else if (choice == 'group') {
+      await _newGroup();
+    }
+  }
+
   Future<void> _newChat() async {
     final ctrl = TextEditingController();
     final name = await showDialog<String>(
@@ -44,6 +73,84 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _newGroup() async {
+    final nameCtrl = TextEditingController();
+    final membersCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('创建加密群聊'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '群名称',
+                hintText: '例如：测试群',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: membersCtrl,
+              decoration: const InputDecoration(
+                labelText: '成员用户名（逗号或空格分隔）',
+                hintText: '例如：2, 3（自动包含自己）',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('创建'),
+          ),
+        ],
+      ),
+    );
+    final groupName = nameCtrl.text.trim();
+    final rawMembers = membersCtrl.text;
+    nameCtrl.dispose();
+    membersCtrl.dispose();
+
+    if (ok != true || !mounted) return;
+    final members = rawMembers
+        .split(RegExp(r'[,，\s]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (groupName.isEmpty || members.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请填写群名称和至少一位其他成员')),
+      );
+      return;
+    }
+
+    try {
+      final group = await widget.client.createGroup(groupName, members);
+      if (!mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ChatPage(
+            client: widget.client,
+            peer: group.conversationId,
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('创建群聊失败: $e')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -68,12 +175,17 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
             actions: [
-              if (!connected)
-                IconButton(
-                  icon: const Icon(Icons.refresh),
-                  tooltip: '重新连接',
-                  onPressed: () => widget.client.reconnectNow(),
-                ),
+              IconButton(
+                icon: const Icon(Icons.refresh),
+                tooltip: connected ? '刷新群组' : '重新连接',
+                onPressed: () {
+                  if (!connected) {
+                    widget.client.reconnectNow();
+                  } else {
+                    widget.client.refreshGroups();
+                  }
+                },
+              ),
               IconButton(
                 icon: const Icon(Icons.settings),
                 onPressed: () => Navigator.push(
@@ -125,19 +237,30 @@ class _HomePageState extends State<HomePage> {
                 ),
               Expanded(
                 child: contacts.isEmpty
-                    ? const Center(child: Text('暂无会话，点右下角 + 开始新聊天'))
+                    ? const Center(child: Text('暂无会话，点右下角 + 开始单聊或群聊'))
                     : ListView.builder(
                         itemCount: contacts.length,
                         itemBuilder: (context, i) {
                           final peer = contacts[i];
+                          final isGroup = ChatClient.isGroupConversation(peer);
+                          final group = widget.client.groupOf(peer);
+                          final title = widget.client.conversationTitle(peer);
                           final last = widget.client.lastPreviewOf(peer);
-                          final hasKeyWarn =
+                          final hasKeyWarn = !isGroup &&
                               widget.client.pendingSafetyNumber(peer) != null;
                           return ListTile(
-                            leading: const CircleAvatar(child: Icon(Icons.person)),
+                            leading: CircleAvatar(
+                              child: Icon(isGroup ? Icons.group : Icons.person),
+                            ),
                             title: Row(
                               children: [
-                                Expanded(child: Text(peer)),
+                                Expanded(
+                                  child: Text(
+                                    isGroup && group != null
+                                        ? '$title (${group.members.length})'
+                                        : title,
+                                  ),
+                                ),
                                 if (hasKeyWarn)
                                   const Icon(
                                     Icons.warning_amber,
@@ -167,7 +290,7 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
           floatingActionButton: FloatingActionButton(
-            onPressed: _newChat,
+            onPressed: _showCreateMenu,
             child: const Icon(Icons.add),
           ),
         );
