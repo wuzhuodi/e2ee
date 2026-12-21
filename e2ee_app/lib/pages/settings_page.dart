@@ -569,9 +569,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 leading: Icon(Icons.info_outline),
                 title: Text('关于'),
                 subtitle: Text(
-                  '端到端加密聊天 · 本地信封加密加固版\n'
-                  'Signal 协议 (X3DH + Double Ratchet + Kyber)\n'
-                  'Argon2id + AES-256-GCM-SIV 本地保险库',
+                  '端到端加密聊天 v1.0.0\n'
+                  '© Wu Zhuodi 版权所有',
                 ),
               ),
               const Divider(),
