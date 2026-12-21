@@ -277,18 +277,36 @@ class ChatClient extends ChangeNotifier {
       dbSubkeyHex: vaultSession.dbSubkeyHex,
     );
     await _loadHistorySummary();
+    if (allowOffline) {
+      // 本地解锁完成后立即进入主页，公钥同步与群组拉取在后台异步执行，避免网络不通时卡在解锁页
+      unawaited(_syncInitialOnline());
+      unawaited(_connectWs());
+    } else {
+      await _syncKeys();
+      unawaited(refreshGroups().catchError((Object e) {
+        debugPrint('初始化刷新群组失败: $e');
+      }));
+      await _connectWs();
+    }
+    notifyListeners();
+  }
+
+  Future<void> _syncInitialOnline() async {
     try {
       await _syncKeys();
       await refreshGroups();
     } on ApiException catch (e) {
-      if (e.isUnauthorized || !allowOffline) rethrow;
-      debugPrint('上传公钥失败（将稍后重试）: $e');
+      if (e.isUnauthorized) {
+        await clearSavedSession();
+        _reconnecting = false;
+        _error = '登录已过期，请重新登录';
+        notifyListeners();
+        return;
+      }
+      debugPrint('后台同步公钥/群组失败（重连后将自动重试）: $e');
     } catch (e) {
-      if (!allowOffline) rethrow;
       debugPrint('离线启动（将后台重连）: $e');
     }
-    await _connectWs();
-    notifyListeners();
   }
 
   /// 更新本地安全锁与通知偏好。

@@ -1,7 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 /// 群组信息（仅包含成员列表与群名元数据）。
 class GroupInfo {
@@ -52,14 +56,45 @@ class Api {
   static const Duration _timeout = Duration(seconds: 15);
   static const Duration _attachmentTimeout = Duration(seconds: 120);
 
+  /// 创建带连接超时与短空闲超时的 HTTP 客户端，避免 iOS 切后台后复用陈旧连接卡死。
+  static http.Client _newClient() {
+    if (kIsWeb) return http.Client();
+    final inner = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 5);
+    return IOClient(inner);
+  }
+
+  static Future<T> _runWithClient<T>(
+    Future<T> Function(http.Client client) fn,
+    String targetUrl,
+    Duration timeout,
+  ) async {
+    final client = _newClient();
+    try {
+      return await fn(client).timeout(
+        timeout,
+        onTimeout: () => throw TimeoutException(
+          '连接超时（$targetUrl），请检查服务器地址、本地网络权限或防火墙',
+          timeout,
+        ),
+      );
+    } finally {
+      client.close();
+    }
+  }
+
   static Future<Api> login(String base, String username, String password) async {
-    final resp = await http
-        .post(
-          Uri.parse('$base/api/login'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'username': username, 'password': password}),
-        )
-        .timeout(_timeout);
+    final url = '$base/api/login';
+    final resp = await _runWithClient(
+      (c) => c.post(
+        Uri.parse(url),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'username': username, 'password': password}),
+      ),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -74,22 +109,28 @@ class Api {
 
   Future<void> logout() async {
     try {
-      await http
-          .post(Uri.parse('$base/api/logout'), headers: _auth)
-          .timeout(const Duration(seconds: 3));
+      final url = '$base/api/logout';
+      await _runWithClient(
+        (c) => c.post(Uri.parse(url), headers: _auth),
+        url,
+        const Duration(seconds: 3),
+      );
     } catch (_) {
       // 登出吊销尽力而为，不阻断本地清理
     }
   }
 
   Future<void> uploadKeys(Map<String, dynamic> bundle) async {
-    final resp = await http
-        .post(
-          Uri.parse('$base/api/keys'),
-          headers: {..._auth, 'Content-Type': 'application/json'},
-          body: jsonEncode(bundle),
-        )
-        .timeout(_timeout);
+    final url = '$base/api/keys';
+    final resp = await _runWithClient(
+      (c) => c.post(
+        Uri.parse(url),
+        headers: {..._auth, 'Content-Type': 'application/json'},
+        body: jsonEncode(bundle),
+      ),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -99,12 +140,12 @@ class Api {
   }
 
   Future<Map<String, dynamic>> fetchKeys(String username) async {
-    final resp = await http
-        .get(
-          Uri.parse('$base/api/keys/$username'),
-          headers: _auth,
-        )
-        .timeout(_timeout);
+    final url = '$base/api/keys/$username';
+    final resp = await _runWithClient(
+      (c) => c.get(Uri.parse(url), headers: _auth),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -116,16 +157,19 @@ class Api {
 
   /// 上传客户端已加密的附件密文，返回服务端分配的 attachment_id。
   Future<String> uploadAttachment(Uint8List ciphertext) async {
-    final resp = await http
-        .post(
-          Uri.parse('$base/api/attachments'),
-          headers: {
-            ..._auth,
-            'Content-Type': 'application/octet-stream',
-          },
-          body: ciphertext,
-        )
-        .timeout(_attachmentTimeout);
+    final url = '$base/api/attachments';
+    final resp = await _runWithClient(
+      (c) => c.post(
+        Uri.parse(url),
+        headers: {
+          ..._auth,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: ciphertext,
+      ),
+      url,
+      _attachmentTimeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -137,12 +181,12 @@ class Api {
 
   /// 下载加密附件密文。
   Future<Uint8List> downloadAttachment(String attachmentId) async {
-    final resp = await http
-        .get(
-          Uri.parse('$base/api/attachments/$attachmentId'),
-          headers: _auth,
-        )
-        .timeout(_attachmentTimeout);
+    final url = '$base/api/attachments/$attachmentId';
+    final resp = await _runWithClient(
+      (c) => c.get(Uri.parse(url), headers: _auth),
+      url,
+      _attachmentTimeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -153,13 +197,16 @@ class Api {
   }
 
   Future<GroupInfo> createGroup(String name, List<String> members) async {
-    final resp = await http
-        .post(
-          Uri.parse('$base/api/groups'),
-          headers: {..._auth, 'Content-Type': 'application/json'},
-          body: jsonEncode({'name': name, 'members': members}),
-        )
-        .timeout(_timeout);
+    final url = '$base/api/groups';
+    final resp = await _runWithClient(
+      (c) => c.post(
+        Uri.parse(url),
+        headers: {..._auth, 'Content-Type': 'application/json'},
+        body: jsonEncode({'name': name, 'members': members}),
+      ),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -170,9 +217,12 @@ class Api {
   }
 
   Future<List<GroupInfo>> listGroups() async {
-    final resp = await http
-        .get(Uri.parse('$base/api/groups'), headers: _auth)
-        .timeout(_timeout);
+    final url = '$base/api/groups';
+    final resp = await _runWithClient(
+      (c) => c.get(Uri.parse(url), headers: _auth),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -186,9 +236,12 @@ class Api {
   }
 
   Future<GroupInfo> getGroup(String groupId) async {
-    final resp = await http
-        .get(Uri.parse('$base/api/groups/$groupId'), headers: _auth)
-        .timeout(_timeout);
+    final url = '$base/api/groups/$groupId';
+    final resp = await _runWithClient(
+      (c) => c.get(Uri.parse(url), headers: _auth),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -199,13 +252,16 @@ class Api {
   }
 
   Future<GroupInfo> addGroupMember(String groupId, String username) async {
-    final resp = await http
-        .post(
-          Uri.parse('$base/api/groups/$groupId/members'),
-          headers: {..._auth, 'Content-Type': 'application/json'},
-          body: jsonEncode({'username': username}),
-        )
-        .timeout(_timeout);
+    final url = '$base/api/groups/$groupId/members';
+    final resp = await _runWithClient(
+      (c) => c.post(
+        Uri.parse(url),
+        headers: {..._auth, 'Content-Type': 'application/json'},
+        body: jsonEncode({'username': username}),
+      ),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,
@@ -216,9 +272,12 @@ class Api {
   }
 
   Future<void> leaveGroup(String groupId) async {
-    final resp = await http
-        .delete(Uri.parse('$base/api/groups/$groupId/members/me'), headers: _auth)
-        .timeout(_timeout);
+    final url = '$base/api/groups/$groupId/members/me';
+    final resp = await _runWithClient(
+      (c) => c.delete(Uri.parse(url), headers: _auth),
+      url,
+      _timeout,
+    );
     if (resp.statusCode != 200) {
       throw ApiException(
         resp.statusCode,

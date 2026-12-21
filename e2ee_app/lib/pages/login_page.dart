@@ -43,7 +43,7 @@ class _LoginPageState extends State<LoginPage> {
       MaterialPageRoute(
         builder: (_) => UnlockPage(
           username: sessionInfo.username,
-          onUnlocked: (vaultSession) async {
+          onUnlocked: (unlockContext, vaultSession) async {
             try {
               final client = await ChatClient.openUnlocked(
                 base: sessionInfo.base,
@@ -52,33 +52,33 @@ class _LoginPageState extends State<LoginPage> {
                 vaultSession: vaultSession,
                 allowOffline: allowOffline,
               );
-              if (!mounted) {
+              if (!unlockContext.mounted) {
                 client.dispose();
                 return;
               }
-              Navigator.pushReplacement(
-                context,
+              Navigator.of(unlockContext).pushAndRemoveUntil(
                 MaterialPageRoute(builder: (_) => HomePage(client: client)),
+                (route) => false,
               );
             } on ApiException catch (e) {
               if (e.isUnauthorized) {
                 await ChatClient.clearSavedSession();
-                if (!mounted) return;
-                Navigator.pushReplacement(
-                  context,
+                if (!unlockContext.mounted) return;
+                Navigator.of(unlockContext).pushAndRemoveUntil(
                   MaterialPageRoute(builder: (_) => const LoginPage()),
+                  (route) => false,
                 );
                 return;
               }
               rethrow;
             }
           },
-          onSwitchAccount: () async {
+          onSwitchAccount: (unlockContext) async {
             await ChatClient.clearSavedSession();
-            if (!mounted) return;
-            Navigator.pushReplacement(
-              context,
+            if (!unlockContext.mounted) return;
+            Navigator.of(unlockContext).pushAndRemoveUntil(
               MaterialPageRoute(builder: (_) => const LoginPage()),
+              (route) => false,
             );
           },
         ),

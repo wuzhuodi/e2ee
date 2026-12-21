@@ -14,8 +14,9 @@ class UnlockPage extends StatefulWidget {
   });
 
   final String username;
-  final Future<void> Function(VaultSession session) onUnlocked;
-  final VoidCallback? onSwitchAccount;
+  final Future<void> Function(BuildContext unlockContext, VaultSession session)
+      onUnlocked;
+  final Future<void> Function(BuildContext unlockContext)? onSwitchAccount;
   final String? title;
 
   @override
@@ -113,17 +114,26 @@ class _UnlockPageState extends State<UnlockPage> {
       if (_isLegacyMigration) {
         final migrated = await vm.migrateLegacyKey(widget.username, pwd);
         session = migrated.session;
-        await ChatDatabase.migrateLegacyDatabase(
-          widget.username,
-          legacyKeyHex: migrated.legacyDbKeyHex,
-          newDbSubkey: session.dbSubkey,
-          newDbSubkeyHex: session.dbSubkeyHex,
-        );
+        try {
+          await ChatDatabase.migrateLegacyDatabase(
+            widget.username,
+            legacyKeyHex: migrated.legacyDbKeyHex,
+            newDbSubkey: session.dbSubkey,
+            newDbSubkeyHex: session.dbSubkeyHex,
+          );
+        } catch (_) {
+          await vm.rollbackUnfinishedMigration(widget.username);
+          rethrow;
+        }
         await vm.deleteLegacyPlainKeys(widget.username);
       } else {
         session = await vm.createVault(widget.username, pwd);
       }
-      await widget.onUnlocked(session);
+      if (!mounted) {
+        session.lock();
+        return;
+      }
+      await widget.onUnlocked(context, session);
     } catch (e) {
       session?.lock();
       if (!mounted) return;
@@ -146,7 +156,11 @@ class _UnlockPageState extends State<UnlockPage> {
     VaultSession? session;
     try {
       session = await VaultManager.instance.unlock(widget.username, pwd);
-      await widget.onUnlocked(session);
+      if (!mounted) {
+        session.lock();
+        return;
+      }
+      await widget.onUnlocked(context, session);
     } catch (e) {
       session?.lock();
       if (!mounted) return;
@@ -169,7 +183,11 @@ class _UnlockPageState extends State<UnlockPage> {
     VaultSession? session;
     try {
       session = await VaultManager.instance.unlockWithPin(widget.username, pin);
-      await widget.onUnlocked(session);
+      if (!mounted) {
+        session.lock();
+        return;
+      }
+      await widget.onUnlocked(context, session);
     } on VaultPinLockedException catch (e) {
       session?.lock();
       if (!mounted) return;
@@ -198,7 +216,11 @@ class _UnlockPageState extends State<UnlockPage> {
     VaultSession? session;
     try {
       session = await VaultManager.instance.unlockWithBiometrics(widget.username);
-      await widget.onUnlocked(session);
+      if (!mounted) {
+        session.lock();
+        return;
+      }
+      await widget.onUnlocked(context, session);
     } catch (e) {
       session?.lock();
       if (!mounted) return;
@@ -211,6 +233,23 @@ class _UnlockPageState extends State<UnlockPage> {
         }
         _error = e.toString();
       });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _handleSwitchAccount() async {
+    final cb = widget.onSwitchAccount;
+    if (_busy || cb == null) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await cb(context);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -236,7 +275,7 @@ class _UnlockPageState extends State<UnlockPage> {
         actions: [
           if (widget.onSwitchAccount != null)
             TextButton(
-              onPressed: _busy ? null : widget.onSwitchAccount,
+              onPressed: _busy ? null : _handleSwitchAccount,
               child: const Text('切换账号'),
             ),
         ],

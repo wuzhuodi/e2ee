@@ -393,6 +393,11 @@ class VaultManager {
     await _store.delete(_legacyGlobalDbKey);
   }
 
+  /// 若旧数据库重加密中途异常失败，回滚刚写入的 vault_meta_$username 以便下次重试迁移。
+  Future<void> rollbackUnfinishedMigration(String username) async {
+    await _store.delete(_vaultMetaKey(username));
+  }
+
   /// 用本地主密码解锁保险库。
   Future<VaultSession> unlock(String username, String password) async {
     final dek = await _unwrapDekWithPassword(username, password);

@@ -16,16 +16,33 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+  bool _wasLocked = false;
+
   @override
   void initState() {
     super.initState();
+    _wasLocked = widget.client.isLocked;
     WidgetsBinding.instance.addObserver(this);
+    widget.client.addListener(_onClientChanged);
   }
 
   @override
   void dispose() {
+    widget.client.removeListener(_onClientChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onClientChanged() {
+    final nowLocked = widget.client.isLocked;
+    if (nowLocked && !_wasLocked && mounted) {
+      // 若锁定发生时栈顶还有聊天页/设置页/弹窗，自动退回根路由以立即展示解锁页
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !widget.client.isLocked) return;
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      });
+    }
+    _wasLocked = nowLocked;
   }
 
   @override
@@ -185,12 +202,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           return UnlockPage(
             username: widget.client.username,
             title: '应用已锁定',
-            onUnlocked: (session) => widget.client.unlockWithSession(session),
-            onSwitchAccount: () async {
+            onUnlocked: (_, session) => widget.client.unlockWithSession(session),
+            onSwitchAccount: (unlockContext) async {
               final client = widget.client;
               await client.logout();
-              if (!context.mounted) return;
-              Navigator.of(context).pushAndRemoveUntil(
+              if (!unlockContext.mounted) return;
+              Navigator.of(unlockContext).pushAndRemoveUntil(
                 MaterialPageRoute(builder: (_) => const LoginPage()),
                 (route) => false,
               );

@@ -36,6 +36,12 @@
 	<string>录制视频声音以端到端加密发送给联系人</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>使用面容 ID 快捷解锁本地端到端加密聊天记录与密钥</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于连接局域网内的端到端加密聊天测试服务器</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_e2ee._tcp</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
