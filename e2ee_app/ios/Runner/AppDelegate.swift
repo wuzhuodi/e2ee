@@ -126,7 +126,7 @@ import UserNotifications
               message: "检测到设备生物特征变更，生物解锁密钥已自动失效",
               details: nil
             ))
-          } else if status == errSecUserCancel || status == errSecAuthFailed || status == errSecInteractionNotAllowed {
+          } else if status == errSecUserCanceled || status == errSecAuthFailed || status == errSecInteractionNotAllowed {
             result(FlutterError(code: "AUTH_FAILED", message: "生物验证未通过或已取消", details: nil))
           } else {
             result(FlutterError(
