@@ -160,6 +160,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Select latest installed Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE=$(python3 -c '
+          import glob, re
+          apps = glob.glob("/Applications/Xcode_*.app")
+          def key(p):
+              m = re.search(r"Xcode_(\d+)(?:\.(\d+))?(?:\.(\d+))?", p)
+              nums = tuple(int(x) if x else 0 for x in m.groups()) if m else (0, 0, 0)
+              is_stable = 0 if re.search(r"beta|rc", p, re.I) else 1
+              return (nums, is_stable)
+          if apps:
+              print(max(apps, key=key))
+          ')
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.2'
