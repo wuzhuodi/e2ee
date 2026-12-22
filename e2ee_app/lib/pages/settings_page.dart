@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../chat_client.dart';
+import '../error_utils.dart';
 import '../vault.dart';
 import 'login_page.dart';
 
@@ -47,30 +49,38 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<String?> _promptMasterPassword({String title = '验证本地主密码'}) async {
     final ctrl = TextEditingController();
+    var obscure = true;
     final res = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: '本地主密码',
-            border: OutlineInputBorder(),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(title),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            obscureText: obscure,
+            decoration: InputDecoration(
+              labelText: '本地主密码',
+              border: const OutlineInputBorder(),
+              suffixIcon: IconButton(
+                tooltip: obscure ? '显示密码' : '隐藏密码',
+                icon: Icon(obscure ? Icons.visibility_off : Icons.visibility),
+                onPressed: () => setDialogState(() => obscure = !obscure),
+              ),
+            ),
+            onSubmitted: (_) => Navigator.pop(ctx, ctrl.text),
           ),
-          onSubmitted: (_) => Navigator.pop(ctx, ctrl.text),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text),
+              child: const Text('确认'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('确认'),
-          ),
-        ],
       ),
     );
     ctrl.dispose();
@@ -91,15 +101,16 @@ class _SettingsPageState extends State<SettingsPage> {
         final ok = await _configurePin();
         if (!ok) return;
       }
-      await widget.client
-          .updatePrefs(widget.client.prefs.copyWith(unlockMethod: UnlockMethod.pin));
+      await widget.client.updatePrefs(
+        widget.client.prefs.copyWith(unlockMethod: UnlockMethod.pin),
+      );
       _snack('已切换为 PIN 码解锁（连续输错 5 次自动回退主密码）');
       return;
     }
 
     if (method == UnlockMethod.biometric) {
       if (!_bioAvailable) {
-        _snack('当前设备不支持或未录入生物特征');
+        _snack('当前设备不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码');
         return;
       }
       if (!_hasBio) {
@@ -109,60 +120,169 @@ class _SettingsPageState extends State<SettingsPage> {
       await widget.client.updatePrefs(
         widget.client.prefs.copyWith(unlockMethod: UnlockMethod.biometric),
       );
-      _snack('已切换为生物验证解锁');
+      _snack('已切换为硬件绑定生物验证解锁');
     }
   }
 
+  /// 配置/修改 PIN 码：表单校验和异步写入都在弹窗内完成，出错时不关闭弹窗。
   Future<bool> _configurePin() async {
     final pwdCtrl = TextEditingController();
     final pinCtrl = TextEditingController();
     final confirmPinCtrl = TextEditingController();
+    var obscurePwd = true;
+    var submitting = false;
+    String? inlineError;
+
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(_hasPin ? '修改 PIN 码' : '启用 PIN 码快捷解锁'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                '需先验证本地主密码。PIN 码连续输错 5 次将自动失效并回退到完整本地主密码。',
-                style: TextStyle(fontSize: 12),
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          Future<void> submit() async {
+            if (submitting) return;
+            final pwd = pwdCtrl.text;
+            final pin = pinCtrl.text.trim();
+            final confirmPin = confirmPinCtrl.text.trim();
+            if (pwd.isEmpty) {
+              setDialogState(() => inlineError = '请输入当前本地主密码');
+              return;
+            }
+            if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
+              setDialogState(
+                () => inlineError =
+                    'PIN 码需为 ${VaultManager.minPinLength}~${VaultManager.maxPinLength} 位纯数字',
+              );
+              return;
+            }
+            if (pin != confirmPin) {
+              setDialogState(() => inlineError = '两次输入的 PIN 码不一致');
+              return;
+            }
+            setDialogState(() {
+              submitting = true;
+              inlineError = null;
+            });
+            try {
+              await VaultManager.instance.enablePinUnlock(_user, pwd, pin);
+              if (ctx.mounted) Navigator.pop(ctx, true);
+            } catch (e) {
+              debugPrint('设置 PIN 码失败: $e');
+              if (ctx.mounted) {
+                setDialogState(() {
+                  submitting = false;
+                  inlineError =
+                      friendlyErrorMessage(e, fallback: '设置 PIN 码失败，请重试');
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            title: Text(_hasPin ? '修改 PIN 码' : '启用 PIN 码快捷解锁'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    '需先验证本地主密码。PIN 码要求 6~8 位数字，连续输错 5 次将自动失效并回退主密码。',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: pwdCtrl,
+                    obscureText: obscurePwd,
+                    enabled: !submitting,
+                    decoration: InputDecoration(
+                      labelText: '本地主密码',
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        tooltip: obscurePwd ? '显示密码' : '隐藏密码',
+                        icon: Icon(
+                          obscurePwd ? Icons.visibility_off : Icons.visibility,
+                        ),
+                        onPressed: () =>
+                            setDialogState(() => obscurePwd = !obscurePwd),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: pinCtrl,
+                    obscureText: true,
+                    enabled: !submitting,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    maxLength: VaultManager.maxPinLength,
+                    decoration: const InputDecoration(
+                      labelText: '新 PIN 码（6~8 位数字）',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: confirmPinCtrl,
+                    obscureText: true,
+                    enabled: !submitting,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    maxLength: VaultManager.maxPinLength,
+                    decoration: const InputDecoration(
+                      labelText: '确认 PIN 码',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => submit(),
+                  ),
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      inlineError!,
+                      style: TextStyle(color: cs.error, fontSize: 13),
+                    ),
+                  ],
+                ],
               ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: pwdCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: '本地主密码',
-                  border: OutlineInputBorder(),
-                ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
               ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: pinCtrl,
-                obscureText: true,
-                keyboardType: TextInputType.number,
-                maxLength: 8,
-                decoration: const InputDecoration(
-                  labelText: '新 PIN 码（4~8 位数字）',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: confirmPinCtrl,
-                obscureText: true,
-                keyboardType: TextInputType.number,
-                maxLength: 8,
-                decoration: const InputDecoration(
-                  labelText: '确认 PIN 码',
-                  border: OutlineInputBorder(),
-                ),
+              FilledButton(
+                onPressed: submitting ? null : submit,
+                child: submitting
+                    ? const SizedBox(
+                        height: 16,
+                        width: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('保存'),
               ),
             ],
-          ),
-        ),
+          );
+        },
+      ),
+    );
+    pwdCtrl.dispose();
+    pinCtrl.dispose();
+    confirmPinCtrl.dispose();
+
+    if (ok == true) {
+      await _loadCapabilities();
+      _snack('PIN 码已设置');
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _disablePin() async {
+    if (_busy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('停用并删除 PIN 码'),
+        content: const Text('确定停用并永久删除已配置的 PIN 快捷解锁槽位吗？之后将改用主密码或生物验证解锁。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -170,33 +290,22 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存'),
+            child: const Text('确认删除'),
           ),
         ],
       ),
     );
-    final pwd = pwdCtrl.text;
-    final pin = pinCtrl.text.trim();
-    final confirmPin = confirmPinCtrl.text.trim();
-    pwdCtrl.dispose();
-    pinCtrl.dispose();
-    confirmPinCtrl.dispose();
-
-    if (ok != true) return false;
-    if (pin != confirmPin) {
-      _snack('两次输入的 PIN 码不一致');
-      return false;
-    }
-
+    if (confirmed != true || !mounted) return;
     setState(() => _busy = true);
     try {
-      await VaultManager.instance.enablePinUnlock(_user, pwd, pin);
+      await VaultManager.instance.disablePinUnlock(_user);
+      final latestPrefs = await VaultManager.instance.loadPrefs(_user);
+      await widget.client.updatePrefs(latestPrefs);
       await _loadCapabilities();
-      _snack('PIN 码已设置');
-      return true;
+      _snack('已停用并删除 PIN 码解锁');
     } catch (e) {
-      _snack('设置 PIN 码失败: $e');
-      return false;
+      debugPrint('删除 PIN 码失败: $e');
+      _snack(friendlyErrorMessage(e, fallback: '删除 PIN 码失败，请重试'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -212,59 +321,21 @@ class _SettingsPageState extends State<SettingsPage> {
       await _loadCapabilities();
       return true;
     } catch (e) {
-      _snack('启用生物验证失败: $e');
+      debugPrint('启用生物验证失败: $e');
+      _snack(friendlyErrorMessage(e, fallback: '启用生物验证失败，请重试'));
       return false;
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
-  Future<void> _changeMasterPassword() async {
-    final oldCtrl = TextEditingController();
-    final newCtrl = TextEditingController();
-    final confirmCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
+  Future<void> _disableBiometric() async {
+    if (_busy) return;
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('修改本地主密码'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                '修改主密码仅重新加密本地主密钥信封，无需重写聊天记录与 Signal 会话。',
-                style: TextStyle(fontSize: 12),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: oldCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: '当前本地主密码',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: newCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: '新本地主密码（至少 8 位）',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: confirmCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: '确认新本地主密码',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ],
-          ),
-        ),
+        title: const Text('停用并删除生物验证'),
+        content: const Text('确定停用生物验证并清除硬件密钥槽位吗？之后将改用本地主密码或 PIN 码解锁。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -272,32 +343,167 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('修改'),
+            child: const Text('确认删除'),
           ),
         ],
       ),
     );
-    final oldPwd = oldCtrl.text;
-    final newPwd = newCtrl.text;
-    final confirmPwd = confirmCtrl.text;
+    if (confirmed != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await VaultManager.instance.disableBiometricUnlock(_user);
+      final latestPrefs = await VaultManager.instance.loadPrefs(_user);
+      await widget.client.updatePrefs(latestPrefs);
+      await _loadCapabilities();
+      _snack('已停用并删除硬件生物解锁');
+    } catch (e) {
+      debugPrint('删除生物验证失败: $e');
+      _snack(friendlyErrorMessage(e, fallback: '停用生物验证失败，请重试'));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// 修改本地主密码：在弹窗内校验并执行，失败时不关闭弹窗。
+  Future<void> _changeMasterPassword() async {
+    final oldCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    var obscure = true;
+    var submitting = false;
+    String? inlineError;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          Future<void> submit() async {
+            if (submitting) return;
+            final oldPwd = oldCtrl.text;
+            final newPwd = newCtrl.text;
+            final confirmPwd = confirmCtrl.text;
+            if (oldPwd.isEmpty) {
+              setDialogState(() => inlineError = '请输入当前本地主密码');
+              return;
+            }
+            if (newPwd.length < VaultManager.minMasterPasswordLength) {
+              setDialogState(
+                () => inlineError =
+                    '新密码长度至少 ${VaultManager.minMasterPasswordLength} 位',
+              );
+              return;
+            }
+            if (newPwd != confirmPwd) {
+              setDialogState(() => inlineError = '两次输入的新密码不一致');
+              return;
+            }
+            setDialogState(() {
+              submitting = true;
+              inlineError = null;
+            });
+            try {
+              await VaultManager.instance.changePassword(_user, oldPwd, newPwd);
+              if (ctx.mounted) Navigator.pop(ctx, true);
+            } catch (e) {
+              debugPrint('修改主密码失败: $e');
+              if (ctx.mounted) {
+                setDialogState(() {
+                  submitting = false;
+                  inlineError =
+                      friendlyErrorMessage(e, fallback: '修改主密码失败，请检查当前密码');
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('修改本地主密码'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    '修改主密码仅重新加密本地主密钥信封，无需重写聊天记录与 Signal 会话。',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: oldCtrl,
+                    obscureText: obscure,
+                    enabled: !submitting,
+                    decoration: InputDecoration(
+                      labelText: '当前本地主密码',
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        tooltip: obscure ? '显示密码' : '隐藏密码',
+                        icon: Icon(
+                          obscure ? Icons.visibility_off : Icons.visibility,
+                        ),
+                        onPressed: () =>
+                            setDialogState(() => obscure = !obscure),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: newCtrl,
+                    obscureText: obscure,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: '新本地主密码（至少 8 位）',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: confirmCtrl,
+                    obscureText: obscure,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: '确认新本地主密码',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => submit(),
+                  ),
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      inlineError!,
+                      style: TextStyle(color: cs.error, fontSize: 13),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: submitting ? null : submit,
+                child: submitting
+                    ? const SizedBox(
+                        height: 16,
+                        width: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('修改'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
     oldCtrl.dispose();
     newCtrl.dispose();
     confirmCtrl.dispose();
 
-    if (ok != true) return;
-    if (newPwd != confirmPwd) {
-      _snack('两次输入的新密码不一致');
-      return;
-    }
-
-    setState(() => _busy = true);
-    try {
-      await VaultManager.instance.changePassword(_user, oldPwd, newPwd);
+    if (ok == true) {
       _snack('本地主密码已修改');
-    } catch (e) {
-      _snack('修改失败: $e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -307,7 +513,7 @@ class _SettingsPageState extends State<SettingsPage> {
       (60, '1 分钟'),
       (300, '5 分钟（默认）'),
       (900, '15 分钟'),
-      (-1, '从不自动锁定'),
+      (-1, '从不自动锁定（纯热启动免验）'),
     ];
     final current = widget.client.prefs.autoLockSeconds;
     final picked = await showDialog<int>(
@@ -327,7 +533,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       size: 20,
                     ),
                     const SizedBox(width: 10),
-                    Text(o.$2),
+                    Expanded(child: Text(o.$2)),
                   ],
                 ),
               ),
@@ -369,14 +575,15 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _wipeLocalData() async {
     if (_busy) return;
+    final cs = Theme.of(context).colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.delete_forever, color: Colors.red),
-            SizedBox(width: 8),
-            Text('清除本地聊天记录与密钥'),
+            Icon(Icons.delete_forever, color: cs.error),
+            const SizedBox(width: 8),
+            const Expanded(child: Text('清除本地聊天记录与密钥')),
           ],
         ),
         content: const Text(
@@ -392,7 +599,10 @@ class _SettingsPageState extends State<SettingsPage> {
             child: const Text('取消'),
           ),
           FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            style: FilledButton.styleFrom(
+              backgroundColor: cs.error,
+              foregroundColor: cs.onError,
+            ),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('确认彻底清除'),
           ),
@@ -409,16 +619,20 @@ class _SettingsPageState extends State<SettingsPage> {
       final verifySession = await VaultManager.instance.unlock(_user, pwd);
       verifySession.lock();
     } catch (e) {
+      debugPrint('清除数据主密码校验失败: $e');
       if (mounted) {
         setState(() => _busy = false);
-        _snack('主密码验证失败，已取消清除: $e');
+        _snack(friendlyErrorMessage(e, fallback: '主密码验证失败，已取消清除'));
       }
       return;
     }
 
     final client = widget.client;
-    await client.wipeLocalData();
+    final errors = await client.wipeLocalData();
     if (!mounted) return;
+    if (errors.isNotEmpty) {
+      debugPrint('wipeLocalData 部分步骤存在异常: ${errors.join('; ')}');
+    }
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const LoginPage()),
       (route) => false,
@@ -430,10 +644,12 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return ListenableBuilder(
       listenable: widget.client,
       builder: (context, _) {
         final prefs = widget.client.prefs;
+        final warmSkip = prefs.skipUnlockOnWarmStart;
         return Scaffold(
           appBar: AppBar(title: const Text('设置')),
           body: ListView(
@@ -449,14 +665,14 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: Text(
                   '通知与连接',
                   style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: Theme.of(context).colorScheme.primary,
+                        color: cs.primary,
                       ),
                 ),
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.notifications_outlined),
                 title: const Text('新消息本地通知'),
-                subtitle: const Text('在后台或非当前会话收到消息时弹出系统通知'),
+                subtitle: const Text('在后台或非当前会话收到消息时弹出隐私系统通知'),
                 value: prefs.notificationsEnabled,
                 onChanged: _busy
                     ? null
@@ -470,20 +686,36 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: Text(
                   '应用锁 / 启动解锁',
                   style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: Theme.of(context).colorScheme.primary,
+                        color: cs.primary,
                       ),
                 ),
               ),
               SwitchListTile(
                 secondary: const Icon(Icons.lock_clock_outlined),
-                title: const Text('每次打开软件时要求验证'),
-                subtitle: const Text('冷启动始终验证本地密钥（密钥绝不明文落盘）'),
-                value: prefs.requireUnlockOnLaunch,
+                title: const Text('热启动免验证'),
+                subtitle: Text(
+                  warmSkip
+                      ? '从后台切回前台无需重新验证（冷启动仍需验证，因密钥绝不明文落盘）'
+                      : '从后台切回前台与冷启动均需重新验证',
+                ),
+                value: warmSkip,
                 onChanged: _busy
                     ? null
                     : (v) => widget.client.updatePrefs(
-                          prefs.copyWith(requireUnlockOnLaunch: v),
+                          prefs.copyWith(skipUnlockOnWarmStart: v),
                         ),
+              ),
+              ListTile(
+                enabled: warmSkip && !_busy,
+                leading: const Icon(Icons.timer_outlined),
+                title: const Text('自动锁定超时时间'),
+                subtitle: Text(
+                  warmSkip ? '长时间停留在后台时的兜底自动锁定时间' : '热启动已强制锁定，无需超时设置',
+                ),
+                trailing: Text(
+                  warmSkip ? _autoLockLabel(prefs.autoLockSeconds) : '立即锁定',
+                ),
+                onTap: (warmSkip && !_busy) ? _pickAutoLockTimeout : null,
               ),
               ListTile(
                 leading: const Icon(Icons.vpn_key_outlined),
@@ -501,16 +733,22 @@ class _SettingsPageState extends State<SettingsPage> {
                 leading: const Icon(Icons.pin_outlined),
                 title: const Text('PIN 码快捷解锁'),
                 subtitle: Text(
-                  _hasPin ? '已启用（连续输错 5 次自动回退主密码）' : '未设置，点击启用',
+                  _hasPin ? '已启用（6~8 位数字，连错 5 次自动回退主密码）' : '未设置，点击启用',
                 ),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (_hasPin)
+                    if (_hasPin) ...[
                       TextButton(
                         onPressed: _busy ? null : _configurePin,
                         child: const Text('修改'),
                       ),
+                      TextButton(
+                        style: TextButton.styleFrom(foregroundColor: cs.error),
+                        onPressed: _busy ? null : _disablePin,
+                        child: const Text('停用并删除'),
+                      ),
+                    ],
                     Icon(
                       prefs.unlockMethod == UnlockMethod.pin
                           ? Icons.radio_button_checked
@@ -522,20 +760,31 @@ class _SettingsPageState extends State<SettingsPage> {
                     _busy ? null : () => _selectUnlockMethod(UnlockMethod.pin),
               ),
               ListTile(
-                enabled: _bioAvailable && !_busy,
+                enabled: (_bioAvailable || _hasBio) && !_busy,
                 leading: const Icon(Icons.fingerprint),
-                title: const Text('生物验证（指纹 / 面容 / Windows Hello）'),
+                title: const Text('生物验证（硬件密钥绑定）'),
                 subtitle: Text(
                   !_bioAvailable
-                      ? '当前设备不支持或未录入生物特征'
+                      ? '当前设备不支持硬件绑定生物密钥（仅支持 Android Keystore / iOS Keychain）'
                       : _hasBio
-                          ? '已启用（生物特征变更将自动回退主密码）'
-                          : '可用，点击验证主密码后启用',
+                          ? '已启用（新增或删除指纹/面容时由系统自动失效）'
+                          : '可用，点击验证主密码后绑定系统硬件密钥',
                 ),
-                trailing: Icon(
-                  prefs.unlockMethod == UnlockMethod.biometric
-                      ? Icons.radio_button_checked
-                      : Icons.radio_button_unchecked,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_hasBio)
+                      TextButton(
+                        style: TextButton.styleFrom(foregroundColor: cs.error),
+                        onPressed: _busy ? null : _disableBiometric,
+                        child: const Text('停用并删除'),
+                      ),
+                    Icon(
+                      prefs.unlockMethod == UnlockMethod.biometric
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_unchecked,
+                    ),
+                  ],
                 ),
                 onTap: (!_bioAvailable || _busy)
                     ? null
@@ -548,15 +797,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 onTap: _busy ? null : _changeMasterPassword,
               ),
               ListTile(
-                leading: const Icon(Icons.timer_outlined),
-                title: const Text('自动锁定超时时间'),
-                trailing: Text(_autoLockLabel(prefs.autoLockSeconds)),
-                onTap: _busy ? null : _pickAutoLockTimeout,
-              ),
-              ListTile(
                 leading: const Icon(Icons.lock_outline),
                 title: const Text('立即锁定'),
-                subtitle: const Text('立刻清除内存密钥并关闭本地数据库'),
+                subtitle: const Text('立刻清除内存密钥与敏感缓存并关闭本地数据库'),
                 onTap: _busy
                     ? null
                     : () async {
@@ -569,24 +812,24 @@ class _SettingsPageState extends State<SettingsPage> {
                 leading: Icon(Icons.info_outline),
                 title: Text('关于'),
                 subtitle: Text(
-                  '端到端加密聊天 v1.0.0\n'
+                  '端到端加密聊天 v1.0.1\n'
                   '© Wu Zhuodi 版权所有',
                 ),
               ),
               const Divider(),
               ListTile(
                 enabled: !_busy,
-                leading: const Icon(Icons.logout, color: Colors.orange),
-                title: const Text('登出', style: TextStyle(color: Colors.orange)),
+                leading: Icon(Icons.logout, color: cs.tertiary),
+                title: Text('登出', style: TextStyle(color: cs.tertiary)),
                 subtitle: const Text('仅退出登录并锁定内存密钥，保留本地加密记录'),
                 onTap: _logoutOnly,
               ),
               ListTile(
                 enabled: !_busy,
-                leading: const Icon(Icons.delete_forever, color: Colors.red),
-                title: const Text(
+                leading: Icon(Icons.delete_forever, color: cs.error),
+                title: Text(
                   '清除本地聊天记录与密钥',
-                  style: TextStyle(color: Colors.red),
+                  style: TextStyle(color: cs.error),
                 ),
                 subtitle: const Text('危险操作：物理删除本地数据库、快捷解锁槽与 Signal 私钥'),
                 onTap: _wipeLocalData,

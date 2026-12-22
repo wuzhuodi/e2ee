@@ -1,3 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:e2ee_app/api.dart';
+import 'package:e2ee_app/error_utils.dart';
 import 'package:e2ee_app/stores.dart';
 import 'package:e2ee_app/vault.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -19,19 +25,50 @@ class _MemKvStore implements VaultKvStore {
   Future<void> write(String key, String value) async => data[key] = value;
 }
 
-class _FakeBio implements BiometricAdapter {
+/// 模拟 Android Keystore / iOS Keychain 硬件绑定生物密钥。
+class _FakeHardwareBio implements BiometricAdapter {
   bool available = true;
   bool shouldAuth = true;
-  String sig = 'face';
-
-  @override
-  Future<bool> authenticate(String reason) async => shouldAuth;
-
-  @override
-  Future<String> enrolledSignature() async => sig;
+  bool invalidated = false;
+  final Map<String, Uint8List> hardwareVault = {};
 
   @override
   Future<bool> isAvailable() async => available;
+
+  @override
+  Future<Map<String, dynamic>> wrapDek({
+    required String alias,
+    required Uint8List dek,
+    required String reason,
+  }) async {
+    if (!available || !shouldAuth) {
+      throw const VaultBiometricFailedException();
+    }
+    hardwareVault[alias] = Uint8List.fromList(dek);
+    invalidated = false;
+    return {'storedInKeychain': true};
+  }
+
+  @override
+  Future<Uint8List> unwrapDek({
+    required String alias,
+    required Map<String, dynamic> wrappedMeta,
+    required String reason,
+  }) async {
+    if (invalidated || !hardwareVault.containsKey(alias)) {
+      hardwareVault.remove(alias);
+      throw const VaultBiometricInvalidatedException();
+    }
+    if (!shouldAuth) {
+      throw const VaultBiometricFailedException();
+    }
+    return Uint8List.fromList(hardwareVault[alias]!);
+  }
+
+  @override
+  Future<void> deleteKey(String alias) async {
+    hardwareVault.remove(alias);
+  }
 }
 
 void main() {
@@ -41,13 +78,37 @@ void main() {
     await LibSignal.init();
   });
 
+  group('VaultPrefs warm-start semantics', () {
+    test('defaults to false and ignores legacy require_unlock_on_launch key',
+        () {
+      const defaults = VaultPrefs();
+      expect(defaults.skipUnlockOnWarmStart, isFalse);
+
+      final fromLegacy = VaultPrefs.fromJson({
+        'require_unlock_on_launch': true,
+        'auto_lock_seconds': 60,
+      });
+      expect(fromLegacy.skipUnlockOnWarmStart, isFalse);
+      expect(fromLegacy.autoLockSeconds, 60);
+
+      final roundtrip = VaultPrefs.fromJson(
+        defaults.copyWith(skipUnlockOnWarmStart: true).toJson(),
+      );
+      expect(roundtrip.skipUnlockOnWarmStart, isTrue);
+    });
+  });
+
   group('VaultManager & SignalStoreKeyRing', () {
-    test('createVault, unlock, wrong password, lock zeroes keys', () async {
+    test(
+        'createVault, unlock, wrong password progressive backoff, lock zeroes keys',
+        () async {
       final store = _MemKvStore();
+      var now = DateTime(2026, 12, 22, 12, 0, 0);
       final vm = VaultManager(
         store: store,
-        biometrics: _FakeBio(),
+        biometrics: _FakeHardwareBio(),
         defaultKdfParams: fastKdf,
+        clock: () => now,
       );
 
       final s1 = await vm.createVault('1', 'MasterPass#2026');
@@ -55,22 +116,37 @@ void main() {
       expect(store.data.containsKey('db_key_1'), isFalse);
       expect(store.data.containsKey('db_key'), isFalse);
 
+      // Refuses overwriting existing vault
+      await expectLater(
+        vm.createVault('1', 'AnotherPass#2026'),
+        throwsStateError,
+      );
+
       final dbKey1 = s1.dbSubkeyHex;
       final sigKey1 = s1.signalSubkey;
       expect(dbKey1.length, 64);
       expect(sigKey1.length, 32);
       expect(s1.dbSubkey, isNot(equals(sigKey1)));
 
-      // Wrong password fails cleanly
+      // Wrong password fails cleanly and applies 1s backoff
       await expectLater(
         vm.unlock('1', 'WrongPass#2026'),
         throwsA(isA<VaultWrongPasswordException>()),
       );
+      expect(vm.masterBackoffRemainingSeconds('1'), 1);
 
-      // Correct password unlocks identical subkeys
+      // Immediate retry during cooldown is rate-limited
+      await expectLater(
+        vm.unlock('1', 'MasterPass#2026'),
+        throwsA(isA<VaultRateLimitedException>()),
+      );
+
+      // Advance clock past backoff -> correct password unlocks & resets backoff
+      now = now.add(const Duration(seconds: 2));
       final s2 = await vm.unlock('1', 'MasterPass#2026');
       expect(s2.dbSubkeyHex, dbKey1);
       expect(s2.signalSubkey, sigKey1);
+      expect(vm.masterBackoffRemainingSeconds('1'), 0);
 
       // Lock zeroes memory and blocks further access
       s1.lock();
@@ -82,10 +158,12 @@ void main() {
 
     test('changePassword re-wraps same DEK without changing subkeys', () async {
       final store = _MemKvStore();
+      var now = DateTime(2026, 12, 22, 12, 0, 0);
       final vm = VaultManager(
         store: store,
-        biometrics: _FakeBio(),
+        biometrics: _FakeHardwareBio(),
         defaultKdfParams: fastKdf,
+        clock: () => now,
       );
 
       final s1 = await vm.createVault('1', 'OldMaster#1234');
@@ -100,18 +178,20 @@ void main() {
         throwsA(isA<VaultWrongPasswordException>()),
       );
 
+      now = now.add(const Duration(seconds: 5));
       final s2 = await vm.unlock('1', 'NewMaster#5678');
       expect(s2.dbSubkeyHex, origDbHex);
       expect(s2.signalSubkey, origSig);
       s2.lock();
     });
 
-    test('PIN unlock works and wipes PIN slot after 5 consecutive failures',
+    test(
+        'PIN requires 6~8 digits, wipes after 5 crypto failures, and JSON corruption does not consume attempts',
         () async {
       final store = _MemKvStore();
       final vm = VaultManager(
         store: store,
-        biometrics: _FakeBio(),
+        biometrics: _FakeHardwareBio(),
         defaultKdfParams: fastKdf,
       );
 
@@ -119,17 +199,34 @@ void main() {
       final origDbHex = s1.dbSubkeyHex;
       s1.lock();
 
-      await vm.enablePinUnlock('1', 'MasterPass#2026', '2580');
+      // Rejects weak 4-digit PIN
+      await expectLater(
+        vm.enablePinUnlock('1', 'MasterPass#2026', '2580'),
+        throwsArgumentError,
+      );
+
+      // Accepts 6-digit PIN
+      await vm.enablePinUnlock('1', 'MasterPass#2026', '258096');
       expect(await vm.hasPinUnlock('1'), isTrue);
 
-      final sPin = await vm.unlockWithPin('1', '2580');
+      final sPin = await vm.unlockWithPin('1', '258096');
       expect(sPin.dbSubkeyHex, origDbHex);
       sPin.lock();
+
+      // Corrupted JSON throws FormatException and does NOT decrement attempts
+      final validMeta = store.data['pin_wrapped_dek_1']!;
+      store.data['pin_wrapped_dek_1'] = '{corrupted json';
+      await expectLater(
+        vm.unlockWithPin('1', '258096'),
+        throwsFormatException,
+      );
+      expect(await vm.pinRemainingAttempts('1'), 5);
+      store.data['pin_wrapped_dek_1'] = validMeta;
 
       // 4 wrong attempts throw VaultWrongPinException with countdown
       for (var i = 1; i <= 4; i++) {
         await expectLater(
-          vm.unlockWithPin('1', '0000'),
+          vm.unlockWithPin('1', '000000'),
           throwsA(
             isA<VaultWrongPinException>()
                 .having((e) => e.remainingAttempts, 'remaining', 5 - i),
@@ -140,7 +237,7 @@ void main() {
 
       // 5th failure deletes pin_wrapped_dek and forces master password fallback
       await expectLater(
-        vm.unlockWithPin('1', '0000'),
+        vm.unlockWithPin('1', '000000'),
         throwsA(isA<VaultPinLockedException>()),
       );
       expect(await vm.hasPinUnlock('1'), isFalse);
@@ -152,10 +249,11 @@ void main() {
       sMaster.lock();
     });
 
-    test('biometric unlock works and auto-invalidates on enrollment change',
+    test(
+        'hardware biometric unlock survives transient cancel and auto-invalidates on enrollment change',
         () async {
       final store = _MemKvStore();
-      final bio = _FakeBio();
+      final bio = _FakeHardwareBio();
       final vm = VaultManager(
         store: store,
         biometrics: bio,
@@ -168,16 +266,28 @@ void main() {
 
       await vm.enableBiometricUnlock('1', 'MasterPass#2026');
       expect(await vm.hasBiometricUnlock('1'), isTrue);
+      // No plaintext bio_wrap_secret stored in KV!
+      expect(store.data.containsKey('bio_wrap_secret_1'), isFalse);
 
+      // Transient cancel does NOT wipe slot
+      bio.shouldAuth = false;
+      await expectLater(
+        vm.unlockWithBiometrics('1'),
+        throwsA(isA<VaultBiometricFailedException>()),
+      );
+      expect(await vm.hasBiometricUnlock('1'), isTrue);
+
+      // Retry succeeds
+      bio.shouldAuth = true;
       final sBio = await vm.unlockWithBiometrics('1');
       expect(sBio.dbSubkeyHex, origDbHex);
       sBio.lock();
 
-      // Enrollment changes -> invalidates biometric slot
-      bio.sig = 'face,fingerprint';
+      // Enrollment change (new fingerprint added) -> hardware key invalidated & slot cleared
+      bio.invalidated = true;
       await expectLater(
         vm.unlockWithBiometrics('1'),
-        throwsA(isA<VaultBiometricFailedException>()),
+        throwsA(isA<VaultBiometricInvalidatedException>()),
       );
       expect(await vm.hasBiometricUnlock('1'), isFalse);
     });
@@ -190,7 +300,7 @@ void main() {
 
       final vm = VaultManager(
         store: store,
-        biometrics: _FakeBio(),
+        biometrics: _FakeHardwareBio(),
         defaultKdfParams: fastKdf,
       );
 
@@ -207,28 +317,79 @@ void main() {
       expect(store.data.isEmpty, isTrue);
     });
 
-    test('SignalStoreKeyRing encrypts/decrypts and blocks when locked',
+    test(
+        'SignalStoreKeyRing binds AAD (enc2:), blocks wrong storageKey, and reads legacy enc1:',
         () async {
       final store = _MemKvStore();
       final vm = VaultManager(
         store: store,
-        biometrics: _FakeBio(),
+        biometrics: _FakeHardwareBio(),
         defaultKdfParams: fastKdf,
       );
       final s = await vm.createVault('1', 'MasterPass#2026');
 
       SignalStoreKeyRing.clearKey();
-      expect(() => SignalStoreKeyRing.encryptValue('secret'), throwsStateError);
+      expect(
+        () => SignalStoreKeyRing.encryptValue('secret', storageKey: '1/id'),
+        throwsStateError,
+      );
 
       SignalStoreKeyRing.setKey(s.signalSubkey);
-      final enc = SignalStoreKeyRing.encryptValue('my-identity-private-key');
-      expect(enc.startsWith('enc1:'), isTrue);
-      expect(enc.contains('my-identity-private-key'), isFalse);
-      expect(SignalStoreKeyRing.decryptValue(enc), 'my-identity-private-key');
+      final enc2 = SignalStoreKeyRing.encryptValue(
+        'my-identity-private-key',
+        storageKey: '1/identity',
+      );
+      expect(enc2.startsWith('enc2:'), isTrue);
+      expect(enc2.contains('my-identity-private-key'), isFalse);
+      expect(
+        SignalStoreKeyRing.decryptValue(enc2, storageKey: '1/identity'),
+        'my-identity-private-key',
+      );
+
+      // Cross-key swap must fail AAD authentication
+      expect(
+        () => SignalStoreKeyRing.decryptValue(enc2, storageKey: '2/identity'),
+        throwsA(isA<LibSignalException>()),
+      );
+
+      // Legacy enc1: (empty AAD) still decrypts cleanly
+      final cipher = Aes256GcmSiv(key: s.signalSubkey);
+      final nonce = Uint8List(12);
+      final ct = cipher.encrypt(
+        plaintext: Uint8List.fromList(utf8.encode('legacy-secret')),
+        nonce: nonce,
+        associatedData: Uint8List(0),
+      );
+      final raw = Uint8List(12 + ct.length)
+        ..setRange(0, 12, nonce)
+        ..setRange(12, 12 + ct.length, ct);
+      final enc1 = 'enc1:${base64Encode(raw)}';
+      expect(
+        SignalStoreKeyRing.decryptValue(enc1, storageKey: '1/identity'),
+        'legacy-secret',
+      );
 
       SignalStoreKeyRing.clearKey();
       s.lock();
-      expect(() => SignalStoreKeyRing.decryptValue(enc), throwsStateError);
+      expect(
+        () => SignalStoreKeyRing.decryptValue(enc2, storageKey: '1/identity'),
+        throwsStateError,
+      );
+    });
+
+    test('friendlyErrorMessage hides technical Exception prefixes', () {
+      expect(
+        friendlyErrorMessage(Exception('连接已断开，请重试')),
+        '连接已断开，请重试',
+      );
+      expect(
+        friendlyErrorMessage(TimeoutException('Future not completed')),
+        contains('超时'),
+      );
+      expect(
+        friendlyErrorMessage(ApiException(401, 'HTTP 401 unauthorized')),
+        contains('用户名或密码错误'),
+      );
     });
   });
 }

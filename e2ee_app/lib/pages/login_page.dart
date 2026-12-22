@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../api.dart';
 import '../chat_client.dart';
+import '../error_utils.dart';
 import 'home_page.dart';
 import 'unlock_page.dart';
 
@@ -18,24 +21,46 @@ class _LoginPageState extends State<LoginPage> {
   final _server = TextEditingController(text: 'http://127.0.0.1:8000');
   bool _loading = false;
   bool _restoring = true;
+  bool _obscurePassword = true;
+  bool _autoLogin = true;
   String? _error;
 
   @override
   void initState() {
     super.initState();
+    _server.addListener(_onServerChanged);
     _tryRestore();
   }
 
-  /// 冷启动检查已保存的登录态：以锁定态创建客户端并进入解锁页，
-  /// 在不触碰本地密钥与数据库的前提下保持 WebSocket 监听，以便锁屏期间也能收到无内容泄露的新消息通知。
+  void _onServerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 是否为非本机（非 127.0.0.1 / localhost / ::1）的明文 HTTP 地址。
+  bool get _isInsecureRemoteHttp {
+    final raw = _server.text.trim();
+    if (!raw.toLowerCase().startsWith('http://')) return false;
+    final uri = Uri.tryParse(raw);
+    if (uri == null || uri.host.isEmpty) return false;
+    final host = uri.host.toLowerCase();
+    return host != '127.0.0.1' && host != 'localhost' && host != '::1';
+  }
+
+  /// 冷启动检查已保存的登录态：
+  /// - 仅当上次勾选「自动登录」并落盘了 session_token 时，才以锁定态恢复会话并进入解锁页；
+  /// - 若未勾选「自动登录」，token 从未落盘，冷启动必回到登录页（保留上次填写的服务器地址和用户名方便回填）。
   Future<void> _tryRestore() async {
+    final autoLoginPref = await ChatClient.readAutoLoginPref();
+    final hints = await ChatClient.readLastLoginHints();
     final saved = await ChatClient.readSavedSession();
     if (!mounted) return;
+
     if (saved != null) {
       final client = await ChatClient.createLocked(
         base: saved.base,
         username: saved.username,
         token: saved.token,
+        autoLogin: saved.autoLogin,
       );
       if (!mounted) {
         client.dispose();
@@ -46,7 +71,16 @@ class _LoginPageState extends State<LoginPage> {
         MaterialPageRoute(builder: (_) => HomePage(client: client)),
       );
     } else {
-      setState(() => _restoring = false);
+      if (hints.base != null && hints.base!.isNotEmpty) {
+        _server.text = hints.base!;
+      }
+      if (hints.username != null && hints.username!.isNotEmpty) {
+        _username.text = hints.username!;
+      }
+      setState(() {
+        _autoLogin = autoLoginPref;
+        _restoring = false;
+      });
     }
   }
 
@@ -64,6 +98,7 @@ class _LoginPageState extends State<LoginPage> {
                 token: sessionInfo.token,
                 vaultSession: vaultSession,
                 allowOffline: allowOffline,
+                autoLogin: sessionInfo.autoLogin,
               );
               if (!unlockContext.mounted) {
                 client.dispose();
@@ -87,6 +122,8 @@ class _LoginPageState extends State<LoginPage> {
             }
           },
           onSwitchAccount: (unlockContext) async {
+            // 先尽力吊销旧令牌，再清理本地会话
+            unawaited(Api(sessionInfo.base, sessionInfo.token).logout());
             await ChatClient.clearSavedSession();
             if (!unlockContext.mounted) return;
             Navigator.of(unlockContext).pushAndRemoveUntil(
@@ -101,6 +138,7 @@ class _LoginPageState extends State<LoginPage> {
 
   @override
   void dispose() {
+    _server.removeListener(_onServerChanged);
     _username.dispose();
     _password.dispose();
     _server.dispose();
@@ -108,21 +146,47 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> _login() async {
+    if (_loading) return;
+    final server = _server.text.trim();
+    final user = _username.text.trim();
+    final pwd = _password.text;
+    if (server.isEmpty) {
+      setState(() => _error = '请输入服务器地址');
+      return;
+    }
+    final uri = Uri.tryParse(server);
+    if (uri == null ||
+        !(uri.scheme == 'http' || uri.scheme == 'https') ||
+        uri.host.isEmpty) {
+      setState(() => _error = '服务器地址格式不正确，请以 http:// 或 https:// 开头');
+      return;
+    }
+    if (user.isEmpty) {
+      setState(() => _error = '请输入用户名');
+      return;
+    }
+    if (pwd.isEmpty) {
+      setState(() => _error = '请输入密码');
+      return;
+    }
+
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       final saved = await ChatClient.authenticateAndSave(
-        _server.text.trim(),
-        _username.text.trim(),
-        _password.text,
+        server,
+        user,
+        pwd,
+        autoLogin: _autoLogin,
       );
       if (!mounted) return;
       _goToUnlock(saved, allowOffline: false);
     } catch (e) {
+      debugPrint('登录失败: $e');
       if (!mounted) return;
-      setState(() => _error = e.toString());
+      setState(() => _error = friendlyErrorMessage(e, fallback: '登录失败，请稍后重试'));
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -135,6 +199,7 @@ class _LoginPageState extends State<LoginPage> {
         body: Center(child: CircularProgressIndicator()),
       );
     }
+    final cs = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(title: const Text('端到端加密聊天')),
       body: Center(
@@ -144,17 +209,55 @@ class _LoginPageState extends State<LoginPage> {
             constraints: const BoxConstraints(maxWidth: 400),
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 TextField(
                   controller: _server,
+                  keyboardType: TextInputType.url,
+                  textInputAction: TextInputAction.next,
                   decoration: const InputDecoration(
                     labelText: '服务器地址',
+                    hintText: 'https://chat.example.com',
                     border: OutlineInputBorder(),
                   ),
                 ),
+                if (_isInsecureRemoteHttp) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.tertiaryContainer,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.warning_amber_rounded,
+                          size: 18,
+                          color: cs.onTertiaryContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '当前使用明文 HTTP 连接非本机服务器，登录凭据可能被网络嗅探；公网部署请务必使用 HTTPS。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cs.onTertiaryContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 TextField(
                   controller: _username,
+                  textInputAction: TextInputAction.next,
                   decoration: const InputDecoration(
                     labelText: '用户名',
                     border: OutlineInputBorder(),
@@ -163,18 +266,52 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _password,
-                  obscureText: true,
-                  decoration: const InputDecoration(
+                  obscureText: _obscurePassword,
+                  textInputAction: TextInputAction.done,
+                  decoration: InputDecoration(
                     labelText: '密码',
-                    border: OutlineInputBorder(),
+                    border: const OutlineInputBorder(),
+                    suffixIcon: IconButton(
+                      tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
+                      icon: Icon(
+                        _obscurePassword
+                            ? Icons.visibility_off
+                            : Icons.visibility,
+                      ),
+                      onPressed: () =>
+                          setState(() => _obscurePassword = !_obscurePassword),
+                    ),
                   ),
-                  onSubmitted: (_) => _login(),
+                  onSubmitted: (_) {
+                    if (!_loading) _login();
+                  },
                 ),
-                const SizedBox(height: 24),
+                const SizedBox(height: 4),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('自动登录'),
+                  subtitle: Text(
+                    _autoLogin
+                        ? '清后台重启后自动恢复会话并进入解锁页'
+                        : '令牌不落盘，清后台或退出后立即退出登录（保留本地加密记录）',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  value: _autoLogin,
+                  onChanged: _loading
+                      ? null
+                      : (v) {
+                          final next = v ?? true;
+                          setState(() => _autoLogin = next);
+                          unawaited(ChatClient.saveAutoLoginPref(next));
+                        },
+                ),
+                const SizedBox(height: 16),
                 if (_error != null) ...[
                   Text(
                     _error!,
-                    style: TextStyle(color: Theme.of(context).colorScheme.error),
+                    style: TextStyle(color: cs.error),
+                    textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 12),
                 ],

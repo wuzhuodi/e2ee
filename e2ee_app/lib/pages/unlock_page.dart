@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../db.dart';
+import '../error_utils.dart';
 import '../stores.dart';
 import '../vault.dart';
 
-/// 本地保险库创建、旧密钥迁移与解锁页面（支持主密码 / PIN 码 / 生物验证）。
+/// 本地保险库创建、旧密钥迁移与解锁页面（支持主密码 / PIN 码 / 硬件绑定生物验证）。
 class UnlockPage extends StatefulWidget {
   const UnlockPage({
     super.key,
@@ -39,6 +43,8 @@ class _UnlockPageState extends State<UnlockPage> {
   UnlockMethod _activeMode = UnlockMethod.password;
   String? _error;
   bool _obscurePwd = true;
+  int _masterBackoffRemaining = 0;
+  Timer? _backoffTimer;
 
   @override
   void initState() {
@@ -48,10 +54,35 @@ class _UnlockPageState extends State<UnlockPage> {
 
   @override
   void dispose() {
+    _backoffTimer?.cancel();
     _passwordCtrl.dispose();
     _confirmCtrl.dispose();
     _pinCtrl.dispose();
     super.dispose();
+  }
+
+  void _syncBackoffCountdown() {
+    final remain =
+        VaultManager.instance.masterBackoffRemainingSeconds(widget.username);
+    _backoffTimer?.cancel();
+    if (!mounted) return;
+    setState(() => _masterBackoffRemaining = remain);
+    if (remain > 0) {
+      _backoffTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted) {
+          t.cancel();
+          return;
+        }
+        final left = VaultManager.instance
+            .masterBackoffRemainingSeconds(widget.username);
+        if (left <= 0) {
+          t.cancel();
+          setState(() => _masterBackoffRemaining = 0);
+        } else {
+          setState(() => _masterBackoffRemaining = left);
+        }
+      });
+    }
   }
 
   Future<void> _loadState() async {
@@ -84,6 +115,7 @@ class _UnlockPageState extends State<UnlockPage> {
       _activeMode = mode;
       _initializing = false;
     });
+    _syncBackoffCountdown();
 
     if (hasVault && mode == UnlockMethod.biometric) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -93,10 +125,12 @@ class _UnlockPageState extends State<UnlockPage> {
   }
 
   Future<void> _setupVault() async {
+    if (_busy) return;
     final pwd = _passwordCtrl.text;
     final confirm = _confirmCtrl.text;
     if (pwd.length < VaultManager.minMasterPasswordLength) {
-      setState(() => _error = '本地主密码长度至少 ${VaultManager.minMasterPasswordLength} 位');
+      setState(() =>
+          _error = '本地主密码长度至少 ${VaultManager.minMasterPasswordLength} 位');
       return;
     }
     if (pwd != confirm) {
@@ -136,15 +170,19 @@ class _UnlockPageState extends State<UnlockPage> {
       }
       await widget.onUnlocked(context, session);
     } catch (e) {
+      debugPrint('初始化本地保险库失败: $e');
       session?.lock();
       if (!mounted) return;
-      setState(() => _error = e.toString());
+      setState(
+        () => _error = friendlyErrorMessage(e, fallback: '创建本地加密保险库失败，请重试'),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _unlockPassword() async {
+    if (_busy || _masterBackoffRemaining > 0) return;
     final pwd = _passwordCtrl.text;
     if (pwd.isEmpty) {
       setState(() => _error = '请输入本地主密码');
@@ -163,18 +201,23 @@ class _UnlockPageState extends State<UnlockPage> {
       }
       await widget.onUnlocked(context, session);
     } catch (e) {
+      debugPrint('主密码解锁失败: $e');
       session?.lock();
       if (!mounted) return;
-      setState(() => _error = e.toString());
+      _syncBackoffCountdown();
+      setState(
+        () => _error = friendlyErrorMessage(e, fallback: '解锁失败，请确认主密码是否正确'),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _unlockPin() async {
+    if (_busy) return;
     final pin = _pinCtrl.text.trim();
     if (pin.length < 4) {
-      setState(() => _error = '请输入 4~8 位数字 PIN 码');
+      setState(() => _error = '请输入 6~8 位数字 PIN 码');
       return;
     }
     setState(() {
@@ -199,10 +242,13 @@ class _UnlockPageState extends State<UnlockPage> {
         _error = e.message;
       });
     } catch (e) {
+      debugPrint('PIN 解锁失败: $e');
       session?.lock();
       if (!mounted) return;
       _pinCtrl.clear();
-      setState(() => _error = e.toString());
+      setState(
+        () => _error = friendlyErrorMessage(e, fallback: 'PIN 码验证失败，请重试'),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -223,16 +269,18 @@ class _UnlockPageState extends State<UnlockPage> {
       }
       await widget.onUnlocked(context, session);
     } catch (e) {
+      debugPrint('生物验证解锁失败: $e');
       session?.lock();
       if (!mounted) return;
       final stillHasBio =
           await VaultManager.instance.hasBiometricUnlock(widget.username);
+      if (!mounted) return;
       setState(() {
         _hasBiometric = stillHasBio && _bioAvailable;
         if (!_hasBiometric) {
           _activeMode = _hasPin ? UnlockMethod.pin : UnlockMethod.password;
         }
-        _error = e.toString();
+        _error = friendlyErrorMessage(e, fallback: '生物验证未通过，请改用密码解锁');
       });
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -249,8 +297,11 @@ class _UnlockPageState extends State<UnlockPage> {
     try {
       await cb(context);
     } catch (e) {
+      debugPrint('切换账号失败: $e');
       if (!mounted) return;
-      setState(() => _error = e.toString());
+      setState(
+        () => _error = friendlyErrorMessage(e, fallback: '切换账号失败，请重试'),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -258,36 +309,67 @@ class _UnlockPageState extends State<UnlockPage> {
 
   Future<void> _handleResetLocalVault() async {
     if (_busy) return;
+    final confirmCtrl = TextEditingController();
+    final cs = Theme.of(context).colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Row(
-          children: [
-            Icon(Icons.delete_forever, color: Colors.red),
-            SizedBox(width: 8),
-            Text('重置本地加密数据'),
-          ],
-        ),
-        content: Text(
-          '若忘记本地主密码或本地密钥损坏，可清除账号“${widget.username}”在本机上的：\n'
-          '• 本地聊天历史数据库\n'
-          '• 本地保险库主密钥与快捷解锁槽\n'
-          '• 本机 Signal 身份钥与会话密钥\n\n'
-          '清除后可重新设置本地主密码并正常使用（对方需重新核对你的安全码）。确定继续吗？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认重置'),
-          ),
-        ],
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final input = confirmCtrl.text.trim();
+          final matches = input == widget.username ||
+              input.toUpperCase() == 'RESET';
+          return AlertDialog(
+            title: Row(
+              children: [
+                Icon(Icons.delete_forever, color: cs.error),
+                const SizedBox(width: 8),
+                const Expanded(child: Text('重置本地加密数据')),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '此操作将永久删除账号“${widget.username}”在本机上的：\n'
+                    '• 本地聊天历史数据库\n'
+                    '• 本地保险库主密钥与快捷解锁槽\n'
+                    '• 本机 Signal 身份钥与会话密钥\n\n'
+                    '清除后可重新设置本地主密码并正常使用（对方需重新核对你的安全码）。',
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: confirmCtrl,
+                    autofocus: true,
+                    decoration: InputDecoration(
+                      labelText: '请输入“${widget.username}”或“RESET”以确认',
+                      border: const OutlineInputBorder(),
+                    ),
+                    onChanged: (_) => setDialogState(() {}),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.error,
+                  foregroundColor: cs.onError,
+                ),
+                onPressed: matches ? () => Navigator.pop(ctx, true) : null,
+                child: const Text('确认重置'),
+              ),
+            ],
+          );
+        },
       ),
     );
+    confirmCtrl.dispose();
     if (confirmed != true || !mounted) return;
 
     setState(() {
@@ -304,8 +386,11 @@ class _UnlockPageState extends State<UnlockPage> {
       _pinCtrl.clear();
       await _loadState();
     } catch (e) {
+      debugPrint('重置本地数据失败: $e');
       if (!mounted) return;
-      setState(() => _error = '重置失败: $e');
+      setState(
+        () => _error = friendlyErrorMessage(e, fallback: '重置本地数据失败，请重试'),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -349,11 +434,12 @@ class _UnlockPageState extends State<UnlockPage> {
   }
 
   Widget _buildSetupForm() {
+    final cs = Theme.of(context).colorScheme;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Icon(Icons.enhanced_encryption, size: 52, color: Colors.teal),
+        Icon(Icons.enhanced_encryption, size: 52, color: cs.primary),
         const SizedBox(height: 12),
         Text(
           '账号：${widget.username}',
@@ -372,10 +458,12 @@ class _UnlockPageState extends State<UnlockPage> {
         TextField(
           controller: _passwordCtrl,
           obscureText: _obscurePwd,
+          textInputAction: TextInputAction.next,
           decoration: InputDecoration(
             labelText: '本地主密码（至少 8 位）',
             border: const OutlineInputBorder(),
             suffixIcon: IconButton(
+              tooltip: _obscurePwd ? '显示密码' : '隐藏密码',
               icon: Icon(_obscurePwd ? Icons.visibility_off : Icons.visibility),
               onPressed: () => setState(() => _obscurePwd = !_obscurePwd),
             ),
@@ -385,17 +473,25 @@ class _UnlockPageState extends State<UnlockPage> {
         TextField(
           controller: _confirmCtrl,
           obscureText: _obscurePwd,
-          decoration: const InputDecoration(
+          textInputAction: TextInputAction.done,
+          decoration: InputDecoration(
             labelText: '确认本地主密码',
-            border: OutlineInputBorder(),
+            border: const OutlineInputBorder(),
+            suffixIcon: IconButton(
+              tooltip: _obscurePwd ? '显示密码' : '隐藏密码',
+              icon: Icon(_obscurePwd ? Icons.visibility_off : Icons.visibility),
+              onPressed: () => setState(() => _obscurePwd = !_obscurePwd),
+            ),
           ),
-          onSubmitted: (_) => _busy ? null : _setupVault(),
+          onSubmitted: (_) {
+            if (!_busy) _setupVault();
+          },
         ),
         const SizedBox(height: 16),
         if (_error != null) ...[
           Text(
             _error!,
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
+            style: TextStyle(color: cs.error),
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 12),
@@ -416,6 +512,7 @@ class _UnlockPageState extends State<UnlockPage> {
   }
 
   Widget _buildUnlockForm() {
+    final cs = Theme.of(context).colorScheme;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -427,7 +524,7 @@ class _UnlockPageState extends State<UnlockPage> {
                   ? Icons.pin_outlined
                   : Icons.lock_outline,
           size: 56,
-          color: Theme.of(context).colorScheme.primary,
+          color: cs.primary,
         ),
         const SizedBox(height: 12),
         Text(
@@ -462,12 +559,15 @@ class _UnlockPageState extends State<UnlockPage> {
             autofocus: true,
             obscureText: true,
             keyboardType: TextInputType.number,
-            maxLength: 8,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            maxLength: VaultManager.maxPinLength,
             decoration: const InputDecoration(
-              labelText: '输入 PIN 码（4~8 位数字）',
+              labelText: '输入 PIN 码（6~8 位数字）',
               border: OutlineInputBorder(),
             ),
-            onSubmitted: (_) => _busy ? null : _unlockPin(),
+            onSubmitted: (_) {
+              if (!_busy) _unlockPin();
+            },
           ),
           const SizedBox(height: 8),
           FilledButton(
@@ -491,16 +591,20 @@ class _UnlockPageState extends State<UnlockPage> {
               labelText: '输入本地主密码',
               border: const OutlineInputBorder(),
               suffixIcon: IconButton(
+                tooltip: _obscurePwd ? '显示密码' : '隐藏密码',
                 icon:
                     Icon(_obscurePwd ? Icons.visibility_off : Icons.visibility),
                 onPressed: () => setState(() => _obscurePwd = !_obscurePwd),
               ),
             ),
-            onSubmitted: (_) => _busy ? null : _unlockPassword(),
+            onSubmitted: (_) {
+              if (!_busy && _masterBackoffRemaining == 0) _unlockPassword();
+            },
           ),
           const SizedBox(height: 16),
           FilledButton(
-            onPressed: _busy ? null : _unlockPassword,
+            onPressed:
+                (_busy || _masterBackoffRemaining > 0) ? null : _unlockPassword,
             style:
                 FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
             child: _busy
@@ -509,14 +613,18 @@ class _UnlockPageState extends State<UnlockPage> {
                     width: 20,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Text('主密码解锁'),
+                : Text(
+                    _masterBackoffRemaining > 0
+                        ? '请等待 $_masterBackoffRemaining 秒后再试'
+                        : '主密码解锁',
+                  ),
           ),
         ],
         if (_error != null) ...[
           const SizedBox(height: 14),
           Text(
             _error!,
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
+            style: TextStyle(color: cs.error),
             textAlign: TextAlign.center,
           ),
         ],
@@ -563,9 +671,7 @@ class _UnlockPageState extends State<UnlockPage> {
         const SizedBox(height: 8),
         TextButton(
           onPressed: _busy ? null : _handleResetLocalVault,
-          style: TextButton.styleFrom(
-            foregroundColor: Theme.of(context).colorScheme.error,
-          ),
+          style: TextButton.styleFrom(foregroundColor: cs.error),
           child: const Text('忘记主密码 / 重置本地数据'),
         ),
       ],

@@ -22,11 +22,13 @@ class SavedSessionInfo {
     required this.base,
     required this.username,
     required this.token,
+    this.autoLogin = true,
   });
 
   final String base;
   final String username;
   final String token;
+  final bool autoLogin;
 }
 
 /// 一条聊天消息（支持纯文本、图片、视频、文件，以及群聊发送者信息）。
@@ -115,6 +117,9 @@ class ChatClient extends ChangeNotifier {
   static const _tokenKey = 'session_token';
   static const _userKey = 'session_user';
   static const _baseKey = 'server_base';
+  static const _autoLoginKey = 'pref_auto_login';
+  static const _lastServerKey = 'last_server_base';
+  static const _lastUserKey = 'last_username';
 
   static const Duration _heartbeatInterval = Duration(seconds: 25);
   static const Duration _heartbeatTimeout = Duration(seconds: 60);
@@ -122,6 +127,7 @@ class ChatClient extends ChangeNotifier {
   static const Duration _sendAckTimeout = Duration(seconds: 10);
   static const Duration _keyCheckTtl = Duration(seconds: 60);
   static const int _pageSize = 50;
+  static const int maxLockedPendingMessages = 200;
 
   Api? _api;
   CryptoSession? _crypto;
@@ -130,6 +136,7 @@ class ChatClient extends ChangeNotifier {
   ChatDatabase? _db;
   VaultSession? _vaultSession;
   VaultPrefs _prefs = const VaultPrefs();
+  bool _autoLogin = true;
 
   Timer? _heartbeatTimer;
   Timer? _reconnectTimer;
@@ -147,6 +154,8 @@ class ChatClient extends ChangeNotifier {
 
   final Map<String, List<Message>> _conversations = {};
   final Map<String, String> _lastPreviews = {};
+  final Map<String, DateTime> _lastTimes = {};
+  final Map<String, int> _unreadCounts = {};
   final Set<String> _loadedPeers = {};
   final Map<String, bool> _hasMoreHistory = {};
   final List<String> _contacts = [];
@@ -205,26 +214,87 @@ class ChatClient extends ChangeNotifier {
     return _lastPreviews[peer] ?? '';
   }
 
+  DateTime? lastTimeOf(String peer) {
+    final msgs = _conversations[peer];
+    if (msgs != null && msgs.isNotEmpty) {
+      return msgs.last.time;
+    }
+    return _lastTimes[peer];
+  }
+
+  int unreadCountOf(String peer) => _unreadCounts[peer] ?? 0;
+
+  void markConversationRead(String peer) {
+    if (_unreadCounts.remove(peer) != null) {
+      notifyListeners();
+    }
+  }
+
+  @visibleForTesting
+  int get lockedPendingCount => _lockedPendingMessages.length;
+
+  @visibleForTesting
+  int get cachedPreviewCount => _lastPreviews.length;
+
+  /// 读取「自动登录」勾选偏好（默认 true）。
+  static Future<bool> readAutoLoginPref() async {
+    final v = await _storage.read(key: _autoLoginKey);
+    if (v == null) return true;
+    return v == 'true';
+  }
+
+  static Future<void> saveAutoLoginPref(bool value) async {
+    await _storage.write(key: _autoLoginKey, value: value ? 'true' : 'false');
+  }
+
+  /// 读取上次登录填写的非敏感回填信息（服务器地址与用户名，不含令牌）。
+  static Future<({String? base, String? username})> readLastLoginHints() async {
+    final base = await _storage.read(key: _lastServerKey) ??
+        await _storage.read(key: _baseKey);
+    final user = await _storage.read(key: _lastUserKey) ??
+        await _storage.read(key: _userKey);
+    return (base: base, username: user);
+  }
+
   /// 读取本地保存的服务端会话（不打开加密库，冷启动先引导解锁）。
   static Future<SavedSessionInfo?> readSavedSession() async {
     final token = await _storage.read(key: _tokenKey);
     final username = await _storage.read(key: _userKey);
     final base = await _storage.read(key: _baseKey);
     if (token == null || username == null || base == null) return null;
-    return SavedSessionInfo(base: base, username: username, token: token);
+    return SavedSessionInfo(
+      base: base,
+      username: username,
+      token: token,
+      autoLogin: true,
+    );
   }
 
-  /// 仅向服务端认证并保存 token，随后由上层引导创建/解锁本地保险库。
+  /// 仅向服务端认证；当 [autoLogin] == true 时将 token 写入持久化存储，
+  /// 当 [autoLogin] == false 时绝不落盘 token（仅存内存），确保清后台/强杀进程后立即退出登录。
   static Future<SavedSessionInfo> authenticateAndSave(
     String base,
     String username,
-    String password,
-  ) async {
+    String password, {
+    bool autoLogin = true,
+  }) async {
     final api = await Api.login(base, username, password);
-    await _storage.write(key: _tokenKey, value: api.token);
-    await _storage.write(key: _userKey, value: username);
-    await _storage.write(key: _baseKey, value: base);
-    return SavedSessionInfo(base: base, username: username, token: api.token);
+    await saveAutoLoginPref(autoLogin);
+    await _storage.write(key: _lastServerKey, value: base);
+    await _storage.write(key: _lastUserKey, value: username);
+    if (autoLogin) {
+      await _storage.write(key: _tokenKey, value: api.token);
+      await _storage.write(key: _userKey, value: username);
+      await _storage.write(key: _baseKey, value: base);
+    } else {
+      await clearSavedSession();
+    }
+    return SavedSessionInfo(
+      base: base,
+      username: username,
+      token: api.token,
+      autoLogin: autoLogin,
+    );
   }
 
   /// 以锁定态创建客户端（冷启动用）：不触碰本地密钥与数据库，仅保持 WebSocket 监听以在锁屏期间弹出无内容泄露的新消息通知。
@@ -232,9 +302,11 @@ class ChatClient extends ChangeNotifier {
     required String base,
     required String username,
     required String token,
+    bool autoLogin = true,
   }) async {
     final client = ChatClient(base, username);
     client._api = Api(base, token);
+    client._autoLogin = autoLogin;
     client._isLocked = true;
     client._prefs = await VaultManager.instance.loadPrefs(username);
     NotificationService.instance.enabled = client._prefs.notificationsEnabled;
@@ -250,8 +322,10 @@ class ChatClient extends ChangeNotifier {
     required String token,
     required VaultSession vaultSession,
     bool allowOffline = true,
+    bool autoLogin = true,
   }) async {
     final client = ChatClient(base, username);
+    client._autoLogin = autoLogin;
     try {
       await client._setupUnlocked(
         Api(base, token),
@@ -399,6 +473,13 @@ class ChatClient extends ChangeNotifier {
 
     _crypto = null;
     _conversations.clear();
+    _lastPreviews.clear();
+    _lastTimes.clear();
+    _unreadCounts.clear();
+    _contacts.clear();
+    _groups.clear();
+    _pendingIdentityChange.clear();
+    _pendingIdentityBundles.clear();
     _loadedPeers.clear();
     _hasMoreHistory.clear();
     _attachmentCache.clear();
@@ -416,28 +497,46 @@ class ChatClient extends ChangeNotifier {
     await _setupUnlocked(_api!, session, allowOffline: true);
   }
 
-  /// App 进入后台/失焦时调用：标记后台态并按自动锁定超时调度锁屏。
+  /// App 进入后台/失焦/托盘隐藏时调用：
+  /// - 若「热启动免验证」关闭（默认）：立即锁定，清零内存密钥并关闭数据库；
+  /// - 若「热启动免验证」开启：保持解锁态，并按可选的 [autoLockSeconds] 兜底超时调度锁定。
   void onAppPaused() {
     if (_disposed) return;
     NotificationService.instance.isAppForeground = false;
     _pausedAt = DateTime.now();
     _autoLockTimer?.cancel();
     if (_isLocked) return;
+    if (!_prefs.skipUnlockOnWarmStart) {
+      unawaited(lock());
+      return;
+    }
     final secs = _prefs.autoLockSeconds;
     if (secs == 0) {
       unawaited(lock());
     } else if (secs > 0) {
       _autoLockTimer = Timer(Duration(seconds: secs), () {
-        if (!_disposed && !_isLocked && !NotificationService.instance.isAppForeground) {
+        if (!_disposed &&
+            !_isLocked &&
+            !NotificationService.instance.isAppForeground) {
           unawaited(lock());
         }
       });
     }
   }
 
-  /// App 回到前台时调用：
-  /// 1. 若离开时长超过自动锁定超时，立即锁定；
-  /// 2. 否则自动检测网络状态：未连接立即重连；看似已连接则发 ping 探活，3 秒无响应视为半开死连接并立即重连。
+  /// App 进程即将分离退出时调用：若未开启自动登录，尽力吊销服务端令牌。
+  void onAppDetached() {
+    if (_disposed) return;
+    if (!_autoLogin && _api != null) {
+      unawaited(_api!.logout());
+    }
+    onAppPaused();
+  }
+
+  /// App 回到前台/从托盘恢复时调用：
+  /// 1. 若「热启动免验证」关闭且尚未锁定，立即锁定以确保热启动必进解锁页；
+  /// 2. 若「热启动免验证」开启但后台时长超过兜底超时，同样锁定；
+  /// 3. 自动检测网络状态：未连接立即重连，半开连接 3 秒无 pong 立即重连。
   Future<void> onAppResumed() async {
     if (_disposed) return;
     NotificationService.instance.isAppForeground = true;
@@ -445,10 +544,14 @@ class ChatClient extends ChangeNotifier {
 
     final pausedAt = _pausedAt;
     _pausedAt = null;
-    if (!_isLocked && pausedAt != null && _prefs.autoLockSeconds >= 0) {
-      final elapsed = DateTime.now().difference(pausedAt).inSeconds;
-      if (elapsed >= _prefs.autoLockSeconds) {
+    if (!_isLocked) {
+      if (!_prefs.skipUnlockOnWarmStart) {
         await lock();
+      } else if (pausedAt != null && _prefs.autoLockSeconds >= 0) {
+        final elapsed = DateTime.now().difference(pausedAt).inSeconds;
+        if (elapsed >= _prefs.autoLockSeconds) {
+          await lock();
+        }
       }
     }
 
@@ -503,20 +606,44 @@ class ChatClient extends ChangeNotifier {
   }
 
   /// 危险操作：彻底物理删除该用户的本地聊天数据库、保险库元数据、快捷解锁槽和全部 Signal 密钥。
-  Future<void> wipeLocalData() async {
+  /// 各步骤独立容错执行，避免 Windows 文件句柄占用导致后续密钥与会话未清理；返回过程中收集到的错误列表。
+  Future<List<String>> wipeLocalData() async {
+    final errors = <String>[];
     final api = _api;
     if (api != null) {
       unawaited(api.logout());
     }
-    await lock(disconnectWs: true);
-    await ChatDatabase.deleteDatabaseFiles(username);
-    await VaultManager.instance.wipeVault(username);
-    await wipeUserKeys(username);
+    try {
+      await lock(disconnectWs: true);
+    } catch (e) {
+      debugPrint('清除数据前锁定失败: $e');
+      errors.add('锁定本地会话失败');
+    }
+    try {
+      await ChatDatabase.deleteDatabaseFiles(username);
+    } catch (e) {
+      debugPrint('删除聊天数据库文件失败: $e');
+      errors.add('删除本地聊天数据库失败');
+    }
+    try {
+      await VaultManager.instance.wipeVault(username);
+    } catch (e) {
+      debugPrint('删除本地保险库元数据失败: $e');
+      errors.add('删除本地保险库密钥失败');
+    }
+    try {
+      await wipeUserKeys(username);
+    } catch (e) {
+      debugPrint('删除 Signal 密钥失败: $e');
+      errors.add('删除 Signal 密钥失败');
+    }
     try {
       await clearSavedSession();
     } catch (e) {
       debugPrint('清理登录态失败: $e');
+      errors.add('清理保存的登录状态失败');
     }
+    return errors;
   }
 
   /// 清除保存的登录状态（登出）。
@@ -733,9 +860,12 @@ class ChatClient extends ChangeNotifier {
         _startHeartbeat();
       }
       if (_isLocked) {
-        // 锁定态：不解密、不 ACK，仅记录待解锁后处理，并弹出无发送者/无内容的隐私通知
+        // 锁定态：不解密、不 ACK，仅记录待解锁后处理（带容量上限防止恶意刷爆内存），并弹出无发送者/无内容的隐私通知
         final msgKey = msg['id']?.toString() ?? _genId();
         final isNew = !_lockedPendingMessages.containsKey(msgKey);
+        if (isNew && _lockedPendingMessages.length >= maxLockedPendingMessages) {
+          _lockedPendingMessages.remove(_lockedPendingMessages.keys.first);
+        }
         _lockedPendingMessages[msgKey] = msg;
         if (isNew) {
           unawaited(
@@ -827,7 +957,7 @@ class ChatClient extends ChangeNotifier {
         return;
       }
       if (e.code == LibSignalErrorCode.untrustedIdentity) {
-        // 对方身份钥变了：重置旧会话，拉取服务端最新公钥包比对
+        // 对方身份钥变了：重置旧会话并拉取最新公钥包；不发 ACK，保留服务端密文以便核对后重试
         await _crypto!.resetSession(from);
         final hasNewServerKey = await _preparePendingIdentityChange(from);
         if (hasNewServerKey) {
@@ -838,20 +968,19 @@ class ChatClient extends ChangeNotifier {
             '⚠ 对方消息的身份钥与服务器当前公钥不一致（可能是对方切换设备后尚未同步公钥），请让对方重新登录后再试。',
           );
         }
-        _sendAck(raw['id']);
       } else if (e.code == LibSignalErrorCode.invalidSession ||
           e.code == LibSignalErrorCode.sessionNotFound) {
+        // 会话异常：重置会话但不发 ACK，保留密文重试机会
         await _crypto!.resetSession(from);
-        _addSystemNotice(from, '⚠ 收到无法解密的消息（${e.code}），会话已重置，请让对方重发。');
-        _sendAck(raw['id']);
+        _addSystemNotice(from, '⚠ 收到暂无法解密的消息，会话已重置，待重新同步后重试。');
       } else {
-        _addSystemNotice(from, '⚠ 收到无法解密的消息（${e.code}），请让对方重发。');
-        _sendAck(raw['id']);
+        // 其他加解密异常：不发 ACK，避免服务端永久删除密文
+        _addSystemNotice(from, '⚠ 收到暂无法解密的消息，已保留以便后续重试。');
       }
     } catch (e) {
       debugPrint('解密异常: $e');
-      _addSystemNotice(from, '⚠ 消息解密异常，无法显示。');
-      _sendAck(raw['id']);
+      // 通用异常不发 ACK，保留密文重试机会
+      _addSystemNotice(from, '⚠ 消息解密时发生异常，已保留以便后续重试。');
     }
   }
 
@@ -1300,6 +1429,12 @@ class ChatClient extends ChangeNotifier {
         (isGroupConversation(m.peer) && !stored.outgoing && stored.sender != null)
             ? '${stored.sender}: ${stored.previewText}'
             : stored.previewText;
+    _lastTimes[m.peer] = stored.time;
+    final viewingThisChat = NotificationService.instance.isAppForeground &&
+        NotificationService.instance.activeConversationId == m.peer;
+    if (!stored.outgoing && !viewingThisChat) {
+      _unreadCounts[m.peer] = (_unreadCounts[m.peer] ?? 0) + 1;
+    }
     _bumpContact(m.peer);
     notifyListeners();
   }
@@ -1331,6 +1466,7 @@ class ChatClient extends ChangeNotifier {
             (isGroupConversation(peer) && !last.outgoing && payload.sender != null)
                 ? '${payload.sender}: $preview'
                 : preview;
+        _lastTimes[peer] = last.time;
       }
     }
   }
@@ -1403,6 +1539,9 @@ class ChatClient extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    if (!_autoLogin && _api != null) {
+      unawaited(_api!.logout());
+    }
     _heartbeatTimer?.cancel();
     _reconnectTimer?.cancel();
     _resumeProbeTimer?.cancel();

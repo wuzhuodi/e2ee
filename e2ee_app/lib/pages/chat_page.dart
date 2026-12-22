@@ -56,6 +56,7 @@ class _ChatPageState extends State<ChatPage> {
   void initState() {
     super.initState();
     NotificationService.instance.activeConversationId = widget.peer;
+    widget.client.markConversationRead(widget.peer);
     widget.client.ensureMessagesLoaded(widget.peer);
   }
 

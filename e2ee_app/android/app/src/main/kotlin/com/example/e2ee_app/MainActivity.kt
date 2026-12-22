@@ -1,13 +1,267 @@
 package com.example.e2ee_app
 
+import android.os.Build
 import android.os.Bundle
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.view.WindowManager
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.security.KeyStore
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterFragmentActivity() {
+    companion object {
+        private const val BIO_CHANNEL = "com.example.e2ee_app/biometric_key"
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val AES_TRANSFORMATION = "AES/GCM/NoPadding"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 防截屏与后台任务切换器缩略图隐私保护
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BIO_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isHardwareKeySupported" -> {
+                        result.success(isStrongBiometricSupported())
+                    }
+                    "wrapWithBiometric" -> {
+                        val alias = call.argument<String>("alias")
+                        val plaintextB64 = call.argument<String>("plaintext")
+                        val reason = call.argument<String>("reason") ?: "验证身份以启用生物解锁"
+                        if (alias.isNullOrEmpty() || plaintextB64.isNullOrEmpty()) {
+                            result.error("INVALID_ARGS", "参数缺失", null)
+                            return@setMethodCallHandler
+                        }
+                        wrapWithBiometric(alias, plaintextB64, reason, result)
+                    }
+                    "unwrapWithBiometric" -> {
+                        val alias = call.argument<String>("alias")
+                        val ivB64 = call.argument<String>("iv")
+                        val ciphertextB64 = call.argument<String>("ciphertext")
+                        val reason = call.argument<String>("reason") ?: "验证身份以解锁本地加密数据"
+                        if (alias.isNullOrEmpty() || ivB64.isNullOrEmpty() || ciphertextB64.isNullOrEmpty()) {
+                            result.error("INVALID_ARGS", "参数缺失", null)
+                            return@setMethodCallHandler
+                        }
+                        unwrapWithBiometric(alias, ivB64, ciphertextB64, reason, result)
+                    }
+                    "deleteKey" -> {
+                        val alias = call.argument<String>("alias")
+                        if (!alias.isNullOrEmpty()) {
+                            deleteKeystoreAlias(alias)
+                        }
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun isStrongBiometricSupported(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val bm = BiometricManager.from(this)
+        return bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    private fun deleteKeystoreAlias(alias: String) {
+        try {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE)
+            ks.load(null)
+            if (ks.containsAlias(alias)) {
+                ks.deleteEntry(alias)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun generateBiometricKey(alias: String): SecretKey {
+        deleteKeystoreAlias(alias)
+        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val builder = KeyGenParameterSpec.Builder(
+            alias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUserAuthenticationRequired(true)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            builder.setInvalidatedByBiometricEnrollment(true)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setUserAuthenticationValidityDurationSeconds(-1)
+        }
+        keyGenerator.init(builder.build())
+        return keyGenerator.generateKey()
+    }
+
+    private fun wrapWithBiometric(
+        alias: String,
+        plaintextB64: String,
+        reason: String,
+        result: MethodChannel.Result
+    ) {
+        if (!isStrongBiometricSupported()) {
+            result.error("UNSUPPORTED", "当前设备不支持强生物识别硬件密钥", null)
+            return
+        }
+        val plaintext = try {
+            Base64.decode(plaintextB64, Base64.NO_WRAP)
+        } catch (e: Exception) {
+            result.error("INVALID_ARGS", "明文编码错误", null)
+            return
+        }
+
+        val cipher = try {
+            val key = generateBiometricKey(alias)
+            Cipher.getInstance(AES_TRANSFORMATION).apply {
+                init(Cipher.ENCRYPT_MODE, key)
+            }
+        } catch (e: Exception) {
+            deleteKeystoreAlias(alias)
+            result.error("KEY_ERROR", "生成硬件密钥失败: ${e.message}", null)
+            return
+        }
+
+        val replied = AtomicBoolean(false)
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("生物识别验证")
+            .setSubtitle(reason)
+            .setNegativeButtonText("取消")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult) {
+                    if (!replied.compareAndSet(false, true)) return
+                    try {
+                        val activeCipher = authResult.cryptoObject?.cipher
+                            ?: throw IllegalStateException("缺少硬件加密对象")
+                        val encrypted = activeCipher.doFinal(plaintext)
+                        val iv = activeCipher.iv
+                        plaintext.fill(0)
+                        result.success(
+                            mapOf(
+                                "iv" to Base64.encodeToString(iv, Base64.NO_WRAP),
+                                "ciphertext" to Base64.encodeToString(encrypted, Base64.NO_WRAP)
+                            )
+                        )
+                    } catch (e: Exception) {
+                        plaintext.fill(0)
+                        deleteKeystoreAlias(alias)
+                        result.error("CRYPTO_ERROR", "硬件密钥加密失败: ${e.message}", null)
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (!replied.compareAndSet(false, true)) return
+                    plaintext.fill(0)
+                    deleteKeystoreAlias(alias)
+                    result.error("AUTH_FAILED", errString.toString(), null)
+                }
+            }
+        )
+        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+    }
+
+    private fun unwrapWithBiometric(
+        alias: String,
+        ivB64: String,
+        ciphertextB64: String,
+        reason: String,
+        result: MethodChannel.Result
+    ) {
+        if (!isStrongBiometricSupported()) {
+            result.error("UNSUPPORTED", "当前设备不支持强生物识别硬件密钥", null)
+            return
+        }
+        val iv: ByteArray
+        val ciphertext: ByteArray
+        try {
+            iv = Base64.decode(ivB64, Base64.NO_WRAP)
+            ciphertext = Base64.decode(ciphertextB64, Base64.NO_WRAP)
+        } catch (e: Exception) {
+            result.error("INVALID_ARGS", "密文格式损坏", null)
+            return
+        }
+
+        val cipher = try {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE)
+            ks.load(null)
+            val key = ks.getKey(alias, null) as? SecretKey
+            if (key == null) {
+                result.error("KEY_INVALIDATED", "硬件密钥不存在或已失效", null)
+                return
+            }
+            Cipher.getInstance(AES_TRANSFORMATION).apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            }
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            deleteKeystoreAlias(alias)
+            result.error("KEY_INVALIDATED", "检测到设备生物特征变更，硬件密钥已自动失效", null)
+            return
+        } catch (e: Exception) {
+            result.error("KEY_INVALIDATED", "无法加载硬件密钥: ${e.message}", null)
+            return
+        }
+
+        val replied = AtomicBoolean(false)
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("生物识别解锁")
+            .setSubtitle(reason)
+            .setNegativeButtonText("改用密码")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult) {
+                    if (!replied.compareAndSet(false, true)) return
+                    try {
+                        val activeCipher = authResult.cryptoObject?.cipher
+                            ?: throw IllegalStateException("缺少硬件加密对象")
+                        val decrypted = activeCipher.doFinal(ciphertext)
+                        val outB64 = Base64.encodeToString(decrypted, Base64.NO_WRAP)
+                        decrypted.fill(0)
+                        result.success(outB64)
+                    } catch (e: Exception) {
+                        result.error("CRYPTO_ERROR", "硬件密钥解密失败: ${e.message}", null)
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (!replied.compareAndSet(false, true)) return
+                    result.error("AUTH_FAILED", errString.toString(), null)
+                }
+            }
+        )
+        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
     }
 }

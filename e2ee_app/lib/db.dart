@@ -129,15 +129,22 @@ class ChatDatabase {
       final oldCipher = Aes256GcmSiv(key: oldKey);
       final newCipher = Aes256GcmSiv(key: newDbSubkey);
       try {
-        final rows = await db.query('messages', columns: ['id', 'ciphertext']);
+        final rows = await db.query(
+          'messages',
+          columns: ['id', 'peer_id', 'direction', 'ciphertext', 'timestamp'],
+        );
         await db.transaction((txn) async {
           for (final r in rows) {
             final id = r['id'] as int;
+            final peerId = r['peer_id'] as String? ?? '';
+            final dir = r['direction'] as int? ?? 0;
+            final ts = r['timestamp'] as int? ?? 0;
             final ct = r['ciphertext'] as String?;
             if (ct == null || ct.isEmpty) continue;
             try {
-              final plain = _decryptWith(oldCipher, ct);
-              final reEncrypted = _encryptWith(newCipher, plain);
+              final aad = _dbRowAad(peerId, dir, ts);
+              final plain = _decryptWith(oldCipher, ct, aad: aad);
+              final reEncrypted = _encryptWith(newCipher, plain, aad: aad);
               await txn.update(
                 'messages',
                 {'ciphertext': reEncrypted},
@@ -320,11 +327,14 @@ class _FfiImpl implements _ChatDbImpl {
     required bool outgoing,
     required String text,
   }) async {
+    final dir = outgoing ? 0 : 1;
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final aad = _dbRowAad(peer, dir, ts);
     return _db.insert('messages', {
       'peer_id': peer,
-      'direction': outgoing ? 0 : 1,
-      'ciphertext': _encryptWith(_activeCipher, text),
-      'timestamp': DateTime.now().millisecondsSinceEpoch,
+      'direction': dir,
+      'ciphertext': _encryptWith(_activeCipher, text, aad: aad),
+      'timestamp': ts,
     });
   }
 
@@ -344,19 +354,24 @@ class _FfiImpl implements _ChatDbImpl {
     );
     return rows.reversed.map((r) {
       final ct = r['ciphertext'] as String?;
+      final peerId = r['peer_id'] as String;
+      final dir = r['direction'] as int;
+      final ts = r['timestamp'] as int;
       String text;
       try {
-        text = ct == null ? '' : _decryptWith(cipher, ct);
+        text = ct == null
+            ? ''
+            : _decryptWith(cipher, ct, aad: _dbRowAad(peerId, dir, ts));
       } catch (e) {
         text = '[解密失败]';
         debugPrint('消息解密失败: $e');
       }
       return StoredMessage(
         id: r['id'] as int?,
-        peer: r['peer_id'] as String,
-        outgoing: (r['direction'] as int) == 0,
+        peer: peerId,
+        outgoing: dir == 0,
         text: text,
-        time: DateTime.fromMillisecondsSinceEpoch(r['timestamp'] as int),
+        time: DateTime.fromMillisecondsSinceEpoch(ts),
       );
     }).toList();
   }
@@ -394,28 +409,44 @@ Uint8List _hexToBytes(String hex) {
   return out;
 }
 
-String _encryptWith(Aes256GcmSiv cipher, String plaintext) {
+const String _dbCipherV2Prefix = 'v2:';
+
+Uint8List _dbRowAad(String peerId, int direction, int timestamp) =>
+    Uint8List.fromList(utf8.encode('e2ee/db/v2/$peerId|$direction|$timestamp'));
+
+String _encryptWith(
+  Aes256GcmSiv cipher,
+  String plaintext, {
+  required Uint8List aad,
+}) {
   final r = Random.secure();
   final nonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
   final ct = cipher.encrypt(
     plaintext: Uint8List.fromList(utf8.encode(plaintext)),
     nonce: nonce,
-    associatedData: Uint8List(0),
+    associatedData: aad,
   );
   final out = Uint8List(12 + ct.length);
   out.setRange(0, 12, nonce);
   out.setRange(12, out.length, ct);
-  return base64Encode(out);
+  return '$_dbCipherV2Prefix${base64Encode(out)}';
 }
 
-String _decryptWith(Aes256GcmSiv cipher, String encoded) {
-  final raw = base64Decode(encoded);
+String _decryptWith(
+  Aes256GcmSiv cipher,
+  String encoded, {
+  required Uint8List aad,
+}) {
+  final isV2 = encoded.startsWith(_dbCipherV2Prefix);
+  final raw = base64Decode(
+    isV2 ? encoded.substring(_dbCipherV2Prefix.length) : encoded,
+  );
   final nonce = Uint8List.fromList(raw.sublist(0, 12));
   final ct = Uint8List.fromList(raw.sublist(12));
   final pt = cipher.decrypt(
     ciphertext: ct,
     nonce: nonce,
-    associatedData: Uint8List(0),
+    associatedData: isV2 ? aad : Uint8List(0),
   );
   return utf8.decode(pt);
 }

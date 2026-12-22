@@ -40,43 +40,63 @@ class SignalStoreKeyRing {
     return c;
   }
 
-  static const String _prefix = 'enc1:';
+  static const String _prefixV1 = 'enc1:';
+  static const String _prefixV2 = 'enc2:';
 
-  static String encryptValue(String plaintext) {
+  static Uint8List _aadForKey(String storageKey) =>
+      Uint8List.fromList(utf8.encode('e2ee/signal/v2/$storageKey'));
+
+  static String encryptValue(String plaintext, {String storageKey = ''}) {
     final cipher = _requireCipher();
     final r = Random.secure();
     final nonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
     final ct = cipher.encrypt(
       plaintext: Uint8List.fromList(utf8.encode(plaintext)),
       nonce: nonce,
-      associatedData: Uint8List(0),
+      associatedData: _aadForKey(storageKey),
     );
     final out = Uint8List(12 + ct.length)
       ..setRange(0, 12, nonce)
       ..setRange(12, 12 + ct.length, ct);
-    return '$_prefix${base64Encode(out)}';
+    return '$_prefixV2${base64Encode(out)}';
   }
 
-  static String decryptValue(String stored) {
+  static String decryptValue(String stored, {String storageKey = ''}) {
     final cipher = _requireCipher();
-    if (!stored.startsWith(_prefix)) {
-      return stored; // 旧版未加应用层密文前缀的兼容数据
+    if (stored.startsWith(_prefixV2)) {
+      final raw = base64Decode(stored.substring(_prefixV2.length));
+      final nonce = Uint8List.fromList(raw.sublist(0, 12));
+      final ct = Uint8List.fromList(raw.sublist(12));
+      final pt = cipher.decrypt(
+        ciphertext: ct,
+        nonce: nonce,
+        associatedData: _aadForKey(storageKey),
+      );
+      return utf8.decode(pt);
     }
-    final raw = base64Decode(stored.substring(_prefix.length));
-    final nonce = Uint8List.fromList(raw.sublist(0, 12));
-    final ct = Uint8List.fromList(raw.sublist(12));
-    final pt = cipher.decrypt(
-      ciphertext: ct,
-      nonce: nonce,
-      associatedData: Uint8List(0),
-    );
-    return utf8.decode(pt);
+    if (stored.startsWith(_prefixV1)) {
+      // 兼容旧版 enc1:（空 AAD），由调用层就地平滑升级为 enc2:
+      final raw = base64Decode(stored.substring(_prefixV1.length));
+      final nonce = Uint8List.fromList(raw.sublist(0, 12));
+      final ct = Uint8List.fromList(raw.sublist(12));
+      final pt = cipher.decrypt(
+        ciphertext: ct,
+        nonce: nonce,
+        associatedData: Uint8List(0),
+      );
+      return utf8.decode(pt);
+    }
+    return stored; // 旧版未加应用层密文前缀的兼容数据
   }
 
-  static bool isEncryptedValue(String stored) => stored.startsWith(_prefix);
+  static bool isEncryptedValue(String stored) =>
+      stored.startsWith(_prefixV2) || stored.startsWith(_prefixV1);
+
+  static bool isCurrentVersionEncrypted(String stored) =>
+      stored.startsWith(_prefixV2);
 }
 
-/// 基于 flutter_secure_storage + 应用层 Aes256GcmSiv(signal_subkey) 的双层加密 store。
+/// 基于 flutter_secure_storage + 应用层 Aes256GcmSiv(signal_subkey, AAD=storageKey) 的双层加密 store。
 class _Secure {
   static const _storage = FlutterSecureStorage();
 
@@ -84,16 +104,20 @@ class _Secure {
     SignalStoreKeyRing._requireCipher();
     final raw = await _storage.read(key: key);
     if (raw == null) return null;
-    if (SignalStoreKeyRing.isEncryptedValue(raw)) {
-      return SignalStoreKeyRing.decryptValue(raw);
+    if (SignalStoreKeyRing.isCurrentVersionEncrypted(raw)) {
+      return SignalStoreKeyRing.decryptValue(raw, storageKey: key);
     }
-    // 兼容旧版未加密条目：就地重新加密覆写
-    await _storage.write(key: key, value: SignalStoreKeyRing.encryptValue(raw));
-    return raw;
+    // 兼容旧版未加密或 enc1: 条目：解密后就地平滑升级为带 AAD 的 enc2:
+    final plain = SignalStoreKeyRing.decryptValue(raw, storageKey: key);
+    await _storage.write(
+      key: key,
+      value: SignalStoreKeyRing.encryptValue(plain, storageKey: key),
+    );
+    return plain;
   }
 
   static Future<void> set(String key, String value) async {
-    final encrypted = SignalStoreKeyRing.encryptValue(value);
+    final encrypted = SignalStoreKeyRing.encryptValue(value, storageKey: key);
     await _storage.write(key: key, value: encrypted);
   }
 
@@ -104,15 +128,19 @@ class _Secure {
   static Future<Map<String, String>> readAllRaw() => _storage.readAll();
 }
 
-/// 批量将指定用户所有旧版未加密的 Signal 条目就地加密覆写。
+/// 批量将指定用户所有旧版未加密或 enc1: 的 Signal 条目就地升级为带 AAD 的 enc2:。
 Future<void> migrateUserSignalKeys(String username) async {
   SignalStoreKeyRing._requireCipher();
   final all = await _Secure.readAllRaw();
   final prefix = '$username/';
   for (final entry in all.entries) {
     if (!entry.key.startsWith(prefix)) continue;
-    if (!SignalStoreKeyRing.isEncryptedValue(entry.value)) {
-      await _Secure.set(entry.key, entry.value);
+    if (!SignalStoreKeyRing.isCurrentVersionEncrypted(entry.value)) {
+      final plain = SignalStoreKeyRing.decryptValue(
+        entry.value,
+        storageKey: entry.key,
+      );
+      await _Secure.set(entry.key, plain);
     }
   }
 }

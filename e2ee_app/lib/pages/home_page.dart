@@ -1,6 +1,10 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
+import '../api.dart';
 import '../chat_client.dart';
+import '../error_utils.dart';
 import 'chat_page.dart';
 import 'login_page.dart';
 import 'settings_page.dart';
@@ -17,6 +21,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _wasLocked = false;
+  bool _privacyBlurActive = false;
 
   @override
   void initState() {
@@ -47,11 +52,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.detached) {
+    if (state == AppLifecycleState.inactive) {
+      // iOS 上拉多任务切换器时先进入 inactive，立即盖上隐私模糊遮罩防止缩略图泄露聊天界面
+      if (!_privacyBlurActive && mounted) {
+        setState(() => _privacyBlurActive = true);
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      if (!_privacyBlurActive && mounted) {
+        setState(() => _privacyBlurActive = true);
+      }
       widget.client.onAppPaused();
+    } else if (state == AppLifecycleState.detached) {
+      widget.client.onAppDetached();
     } else if (state == AppLifecycleState.resumed) {
+      if (_privacyBlurActive && mounted) {
+        setState(() => _privacyBlurActive = false);
+      }
       widget.client.onAppResumed();
     }
   }
@@ -87,26 +104,57 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _newChat() async {
     final ctrl = TextEditingController();
+    String? inlineError;
     final name = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('新聊天'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '对方用户名'),
-          onSubmitted: (_) => Navigator.pop(ctx, ctrl.text.trim()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('确定'),
-          ),
-        ],
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          void submit() {
+            final v = ctrl.text.trim();
+            if (v.isEmpty) {
+              setDialogState(() => inlineError = '请输入对方用户名');
+              return;
+            }
+            Navigator.pop(ctx, v);
+          }
+
+          return AlertDialog(
+            title: const Text('新聊天'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '对方用户名',
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => submit(),
+                ),
+                if (inlineError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    inlineError!,
+                    style: TextStyle(color: cs.error, fontSize: 13),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: submit,
+                child: const Text('确定'),
+              ),
+            ],
+          );
+        },
       ),
     );
     ctrl.dispose();
@@ -115,105 +163,195 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  /// 创建加密群聊：表单校验与网络请求均在弹窗内完成，出错时不关闭弹窗。
   Future<void> _newGroup() async {
     final nameCtrl = TextEditingController();
     final membersCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
+    var submitting = false;
+    String? inlineError;
+
+    final group = await showDialog<GroupInfo>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('创建加密群聊'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameCtrl,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: '群名称',
-                hintText: '例如：测试群',
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          Future<void> submit() async {
+            if (submitting) return;
+            final groupName = nameCtrl.text.trim();
+            final members = membersCtrl.text
+                .split(RegExp(r'[,，\s]+'))
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toList();
+            if (groupName.isEmpty) {
+              setDialogState(() => inlineError = '请填写群名称');
+              return;
+            }
+            if (members.isEmpty) {
+              setDialogState(() => inlineError = '请至少填写一位其他成员用户名');
+              return;
+            }
+            setDialogState(() {
+              submitting = true;
+              inlineError = null;
+            });
+            try {
+              final created = await widget.client.createGroup(groupName, members);
+              if (ctx.mounted) Navigator.pop(ctx, created);
+            } catch (e) {
+              debugPrint('创建群聊失败: $e');
+              if (ctx.mounted) {
+                setDialogState(() {
+                  submitting = false;
+                  inlineError =
+                      friendlyErrorMessage(e, fallback: '创建群聊失败，请检查网络或成员用户名');
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('创建加密群聊'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    autofocus: true,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: '群名称',
+                      hintText: '例如：测试群',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: membersCtrl,
+                    enabled: !submitting,
+                    decoration: const InputDecoration(
+                      labelText: '成员用户名（逗号或空格分隔）',
+                      hintText: '例如：2, 3（自动包含自己）',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => submit(),
+                  ),
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      inlineError!,
+                      style: TextStyle(color: cs.error, fontSize: 13),
+                    ),
+                  ],
+                ],
               ),
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: membersCtrl,
-              decoration: const InputDecoration(
-                labelText: '成员用户名（逗号或空格分隔）',
-                hintText: '例如：2, 3（自动包含自己）',
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx),
+                child: const Text('取消'),
               ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('创建'),
-          ),
-        ],
+              FilledButton(
+                onPressed: submitting ? null : submit,
+                child: submitting
+                    ? const SizedBox(
+                        height: 16,
+                        width: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('创建'),
+              ),
+            ],
+          );
+        },
       ),
     );
-    final groupName = nameCtrl.text.trim();
-    final rawMembers = membersCtrl.text;
     nameCtrl.dispose();
     membersCtrl.dispose();
 
-    if (ok != true || !mounted) return;
-    final members = rawMembers
-        .split(RegExp(r'[,，\s]+'))
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    if (groupName.isEmpty || members.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请填写群名称和至少一位其他成员')),
-      );
-      return;
-    }
+    if (group == null || !mounted) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ChatPage(
+          client: widget.client,
+          peer: group.conversationId,
+        ),
+      ),
+    );
+  }
 
-    try {
-      final group = await widget.client.createGroup(groupName, members);
-      if (!mounted) return;
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => ChatPage(
-            client: widget.client,
-            peer: group.conversationId,
+  String _formatLastTime(DateTime? t) {
+    if (t == null) return '';
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final msgDay = DateTime(t.year, t.month, t.day);
+    final hh = t.hour.toString().padLeft(2, '0');
+    final mm = t.minute.toString().padLeft(2, '0');
+    if (msgDay == today) return '$hh:$mm';
+    if (today.difference(msgDay).inDays == 1) return '昨天 $hh:$mm';
+    final mon = t.month.toString().padLeft(2, '0');
+    final day = t.day.toString().padLeft(2, '0');
+    return '$mon-$day';
+  }
+
+  Widget _wrapWithPrivacyBlur(Widget child) {
+    if (!_privacyBlurActive) return child;
+    final cs = Theme.of(context).colorScheme;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        child,
+        BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            color: cs.surface.withValues(alpha: 0.72),
+            alignment: Alignment.center,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.lock_outline, size: 48, color: cs.primary),
+                const SizedBox(height: 12),
+                Text(
+                  '端到端加密聊天',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ],
+            ),
           ),
         ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('创建群聊失败: $e')),
-      );
-    }
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return ListenableBuilder(
       listenable: widget.client,
       builder: (context, _) {
         if (widget.client.isLocked) {
-          return UnlockPage(
-            username: widget.client.username,
-            onUnlocked: (_, session) => widget.client.unlockWithSession(session),
-            onSwitchAccount: (unlockContext) async {
-              final client = widget.client;
-              await client.logout();
-              if (!unlockContext.mounted) return;
-              Navigator.of(unlockContext).pushAndRemoveUntil(
-                MaterialPageRoute(builder: (_) => const LoginPage()),
-                (route) => false,
-              );
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                client.dispose();
-              });
-            },
+          return _wrapWithPrivacyBlur(
+            UnlockPage(
+              username: widget.client.username,
+              onUnlocked: (_, session) =>
+                  widget.client.unlockWithSession(session),
+              onSwitchAccount: (unlockContext) async {
+                final client = widget.client;
+                await client.logout();
+                if (!unlockContext.mounted) return;
+                Navigator.of(unlockContext).pushAndRemoveUntil(
+                  MaterialPageRoute(builder: (_) => const LoginPage()),
+                  (route) => false,
+                );
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  client.dispose();
+                });
+              },
+            ),
           );
         }
 
@@ -221,17 +359,55 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         final connected = widget.client.connected;
         final reconnecting = widget.client.reconnecting;
         final kicked = widget.client.kickedByOtherDevice;
-        return Scaffold(
+        final statusLabel = connected
+            ? '在线'
+            : reconnecting
+                ? '重连中'
+                : '离线';
+        final statusColor = connected ? cs.primary : cs.tertiary;
+
+        final scaffold = Scaffold(
           appBar: AppBar(
             title: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(widget.client.username),
+                Flexible(
+                  child: Text(
+                    widget.client.username,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
                 const SizedBox(width: 8),
-                Icon(
-                  Icons.circle,
-                  size: 10,
-                  color: connected ? Colors.green : Colors.orange,
+                Semantics(
+                  label: connected ? '已连接服务器' : '未连接服务器',
+                  child: Tooltip(
+                    message: connected ? '服务器已连接' : '服务器未连接',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: statusColor.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.circle, size: 8, color: statusColor),
+                          const SizedBox(width: 4),
+                          Text(
+                            statusLabel,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: statusColor,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -254,6 +430,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
               IconButton(
                 icon: const Icon(Icons.settings),
+                tooltip: '设置',
                 onPressed: () => Navigator.push(
                   context,
                   MaterialPageRoute(
@@ -267,7 +444,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             children: [
               if (!connected)
                 Material(
-                  color: Theme.of(context).colorScheme.errorContainer,
+                  color: cs.errorContainer,
                   child: InkWell(
                     onTap: () => widget.client.reconnectNow(),
                     child: Padding(
@@ -280,8 +457,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           Icon(
                             Icons.cloud_off,
                             size: 16,
-                            color:
-                                Theme.of(context).colorScheme.onErrorContainer,
+                            color: cs.onErrorContainer,
                           ),
                           const SizedBox(width: 8),
                           Expanded(
@@ -292,9 +468,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                       ? '连接已断开，正在重连（点此重试）'
                                       : '未连接到服务器（点此重试）',
                               style: TextStyle(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onErrorContainer,
+                                color: cs.onErrorContainer,
                                 fontSize: 13,
                               ),
                             ),
@@ -315,6 +489,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           final group = widget.client.groupOf(peer);
                           final title = widget.client.conversationTitle(peer);
                           final last = widget.client.lastPreviewOf(peer);
+                          final lastTime =
+                              _formatLastTime(widget.client.lastTimeOf(peer));
+                          final unread = widget.client.unreadCountOf(peer);
                           final hasKeyWarn = !isGroup &&
                               widget.client.pendingSafetyNumber(peer) != null;
                           return ListTile(
@@ -328,13 +505,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     isGroup && group != null
                                         ? '$title (${group.members.length})'
                                         : title,
+                                    overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
                                 if (hasKeyWarn)
-                                  const Icon(
-                                    Icons.warning_amber,
-                                    size: 18,
-                                    color: Colors.orange,
+                                  Tooltip(
+                                    message: '对方安全码已变更，待核对',
+                                    child: Icon(
+                                      Icons.warning_amber,
+                                      size: 18,
+                                      color: cs.tertiary,
+                                    ),
                                   ),
                               ],
                             ),
@@ -343,15 +524,56 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) => ChatPage(
-                                  client: widget.client,
-                                  peer: peer,
-                                ),
-                              ),
+                            trailing: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                if (lastTime.isNotEmpty)
+                                  Text(
+                                    lastTime,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(color: cs.onSurfaceVariant),
+                                  ),
+                                if (unread > 0) ...[
+                                  const SizedBox(height: 4),
+                                  Semantics(
+                                    label: '$unread 条未读消息',
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: cs.primary,
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Text(
+                                        unread > 99 ? '99+' : '$unread',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          color: cs.onPrimary,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ),
+                            onTap: () {
+                              widget.client.markConversationRead(peer);
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => ChatPage(
+                                    client: widget.client,
+                                    peer: peer,
+                                  ),
+                                ),
+                              );
+                            },
                           );
                         },
                       ),
@@ -359,10 +581,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
           floatingActionButton: FloatingActionButton(
+            tooltip: '新建单聊或群聊',
             onPressed: _showCreateMenu,
             child: const Icon(Icons.add),
           ),
         );
+
+        return _wrapWithPrivacyBlur(scaffold);
       },
     );
   }
