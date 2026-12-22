@@ -355,6 +355,7 @@ class ChatClient extends ChangeNotifier {
     _api = api;
     _vaultSession = vaultSession;
     _isLocked = false;
+    _pausedAt = null;
     SignalStoreKeyRing.setKey(vaultSession.signalSubkey);
     await migrateUserSignalKeys(username);
 
@@ -544,10 +545,12 @@ class ChatClient extends ChangeNotifier {
 
     final pausedAt = _pausedAt;
     _pausedAt = null;
-    if (!_isLocked) {
+    // 仅当确实经历过后台暂停/隐藏（pausedAt != null）时才执行热启动锁定；
+    // Face ID / 系统权限框 / 控制中心等仅触发 inactive -> resumed 的系统覆盖层不得误锁。
+    if (!_isLocked && pausedAt != null) {
       if (!_prefs.skipUnlockOnWarmStart) {
         await lock();
-      } else if (pausedAt != null && _prefs.autoLockSeconds >= 0) {
+      } else if (_prefs.autoLockSeconds >= 0) {
         final elapsed = DateTime.now().difference(pausedAt).inSeconds;
         if (elapsed >= _prefs.autoLockSeconds) {
           await lock();

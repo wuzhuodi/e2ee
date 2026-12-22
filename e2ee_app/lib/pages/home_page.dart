@@ -40,6 +40,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _onClientChanged() {
     final nowLocked = widget.client.isLocked;
+    if (nowLocked != _wasLocked && _privacyBlurActive && mounted) {
+      setState(() => _privacyBlurActive = false);
+    }
     if (nowLocked && !_wasLocked && mounted) {
       // 若锁定发生时栈顶还有聊天页/设置页/弹窗，自动退回根路由以立即展示解锁页
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -53,13 +56,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.inactive) {
-      // iOS 上拉多任务切换器时先进入 inactive，立即盖上隐私模糊遮罩防止缩略图泄露聊天界面
-      if (!_privacyBlurActive && mounted) {
+      // 仅在已解锁展示聊天内容时盖上隐私模糊遮罩，防止多任务缩略图泄露；
+      // 锁定态的 UnlockPage 弹出 Face ID 也会触发 inactive，不得遮挡解锁页。
+      if (!widget.client.isLocked && !_privacyBlurActive && mounted) {
         setState(() => _privacyBlurActive = true);
       }
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      if (!_privacyBlurActive && mounted) {
+      if (!widget.client.isLocked && !_privacyBlurActive && mounted) {
         setState(() => _privacyBlurActive = true);
       }
       widget.client.onAppPaused();
@@ -334,24 +338,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       listenable: widget.client,
       builder: (context, _) {
         if (widget.client.isLocked) {
-          return _wrapWithPrivacyBlur(
-            UnlockPage(
-              username: widget.client.username,
-              onUnlocked: (_, session) =>
-                  widget.client.unlockWithSession(session),
-              onSwitchAccount: (unlockContext) async {
-                final client = widget.client;
-                await client.logout();
-                if (!unlockContext.mounted) return;
-                Navigator.of(unlockContext).pushAndRemoveUntil(
-                  MaterialPageRoute(builder: (_) => const LoginPage()),
-                  (route) => false,
-                );
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  client.dispose();
-                });
-              },
-            ),
+          return UnlockPage(
+            username: widget.client.username,
+            onUnlocked: (_, session) =>
+                widget.client.unlockWithSession(session),
+            onSwitchAccount: (unlockContext) async {
+              final client = widget.client;
+              await client.logout();
+              if (!unlockContext.mounted) return;
+              Navigator.of(unlockContext).pushAndRemoveUntil(
+                MaterialPageRoute(builder: (_) => const LoginPage()),
+                (route) => false,
+              );
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                client.dispose();
+              });
+            },
           );
         }
 

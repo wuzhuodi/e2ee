@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:e2ee_app/api.dart';
+import 'package:e2ee_app/chat_client.dart';
 import 'package:e2ee_app/error_utils.dart';
 import 'package:e2ee_app/stores.dart';
 import 'package:e2ee_app/vault.dart';
@@ -390,6 +391,22 @@ void main() {
         friendlyErrorMessage(ApiException(401, 'HTTP 401 unauthorized')),
         contains('用户名或密码错误'),
       );
+    });
+
+    test('onAppResumed does not re-lock after inactive->resumed without pause',
+        () async {
+      final client = ChatClient('http://127.0.0.1:8000', '1');
+      addTearDown(client.dispose);
+      expect(client.isLocked, isFalse);
+
+      // 模拟 Face ID / 系统弹窗仅触发 inactive -> resumed（未触发 onAppPaused）
+      await client.onAppResumed();
+      expect(client.isLocked, isFalse);
+
+      // 真正进入后台 paused 时，默认 skipUnlockOnWarmStart=false 应立即锁定
+      client.onAppPaused();
+      await Future<void>.delayed(Duration.zero);
+      expect(client.isLocked, isTrue);
     });
   });
 }
