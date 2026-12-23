@@ -67,12 +67,16 @@ class CryptoSession {
   static int _randomKeyId() => 1 + Random.secure().nextInt(0x7FFFFF);
 
   /// 加载已持久化的身份钥，或首次生成。
-  static Future<CryptoSession> create(String username) async {
-    final identityStore = SecIdentityKeyStore(username);
-    final sessionStore = SecSessionStore(username);
-    final preKeyStore = SecPreKeyStore(username);
-    final signedPreKeyStore = SecSignedPreKeyStore(username);
-    final kyberPreKeyStore = SecKyberPreKeyStore(username);
+  ///
+  /// [username] 用于 Signal 协议地址与安全码；[storageId] 用于本地密钥存储命名空间
+  /// （按「服务器 + 用户名」隔离，缺省时与用户名相同）。
+  static Future<CryptoSession> create(String username, {String? storageId}) async {
+    final ns = storageId ?? username;
+    final identityStore = SecIdentityKeyStore(ns);
+    final sessionStore = SecSessionStore(ns);
+    final preKeyStore = SecPreKeyStore(ns);
+    final signedPreKeyStore = SecSignedPreKeyStore(ns);
+    final kyberPreKeyStore = SecKyberPreKeyStore(ns);
 
     var identity = await identityStore.tryLoadIdentity();
     var registrationId = await identityStore.getLocalRegistrationId();

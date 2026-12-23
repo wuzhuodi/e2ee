@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:e2ee_app/account_storage.dart';
 import 'package:e2ee_app/api.dart';
 import 'package:e2ee_app/chat_client.dart';
 import 'package:e2ee_app/error_utils.dart';
@@ -407,6 +408,58 @@ void main() {
       client.onAppPaused();
       await Future<void>.delayed(Duration.zero);
       expect(client.isLocked, isTrue);
+    });
+
+    test(
+        'same username on different servers uses isolated storageId and distinct keys',
+        () async {
+      // 规范化：大小写、默认端口、末尾斜杠映射到同一服务器
+      expect(
+        normalizeServerBase('HTTPS://Chat.Example.COM:443/'),
+        normalizeServerBase('https://chat.example.com'),
+      );
+      expect(
+        accountStorageId('http://192.168.3.2:8000/', '1'),
+        accountStorageId('HTTP://192.168.3.2:8000', '1'),
+      );
+
+      // 不同服务器但相同用户名必须得到不同存储 ID
+      final idServerA = accountStorageId('https://server-a.example.com', '1');
+      final idServerB = accountStorageId('https://server-b.example.com', '1');
+      expect(idServerA, isNot(equals(idServerB)));
+
+      // 同一本机存储中，两个服务器的同名账号即使设置相同主密码，也必须生成不同密钥且互不影响
+      final store = _MemKvStore();
+      final vm = VaultManager(
+        store: store,
+        biometrics: _FakeHardwareBio(),
+        defaultKdfParams: fastKdf,
+      );
+
+      final sA = await vm.createVault(idServerA, 'SameMaster#2026');
+      final sB = await vm.createVault(idServerB, 'SameMaster#2026');
+      expect(sA.dbSubkeyHex, isNot(equals(sB.dbSubkeyHex)));
+      expect(sA.signalSubkey, isNot(equals(sB.signalSubkey)));
+      final aDbHex = sA.dbSubkeyHex;
+      final bDbHex = sB.dbSubkeyHex;
+      sA.lock();
+      sB.lock();
+
+      // 各自独立解锁仍得到各自的原始子密钥
+      final sA2 = await vm.unlock(idServerA, 'SameMaster#2026');
+      final sB2 = await vm.unlock(idServerB, 'SameMaster#2026');
+      expect(sA2.dbSubkeyHex, aDbHex);
+      expect(sB2.dbSubkeyHex, bDbHex);
+      sA2.lock();
+      sB2.lock();
+
+      // 清除服务器 A 的本地保险库不影响服务器 B
+      await vm.wipeVault(idServerA);
+      expect(await vm.hasVault(idServerA), isFalse);
+      expect(await vm.hasVault(idServerB), isTrue);
+      final sB3 = await vm.unlock(idServerB, 'SameMaster#2026');
+      expect(sB3.dbSubkeyHex, bDbHex);
+      sB3.lock();
     });
   });
 }

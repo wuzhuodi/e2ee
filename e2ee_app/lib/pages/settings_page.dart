@@ -1,15 +1,23 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
 import '../vault.dart';
+import '../window_prefs.dart';
 import 'login_page.dart';
 
+/// 设置大类。
+enum SettingsSection { account, security, notifications, about }
+
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key, required this.client});
+  const SettingsPage({super.key, required this.client, this.section});
 
   final ChatClient client;
+
+  /// 为 null 时展示大类列表，否则展示对应大类的详细选项。
+  final SettingsSection? section;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -20,13 +28,20 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _bioAvailable = false;
   bool _hasPin = false;
   bool _hasBio = false;
+  bool _closeToTray = true;
 
-  String get _user => widget.client.username;
+  /// 本地存储命名空间（服务器 + 用户名），用于所有保险库操作。
+  String get _user => widget.client.storageId;
 
   @override
   void initState() {
     super.initState();
     _loadCapabilities();
+    if (WindowCloseBehavior.isSupported) {
+      WindowCloseBehavior.readCloseToTray().then((v) {
+        if (mounted) setState(() => _closeToTray = v);
+      });
+    }
   }
 
   Future<void> _loadCapabilities() async {
@@ -643,203 +658,406 @@ class _SettingsPageState extends State<SettingsPage> {
     });
   }
 
+  /// 选择 Windows 关闭窗口行为；选择直接退出时二次确认将无法收到通知。
+  Future<void> _selectCloseBehavior(bool closeToTray) async {
+    if (closeToTray == _closeToTray) return;
+    if (!closeToTray) {
+      final cs = Theme.of(context).colorScheme;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Row(
+            children: [
+              Icon(Icons.notifications_off_outlined, color: cs.error),
+              const SizedBox(width: 8),
+              const Expanded(child: Text('确认关闭窗口时直接退出？')),
+            ],
+          ),
+          content: const Text(
+            '开启后，点击窗口关闭按钮将完全退出应用并断开与服务器的连接，'
+            '退出期间将无法收到任何新消息通知。\n\n'
+            '如需在后台继续接收通知，请选择「最小化到系统托盘」。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: cs.error,
+                foregroundColor: cs.onError,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确认，我知道无法收到通知'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    await WindowCloseBehavior.setCloseToTray(closeToTray);
+    if (!mounted) return;
+    setState(() => _closeToTray = closeToTray);
+    _snack(closeToTray ? '关闭窗口时将最小化到系统托盘' : '关闭窗口时将直接退出应用');
+  }
+
+  Future<void> _openSection(SettingsSection section) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SettingsPage(client: widget.client, section: section),
+      ),
+    );
+    if (!mounted) return;
+    if (WindowCloseBehavior.isSupported) {
+      final v = await WindowCloseBehavior.readCloseToTray();
+      if (mounted && v != _closeToTray) {
+        setState(() => _closeToTray = v);
+      }
+    }
+  }
+
+  String _sectionTitle(SettingsSection? section) {
+    return switch (section) {
+      null => '设置',
+      SettingsSection.account => '用户名与服务器',
+      SettingsSection.security => '安全',
+      SettingsSection.notifications => '通知',
+      SettingsSection.about => '关于',
+    };
+  }
+
+  Widget _groupHeader(String text) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+      child: Text(
+        text,
+        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+              color: cs.primary,
+            ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     return ListenableBuilder(
       listenable: widget.client,
       builder: (context, _) {
-        final prefs = widget.client.prefs;
-        final warmSkip = prefs.skipUnlockOnWarmStart;
+        final List<Widget> children = switch (widget.section) {
+          null => _buildCategoryList(),
+          SettingsSection.account => _buildAccountSection(),
+          SettingsSection.security => _buildSecuritySection(),
+          SettingsSection.notifications => _buildNotificationSection(),
+          SettingsSection.about => _buildAboutSection(),
+        };
         return Scaffold(
-          appBar: AppBar(title: const Text('设置')),
+          appBar: AppBar(title: Text(_sectionTitle(widget.section))),
           body: ListView(
-            children: [
-              ListTile(
-                leading: const Icon(Icons.person),
-                title: const Text('用户名'),
-                trailing: Text(_user),
-              ),
-              const Divider(),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                child: Text(
-                  '通知与连接',
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: cs.primary,
-                      ),
-                ),
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.notifications_outlined),
-                title: const Text('新消息本地通知'),
-                subtitle: const Text('在后台或非当前会话收到消息时弹出隐私系统通知'),
-                value: prefs.notificationsEnabled,
-                onChanged: _busy
-                    ? null
-                    : (v) => widget.client.updatePrefs(
-                          prefs.copyWith(notificationsEnabled: v),
-                        ),
-              ),
-              const Divider(),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                child: Text(
-                  '应用锁 / 启动解锁',
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: cs.primary,
-                      ),
-                ),
-              ),
-              SwitchListTile(
-                secondary: const Icon(Icons.lock_clock_outlined),
-                title: const Text('热启动免验证'),
-                subtitle: Text(
-                  warmSkip
-                      ? '从后台切回前台无需重新验证（冷启动仍需验证，因密钥绝不明文落盘）'
-                      : '从后台切回前台与冷启动均需重新验证',
-                ),
-                value: warmSkip,
-                onChanged: _busy
-                    ? null
-                    : (v) => widget.client.updatePrefs(
-                          prefs.copyWith(skipUnlockOnWarmStart: v),
-                        ),
-              ),
-              ListTile(
-                enabled: warmSkip && !_busy,
-                leading: const Icon(Icons.timer_outlined),
-                title: const Text('自动锁定超时时间'),
-                subtitle: Text(
-                  warmSkip ? '长时间停留在后台时的兜底自动锁定时间' : '热启动已强制锁定，无需超时设置',
-                ),
-                trailing: Text(
-                  warmSkip ? _autoLockLabel(prefs.autoLockSeconds) : '立即锁定',
-                ),
-                onTap: (warmSkip && !_busy) ? _pickAutoLockTimeout : null,
-              ),
-              ListTile(
-                leading: const Icon(Icons.vpn_key_outlined),
-                title: const Text('本地主密码（默认，最高安全）'),
-                trailing: Icon(
-                  prefs.unlockMethod == UnlockMethod.password
-                      ? Icons.radio_button_checked
-                      : Icons.radio_button_unchecked,
-                ),
-                onTap: _busy
-                    ? null
-                    : () => _selectUnlockMethod(UnlockMethod.password),
-              ),
-              ListTile(
-                leading: const Icon(Icons.pin_outlined),
-                title: const Text('PIN 码快捷解锁'),
-                subtitle: Text(
-                  _hasPin ? '已启用（6~8 位数字，连错 5 次自动回退主密码）' : '未设置，点击启用',
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_hasPin) ...[
-                      TextButton(
-                        onPressed: _busy ? null : _configurePin,
-                        child: const Text('修改'),
-                      ),
-                      TextButton(
-                        style: TextButton.styleFrom(foregroundColor: cs.error),
-                        onPressed: _busy ? null : _disablePin,
-                        child: const Text('停用并删除'),
-                      ),
-                    ],
-                    Icon(
-                      prefs.unlockMethod == UnlockMethod.pin
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_unchecked,
-                    ),
-                  ],
-                ),
-                onTap:
-                    _busy ? null : () => _selectUnlockMethod(UnlockMethod.pin),
-              ),
-              ListTile(
-                enabled: (_bioAvailable || _hasBio) && !_busy,
-                leading: const Icon(Icons.fingerprint),
-                title: const Text('生物验证（硬件密钥绑定）'),
-                subtitle: Text(
-                  !_bioAvailable
-                      ? '当前设备不支持硬件绑定生物密钥（仅支持 Android Keystore / iOS Keychain）'
-                      : _hasBio
-                          ? '已启用（新增或删除指纹/面容时由系统自动失效）'
-                          : '可用，点击验证主密码后绑定系统硬件密钥',
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (_hasBio)
-                      TextButton(
-                        style: TextButton.styleFrom(foregroundColor: cs.error),
-                        onPressed: _busy ? null : _disableBiometric,
-                        child: const Text('停用并删除'),
-                      ),
-                    Icon(
-                      prefs.unlockMethod == UnlockMethod.biometric
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_unchecked,
-                    ),
-                  ],
-                ),
-                onTap: (!_bioAvailable || _busy)
-                    ? null
-                    : () => _selectUnlockMethod(UnlockMethod.biometric),
-              ),
-              ListTile(
-                leading: const Icon(Icons.password_outlined),
-                title: const Text('修改本地解锁主密码'),
-                subtitle: const Text('仅重包主密钥信封，无需重写聊天记录'),
-                onTap: _busy ? null : _changeMasterPassword,
-              ),
-              ListTile(
-                leading: const Icon(Icons.lock_outline),
-                title: const Text('立即锁定'),
-                subtitle: const Text('立刻清除内存密钥与敏感缓存并关闭本地数据库'),
-                onTap: _busy
-                    ? null
-                    : () async {
-                        Navigator.pop(context);
-                        await widget.client.lock();
-                      },
-              ),
-              const Divider(),
-              const ListTile(
-                leading: Icon(Icons.info_outline),
-                title: Text('关于'),
-                subtitle: Text(
-                  '端到端加密聊天 v1.0.1\n'
-                  '© Wu Zhuodi 版权所有',
-                ),
-              ),
-              const Divider(),
-              ListTile(
-                enabled: !_busy,
-                leading: Icon(Icons.logout, color: cs.tertiary),
-                title: Text('登出', style: TextStyle(color: cs.tertiary)),
-                subtitle: const Text('仅退出登录并锁定内存密钥，保留本地加密记录'),
-                onTap: _logoutOnly,
-              ),
-              ListTile(
-                enabled: !_busy,
-                leading: Icon(Icons.delete_forever, color: cs.error),
-                title: Text(
-                  '清除本地聊天记录与密钥',
-                  style: TextStyle(color: cs.error),
-                ),
-                subtitle: const Text('危险操作：删除本地数据库与密钥、退出所有群聊且不保留会话列表'),
-                onTap: _wipeLocalData,
-              ),
-              const SizedBox(height: 24),
-            ],
+            children: [...children, const SizedBox(height: 24)],
           ),
         );
       },
     );
+  }
+
+  List<Widget> _buildCategoryList() {
+    final client = widget.client;
+    final prefs = client.prefs;
+    final unlockLabel = switch (prefs.unlockMethod) {
+      UnlockMethod.password => '本地主密码',
+      UnlockMethod.pin => 'PIN 码',
+      UnlockMethod.biometric => '生物验证',
+    };
+    return [
+      ListTile(
+        leading: const Icon(Icons.account_circle_outlined),
+        title: const Text('用户名与服务器'),
+        subtitle: Text(
+          '${client.username} · ${client.base}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => _openSection(SettingsSection.account),
+      ),
+      ListTile(
+        leading: const Icon(Icons.shield_outlined),
+        title: const Text('安全'),
+        subtitle: Text('解锁方式：$unlockLabel · 应用锁 · 本地数据'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => _openSection(SettingsSection.security),
+      ),
+      ListTile(
+        leading: const Icon(Icons.notifications_outlined),
+        title: const Text('通知'),
+        subtitle: Text(
+          [
+            prefs.notificationsEnabled ? '新消息通知已开启' : '新消息通知已关闭',
+            if (WindowCloseBehavior.isSupported)
+              _closeToTray ? '关闭窗口最小化到托盘' : '关闭窗口直接退出',
+          ].join(' · '),
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => _openSection(SettingsSection.notifications),
+      ),
+      ListTile(
+        leading: const Icon(Icons.info_outline),
+        title: const Text('关于'),
+        subtitle: const Text('$kAppName v$kAppVersion'),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => _openSection(SettingsSection.about),
+      ),
+    ];
+  }
+
+  List<Widget> _buildAccountSection() {
+    final cs = Theme.of(context).colorScheme;
+    final client = widget.client;
+    final connected = client.connected;
+    return [
+      _groupHeader('账号信息'),
+      ListTile(
+        leading: const Icon(Icons.person_outline),
+        title: const Text('用户名'),
+        trailing: Text(client.username),
+      ),
+      ListTile(
+        leading: const Icon(Icons.dns_outlined),
+        title: const Text('当前服务器'),
+        subtitle: SelectableText(client.base),
+        trailing: IconButton(
+          tooltip: '复制服务器地址',
+          icon: const Icon(Icons.copy, size: 20),
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: client.base));
+            _snack('已复制服务器地址');
+          },
+        ),
+      ),
+      ListTile(
+        leading: Icon(
+          connected ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
+        ),
+        title: const Text('连接状态'),
+        trailing: Text(
+          connected
+              ? '在线'
+              : client.reconnecting
+                  ? '重连中'
+                  : '离线',
+          style: TextStyle(color: connected ? cs.primary : cs.tertiary),
+        ),
+        onTap: connected ? null : () => client.reconnectNow(),
+      ),
+      const ListTile(
+        leading: Icon(Icons.key_outlined),
+        title: Text('本地密钥隔离'),
+        subtitle: Text('本机保险库、Signal 身份钥与聊天记录按「服务器 + 用户名」独立存储，不同服务器的同名账号使用不同密钥'),
+      ),
+      const Divider(),
+      ListTile(
+        enabled: !_busy,
+        leading: Icon(Icons.logout, color: cs.tertiary),
+        title: Text('登出', style: TextStyle(color: cs.tertiary)),
+        subtitle: const Text('仅退出登录并锁定内存密钥，保留本地加密记录'),
+        onTap: _logoutOnly,
+      ),
+    ];
+  }
+
+  List<Widget> _buildSecuritySection() {
+    final cs = Theme.of(context).colorScheme;
+    final prefs = widget.client.prefs;
+    final warmSkip = prefs.skipUnlockOnWarmStart;
+    return [
+      _groupHeader('应用锁'),
+      SwitchListTile(
+        secondary: const Icon(Icons.lock_clock_outlined),
+        title: const Text('热启动免验证'),
+        subtitle: Text(
+          warmSkip
+              ? '从后台切回前台无需重新验证（冷启动仍需验证，因密钥绝不明文落盘）'
+              : '从后台切回前台与冷启动均需重新验证',
+        ),
+        value: warmSkip,
+        onChanged: _busy
+            ? null
+            : (v) => widget.client.updatePrefs(
+                  prefs.copyWith(skipUnlockOnWarmStart: v),
+                ),
+      ),
+      ListTile(
+        enabled: warmSkip && !_busy,
+        leading: const Icon(Icons.timer_outlined),
+        title: const Text('自动锁定超时时间'),
+        subtitle: Text(
+          warmSkip ? '长时间停留在后台时的兜底自动锁定时间' : '热启动已强制锁定，无需超时设置',
+        ),
+        trailing: Text(
+          warmSkip ? _autoLockLabel(prefs.autoLockSeconds) : '立即锁定',
+        ),
+        onTap: (warmSkip && !_busy) ? _pickAutoLockTimeout : null,
+      ),
+      ListTile(
+        leading: const Icon(Icons.lock_outline),
+        title: const Text('立即锁定'),
+        subtitle: const Text('立刻清除内存密钥与敏感缓存并关闭本地数据库'),
+        onTap: _busy ? null : () => widget.client.lock(),
+      ),
+      _groupHeader('解锁方式'),
+      ListTile(
+        leading: const Icon(Icons.vpn_key_outlined),
+        title: const Text('本地主密码（默认，最高安全）'),
+        trailing: Icon(
+          prefs.unlockMethod == UnlockMethod.password
+              ? Icons.radio_button_checked
+              : Icons.radio_button_unchecked,
+        ),
+        onTap: _busy ? null : () => _selectUnlockMethod(UnlockMethod.password),
+      ),
+      ListTile(
+        leading: const Icon(Icons.pin_outlined),
+        title: const Text('PIN 码快捷解锁'),
+        subtitle: Text(
+          _hasPin ? '已启用（6~8 位数字，连错 5 次自动回退主密码）' : '未设置，点击启用',
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_hasPin) ...[
+              TextButton(
+                onPressed: _busy ? null : _configurePin,
+                child: const Text('修改'),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(foregroundColor: cs.error),
+                onPressed: _busy ? null : _disablePin,
+                child: const Text('停用并删除'),
+              ),
+            ],
+            Icon(
+              prefs.unlockMethod == UnlockMethod.pin
+                  ? Icons.radio_button_checked
+                  : Icons.radio_button_unchecked,
+            ),
+          ],
+        ),
+        onTap: _busy ? null : () => _selectUnlockMethod(UnlockMethod.pin),
+      ),
+      ListTile(
+        enabled: (_bioAvailable || _hasBio) && !_busy,
+        leading: const Icon(Icons.fingerprint),
+        title: const Text('生物验证（硬件密钥绑定）'),
+        subtitle: Text(
+          !_bioAvailable
+              ? '当前设备不支持硬件绑定生物密钥（仅支持 Android Keystore / iOS Keychain）'
+              : _hasBio
+                  ? '已启用（新增或删除指纹/面容时由系统自动失效）'
+                  : '可用，点击验证主密码后绑定系统硬件密钥',
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_hasBio)
+              TextButton(
+                style: TextButton.styleFrom(foregroundColor: cs.error),
+                onPressed: _busy ? null : _disableBiometric,
+                child: const Text('停用并删除'),
+              ),
+            Icon(
+              prefs.unlockMethod == UnlockMethod.biometric
+                  ? Icons.radio_button_checked
+                  : Icons.radio_button_unchecked,
+            ),
+          ],
+        ),
+        onTap: (!_bioAvailable || _busy)
+            ? null
+            : () => _selectUnlockMethod(UnlockMethod.biometric),
+      ),
+      ListTile(
+        leading: const Icon(Icons.password_outlined),
+        title: const Text('修改本地解锁主密码'),
+        subtitle: const Text('仅重包主密钥信封，无需重写聊天记录'),
+        onTap: _busy ? null : _changeMasterPassword,
+      ),
+      _groupHeader('本地数据'),
+      ListTile(
+        enabled: !_busy,
+        leading: Icon(Icons.delete_forever, color: cs.error),
+        title: Text(
+          '清除本地聊天记录与密钥',
+          style: TextStyle(color: cs.error),
+        ),
+        subtitle: const Text('危险操作：删除本地数据库与密钥、退出所有群聊且不保留会话列表'),
+        onTap: _wipeLocalData,
+      ),
+    ];
+  }
+
+  List<Widget> _buildNotificationSection() {
+    final prefs = widget.client.prefs;
+    return [
+      _groupHeader('消息通知'),
+      SwitchListTile(
+        secondary: const Icon(Icons.notifications_outlined),
+        title: const Text('新消息本地通知'),
+        subtitle: const Text('在后台或非当前会话收到消息时弹出隐私系统通知（不显示发送者与内容）'),
+        value: prefs.notificationsEnabled,
+        onChanged: _busy
+            ? null
+            : (v) => widget.client.updatePrefs(
+                  prefs.copyWith(notificationsEnabled: v),
+                ),
+      ),
+      if (WindowCloseBehavior.isSupported) ...[
+        _groupHeader('关闭窗口时'),
+        ListTile(
+          leading: const Icon(Icons.minimize),
+          title: const Text('最小化到系统托盘'),
+          subtitle: const Text('后台保持连接，可继续收到新消息通知（推荐）'),
+          trailing: Icon(
+            _closeToTray
+                ? Icons.radio_button_checked
+                : Icons.radio_button_unchecked,
+          ),
+          onTap: _busy ? null : () => _selectCloseBehavior(true),
+        ),
+        ListTile(
+          leading: const Icon(Icons.power_settings_new),
+          title: const Text('直接退出应用'),
+          subtitle: const Text('完全退出并断开连接，退出后无法收到通知'),
+          trailing: Icon(
+            !_closeToTray
+                ? Icons.radio_button_checked
+                : Icons.radio_button_unchecked,
+          ),
+          onTap: _busy ? null : () => _selectCloseBehavior(false),
+        ),
+      ],
+    ];
+  }
+
+  List<Widget> _buildAboutSection() {
+    return const [
+      ListTile(
+        leading: Icon(Icons.apps_outlined),
+        title: Text('应用名称'),
+        trailing: Text(kAppName),
+      ),
+      ListTile(
+        leading: Icon(Icons.tag),
+        title: Text('版本号'),
+        trailing: Text('v$kAppVersion'),
+      ),
+      ListTile(
+        leading: Icon(Icons.copyright_outlined),
+        title: Text('版权所有'),
+        trailing: Text('Wu Zhuodi'),
+      ),
+    ];
   }
 }

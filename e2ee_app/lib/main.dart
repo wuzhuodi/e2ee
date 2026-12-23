@@ -1,11 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:libsignal/libsignal.dart';
 
+import 'app_info.dart';
 import 'pages/login_page.dart';
+import 'window_prefs.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LibSignal.init();
+  unawaited(WindowCloseBehavior.applySaved());
   runApp(const MyApp());
 }
 
@@ -15,7 +20,7 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '端到端加密聊天',
+      title: kAppName,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(

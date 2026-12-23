@@ -44,6 +44,9 @@ class FlutterWindow : public Win32Window {
   NOTIFYICONDATAW tray_icon_{};
   bool tray_icon_added_ = false;
   bool allow_exit_ = false;
+  // true: close button hides to tray (keeps receiving notifications);
+  // false: close button exits the application.
+  bool close_to_tray_ = true;
   UINT taskbar_created_msg_ = 0;
 };
 

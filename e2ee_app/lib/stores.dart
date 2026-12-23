@@ -154,6 +154,42 @@ Future<void> wipeUserKeys(String username) async {
   }
 }
 
+/// 解锁后将旧版以用户名为前缀的 Signal 条目重加密迁移到「服务器 + 用户名」命名空间：
+/// 仅当解锁前的迁移步骤将该旧数据归属给当前 [storageId] 时执行，避免其他服务器同名账号误接管。
+Future<void> adoptLegacySignalKeys({
+  required String legacyUser,
+  required String storageId,
+}) async {
+  if (legacyUser.isEmpty || legacyUser == storageId) return;
+  SignalStoreKeyRing._requireCipher();
+  final ownerKey = 'legacy_signal_owner_$legacyUser';
+  final owner = await _Secure._storage.read(key: ownerKey);
+  if (owner != storageId) return;
+  final all = await _Secure.readAllRaw();
+  final oldPrefix = '$legacyUser/';
+  final newPrefix = '$storageId/';
+  var allMoved = true;
+  for (final entry in all.entries) {
+    if (!entry.key.startsWith(oldPrefix)) continue;
+    final newKey = '$newPrefix${entry.key.substring(oldPrefix.length)}';
+    try {
+      final plain = SignalStoreKeyRing.decryptValue(
+        entry.value,
+        storageKey: entry.key,
+      );
+      if (!await _Secure.contains(newKey)) {
+        await _Secure.set(newKey, plain);
+      }
+      await _Secure.remove(entry.key);
+    } catch (_) {
+      allMoved = false;
+    }
+  }
+  if (allMoved) {
+    await _Secure._storage.delete(key: ownerKey);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // SessionStore
 // ---------------------------------------------------------------------------

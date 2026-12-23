@@ -30,9 +30,8 @@ void FlutterWindow::InitTrayIcon() {
   tray_icon_.uCallbackMessage = kWmTrayIcon;
   tray_icon_.hIcon =
       LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
-  // Tooltip: E2EE Chat (Unicode escapes keep source pure ASCII for MSVC).
-  wcsncpy_s(tray_icon_.szTip, L"\u7aef\u5230\u7aef\u52a0\u5bc6\u804a\u5929",
-            _TRUNCATE);
+  // Tooltip: application display name.
+  wcsncpy_s(tray_icon_.szTip, L"E2EE App", _TRUNCATE);
   tray_icon_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) == TRUE;
 }
 
@@ -109,6 +108,14 @@ bool FlutterWindow::OnCreate() {
         if (call.method_name() == "showWindow") {
           RestoreFromTray(GetHandle());
           result->Success();
+        } else if (call.method_name() == "setCloseToTray") {
+          const auto* args = call.arguments();
+          if (args) {
+            if (const auto* value = std::get_if<bool>(args)) {
+              close_to_tray_ = *value;
+            }
+          }
+          result->Success();
         } else {
           result->NotImplemented();
         }
@@ -149,10 +156,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
-  // Intercept window close button: minimize to system tray instead of exiting.
+  // Intercept window close button: minimize to system tray (default) or exit
+  // the application according to the user's preference.
   if (message == WM_CLOSE && !allow_exit_) {
-    ShowWindow(hwnd, SW_HIDE);
-    return 0;
+    if (close_to_tray_) {
+      ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    }
+    allow_exit_ = true;
+    RemoveTrayIcon();
   }
 
   // Allow Windows logoff/shutdown to exit cleanly.

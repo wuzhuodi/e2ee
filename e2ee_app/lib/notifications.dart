@@ -38,7 +38,7 @@ class NotificationService {
         requestSoundPermission: true,
       );
       const windowsSettings = WindowsInitializationSettings(
-        appName: 'E2EE Chat',
+        appName: 'E2EE App',
         appUserModelId: 'com.example.e2ee_app',
         guid: '8f3b2c4e-9d1a-4b67-a52e-7c4d1e2f9a01',
       );
@@ -99,7 +99,7 @@ class NotificationService {
       const androidDetails = AndroidNotificationDetails(
         'e2ee_messages',
         '加密消息通知',
-        channelDescription: '收到新的端到端加密聊天消息时通知',
+        channelDescription: '收到 E2EE App 新加密消息时通知',
         importance: Importance.high,
         priority: Priority.high,
         visibility: NotificationVisibility.private,

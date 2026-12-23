@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
 import 'chat_page.dart';
@@ -320,7 +321,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 Icon(Icons.lock_outline, size: 48, color: cs.primary),
                 const SizedBox(height: 12),
                 Text(
-                  '端到端加密聊天',
+                  kAppName,
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
               ],
@@ -340,6 +341,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (widget.client.isLocked) {
           return UnlockPage(
             username: widget.client.username,
+            storageId: widget.client.storageId,
             onUnlocked: (_, session) =>
                 widget.client.unlockWithSession(session),
             onBeforeResetLocalData: () =>

@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../account_storage.dart';
 import '../api.dart';
+import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
 import 'home_page.dart';
@@ -90,6 +92,8 @@ class _LoginPageState extends State<LoginPage> {
       MaterialPageRoute(
         builder: (_) => UnlockPage(
           username: sessionInfo.username,
+          storageId:
+              accountStorageId(sessionInfo.base, sessionInfo.username),
           onBeforeResetLocalData: () =>
               Api(sessionInfo.base, sessionInfo.token)
                   .clearServerConversations(),
@@ -204,7 +208,7 @@ class _LoginPageState extends State<LoginPage> {
     }
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('端到端加密聊天')),
+      appBar: AppBar(title: const Text(kAppName)),
       body: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),

@@ -8,6 +8,7 @@ import 'package:libsignal/libsignal.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'api.dart';
+import 'account_storage.dart';
 import 'attachment_crypto.dart';
 import 'crypto.dart';
 import 'db.dart';
@@ -108,10 +109,14 @@ class Message {
 ///
 /// 聊天记录持久化到本地加密库（SQLCipher），密钥存 flutter_secure_storage。
 class ChatClient extends ChangeNotifier {
-  ChatClient(this.base, this.username);
+  ChatClient(this.base, this.username)
+      : storageId = accountStorageId(base, username);
 
   final String base;
   final String username;
+
+  /// 本地存储命名空间（按「服务器 + 用户名」隔离）：保险库、Signal 密钥与聊天数据库均以此区分。
+  final String storageId;
 
   static const _storage = FlutterSecureStorage();
   static const _tokenKey = 'session_token';
@@ -309,7 +314,11 @@ class ChatClient extends ChangeNotifier {
     client._api = Api(base, token);
     client._autoLogin = autoLogin;
     client._isLocked = true;
-    client._prefs = await VaultManager.instance.loadPrefs(username);
+    await AccountStorageMigrator.adoptLegacyIfNeeded(
+      username: username,
+      storageId: client.storageId,
+    );
+    client._prefs = await VaultManager.instance.loadPrefs(client.storageId);
     NotificationService.instance.enabled = client._prefs.notificationsEnabled;
     unawaited(NotificationService.instance.init());
     unawaited(client._connectWs());
@@ -358,15 +367,16 @@ class ChatClient extends ChangeNotifier {
     _isLocked = false;
     _pausedAt = null;
     SignalStoreKeyRing.setKey(vaultSession.signalSubkey);
-    await migrateUserSignalKeys(username);
+    await adoptLegacySignalKeys(legacyUser: username, storageId: storageId);
+    await migrateUserSignalKeys(storageId);
 
-    _prefs = await VaultManager.instance.loadPrefs(username);
+    _prefs = await VaultManager.instance.loadPrefs(storageId);
     NotificationService.instance.enabled = _prefs.notificationsEnabled;
     unawaited(NotificationService.instance.init());
 
-    _crypto = await CryptoSession.create(username);
+    _crypto = await CryptoSession.create(username, storageId: storageId);
     _db = await ChatDatabase.open(
-      username,
+      storageId,
       dbSubkey: vaultSession.dbSubkey,
       dbSubkeyHex: vaultSession.dbSubkeyHex,
     );
@@ -424,7 +434,7 @@ class ChatClient extends ChangeNotifier {
   Future<void> updatePrefs(VaultPrefs next) async {
     _prefs = next;
     NotificationService.instance.enabled = next.notificationsEnabled;
-    await VaultManager.instance.savePrefs(username, next);
+    await VaultManager.instance.savePrefs(storageId, next);
     notifyListeners();
   }
 
@@ -655,19 +665,19 @@ class ChatClient extends ChangeNotifier {
       errors.add('锁定本地会话失败');
     }
     try {
-      await ChatDatabase.deleteDatabaseFiles(username);
+      await ChatDatabase.deleteDatabaseFiles(storageId);
     } catch (e) {
       debugPrint('删除聊天数据库文件失败: $e');
       errors.add('删除本地聊天数据库失败');
     }
     try {
-      await VaultManager.instance.wipeVault(username);
+      await VaultManager.instance.wipeVault(storageId);
     } catch (e) {
       debugPrint('删除本地保险库元数据失败: $e');
       errors.add('删除本地保险库密钥失败');
     }
     try {
-      await wipeUserKeys(username);
+      await wipeUserKeys(storageId);
     } catch (e) {
       debugPrint('删除 Signal 密钥失败: $e');
       errors.add('删除 Signal 密钥失败');

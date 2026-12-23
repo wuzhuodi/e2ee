@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../account_storage.dart';
 import '../db.dart';
 import '../error_utils.dart';
 import '../stores.dart';
@@ -14,12 +15,16 @@ class UnlockPage extends StatefulWidget {
     super.key,
     required this.username,
     required this.onUnlocked,
+    this.storageId,
     this.onSwitchAccount,
     this.onBeforeResetLocalData,
     this.title,
   });
 
   final String username;
+
+  /// 本地存储命名空间（服务器 + 用户名），缺省时回退为用户名。
+  final String? storageId;
   final Future<void> Function(BuildContext unlockContext, VaultSession session)
       onUnlocked;
   final Future<void> Function(BuildContext unlockContext)? onSwitchAccount;
@@ -48,6 +53,8 @@ class _UnlockPageState extends State<UnlockPage> {
   int _masterBackoffRemaining = 0;
   Timer? _backoffTimer;
 
+  String get _sid => widget.storageId ?? widget.username;
+
   @override
   void initState() {
     super.initState();
@@ -65,7 +72,7 @@ class _UnlockPageState extends State<UnlockPage> {
 
   void _syncBackoffCountdown() {
     final remain =
-        VaultManager.instance.masterBackoffRemainingSeconds(widget.username);
+        VaultManager.instance.masterBackoffRemainingSeconds(_sid);
     _backoffTimer?.cancel();
     if (!mounted) return;
     setState(() => _masterBackoffRemaining = remain);
@@ -76,7 +83,7 @@ class _UnlockPageState extends State<UnlockPage> {
           return;
         }
         final left = VaultManager.instance
-            .masterBackoffRemainingSeconds(widget.username);
+            .masterBackoffRemainingSeconds(_sid);
         if (left <= 0) {
           t.cancel();
           setState(() => _masterBackoffRemaining = 0);
@@ -89,12 +96,18 @@ class _UnlockPageState extends State<UnlockPage> {
 
   Future<void> _loadState() async {
     final vm = VaultManager.instance;
-    final hasVault = await vm.hasVault(widget.username);
-    final hasLegacy = !hasVault && await vm.hasLegacyPlainKey(widget.username);
-    final hasPin = hasVault && await vm.hasPinUnlock(widget.username);
-    final hasBio = hasVault && await vm.hasBiometricUnlock(widget.username);
+    if (widget.storageId != null) {
+      await AccountStorageMigrator.adoptLegacyIfNeeded(
+        username: widget.username,
+        storageId: _sid,
+      );
+    }
+    final hasVault = await vm.hasVault(_sid);
+    final hasLegacy = !hasVault && await vm.hasLegacyPlainKey(_sid);
+    final hasPin = hasVault && await vm.hasPinUnlock(_sid);
+    final hasBio = hasVault && await vm.hasBiometricUnlock(_sid);
     final bioAvail = hasBio && await vm.isBiometricAvailable();
-    final prefs = await vm.loadPrefs(widget.username);
+    final prefs = await vm.loadPrefs(_sid);
 
     UnlockMethod mode = UnlockMethod.password;
     if (hasVault) {
@@ -149,22 +162,22 @@ class _UnlockPageState extends State<UnlockPage> {
     try {
       final vm = VaultManager.instance;
       if (_isLegacyMigration) {
-        final migrated = await vm.migrateLegacyKey(widget.username, pwd);
+        final migrated = await vm.migrateLegacyKey(_sid, pwd);
         session = migrated.session;
         try {
           await ChatDatabase.migrateLegacyDatabase(
-            widget.username,
+            _sid,
             legacyKeyHex: migrated.legacyDbKeyHex,
             newDbSubkey: session.dbSubkey,
             newDbSubkeyHex: session.dbSubkeyHex,
           );
         } catch (_) {
-          await vm.rollbackUnfinishedMigration(widget.username);
+          await vm.rollbackUnfinishedMigration(_sid);
           rethrow;
         }
-        await vm.deleteLegacyPlainKeys(widget.username);
+        await vm.deleteLegacyPlainKeys(_sid);
       } else {
-        session = await vm.createVault(widget.username, pwd);
+        session = await vm.createVault(_sid, pwd);
       }
       if (!mounted) {
         session.lock();
@@ -196,7 +209,7 @@ class _UnlockPageState extends State<UnlockPage> {
     });
     VaultSession? session;
     try {
-      session = await VaultManager.instance.unlock(widget.username, pwd);
+      session = await VaultManager.instance.unlock(_sid, pwd);
       if (!mounted) {
         session.lock();
         return;
@@ -228,7 +241,7 @@ class _UnlockPageState extends State<UnlockPage> {
     });
     VaultSession? session;
     try {
-      session = await VaultManager.instance.unlockWithPin(widget.username, pin);
+      session = await VaultManager.instance.unlockWithPin(_sid, pin);
       if (!mounted) {
         session.lock();
         return;
@@ -264,7 +277,7 @@ class _UnlockPageState extends State<UnlockPage> {
     });
     VaultSession? session;
     try {
-      session = await VaultManager.instance.unlockWithBiometrics(widget.username);
+      session = await VaultManager.instance.unlockWithBiometrics(_sid);
       if (!mounted) {
         session.lock();
         return;
@@ -275,7 +288,7 @@ class _UnlockPageState extends State<UnlockPage> {
       session?.lock();
       if (!mounted) return;
       final stillHasBio =
-          await VaultManager.instance.hasBiometricUnlock(widget.username);
+          await VaultManager.instance.hasBiometricUnlock(_sid);
       if (!mounted) return;
       setState(() {
         _hasBiometric = stillHasBio && _bioAvailable;
@@ -389,9 +402,9 @@ class _UnlockPageState extends State<UnlockPage> {
         }
       }
       SignalStoreKeyRing.clearKey();
-      await ChatDatabase.deleteDatabaseFiles(widget.username);
-      await VaultManager.instance.wipeVault(widget.username);
-      await wipeUserKeys(widget.username);
+      await ChatDatabase.deleteDatabaseFiles(_sid);
+      await VaultManager.instance.wipeVault(_sid);
+      await wipeUserKeys(_sid);
       _passwordCtrl.clear();
       _confirmCtrl.clear();
       _pinCtrl.clear();

@@ -657,7 +657,8 @@ class VaultManager {
     try {
       pinKdfKey = await _deriveArgon2id(pin, salt, kdf);
       wrapKey = await _hkdfCombine(pinKdfKey, deviceSecret, _pinCombineInfo);
-      final aad = _aadFor(username, 'pin', version);
+      final aadName = (meta['aad_name'] as String?) ?? username;
+      final aad = _aadFor(aadName, 'pin', version);
 
       final Uint8List dek;
       try {
@@ -719,7 +720,7 @@ class VaultManager {
 
   /// 关闭生物验证快捷解锁并删除硬件 Keystore/Keychain 密钥。
   Future<void> disableBiometricUnlock(String username) async {
-    await _biometrics.deleteKey(_bioKeyAlias(username));
+    await _deleteBioHardwareKeys(username);
     await _store.delete(_bioWrappedKey(username));
     await _store.delete(_legacyBioWrapSecretKey(username));
     final prefs = await loadPrefs(username);
@@ -770,7 +771,7 @@ class VaultManager {
       final dek = await _biometrics.unwrapDek(
         alias: alias,
         wrappedMeta: hwMeta,
-        reason: '验证身份以解锁端到端加密聊天',
+        reason: '验证身份以解锁 E2EE App',
       );
       return await _buildSession(username, dek);
     } on VaultBiometricInvalidatedException {
@@ -783,7 +784,7 @@ class VaultManager {
   Future<void> wipeVault(String username) async {
     _masterFailCount.remove(username);
     _masterLockoutUntil.remove(username);
-    await _biometrics.deleteKey(_bioKeyAlias(username));
+    await _deleteBioHardwareKeys(username);
     await _store.delete(_vaultMetaKey(username));
     await _store.delete(_pinWrappedKey(username));
     await _store.delete(_pinDeviceKey(username));
@@ -798,6 +799,22 @@ class VaultManager {
   // -------------------------------------------------------------------------
   // 内部密码学原语
   // -------------------------------------------------------------------------
+
+  /// 删除当前命名空间对应及元数据中记录（可能迁移自旧版）的硬件生物密钥。
+  Future<void> _deleteBioHardwareKeys(String username) async {
+    final aliases = <String>{_bioKeyAlias(username)};
+    try {
+      final raw = await _store.read(_bioWrappedKey(username));
+      if (raw != null) {
+        final decoded = jsonDecode(raw);
+        final alias = decoded is Map<String, dynamic> ? decoded['alias'] : null;
+        if (alias is String && alias.isNotEmpty) aliases.add(alias);
+      }
+    } catch (_) {}
+    for (final a in aliases) {
+      await _biometrics.deleteKey(a);
+    }
+  }
 
   static Uint8List _aadFor(String username, String slot, int version) {
     if (version < 2) return Uint8List(0);
@@ -851,7 +868,9 @@ class VaultManager {
 
     final kek = await _deriveArgon2id(password, salt, kdf);
     try {
-      final aad = _aadFor(username, 'vault', version);
+      // 迁移自旧版（仅以用户名为命名空间）的信封仍按原用户名绑定 AAD
+      final aadName = (meta['aad_name'] as String?) ?? username;
+      final aad = _aadFor(aadName, 'vault', version);
       return _aesUnwrap(kek, nonce, wrapped, aad: aad);
     } on LibSignalException {
       throw const VaultWrongPasswordException();

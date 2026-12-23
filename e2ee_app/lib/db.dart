@@ -188,6 +188,32 @@ class ChatDatabase {
     }
   }
 
+  /// 是否存在指定命名空间的本地数据库文件。
+  static Future<bool> databaseExists(String storageId) async {
+    try {
+      return await File(await _dbPath(storageId)).exists();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 将旧命名空间的数据库文件（含附属文件）重命名到新命名空间；目标已存在时不覆盖。
+  static Future<void> renameDatabaseFiles(String fromId, String toId) async {
+    final fromBase = await _dbPath(fromId);
+    final toBase = await _dbPath(toId);
+    if (await File(toBase).exists()) return;
+    for (final suffix in const ['', '-wal', '-shm', '-journal']) {
+      final src = File('$fromBase$suffix');
+      try {
+        if (await src.exists()) {
+          await src.rename('$toBase$suffix');
+        }
+      } catch (e) {
+        debugPrint('迁移数据库文件失败($fromBase$suffix): $e');
+      }
+    }
+  }
+
   Future<int> insertMessage({
     required String peer,
     required bool outgoing,
