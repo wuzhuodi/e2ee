@@ -59,10 +59,10 @@ git push -u origin main
 
 ## 四、客户端配置
 
-安装后打开 app，登录页填服务器地址：
+安装后打开 app，登录页填写你自行部署的服务器地址（例如）：
 
 ```
-https://wuzhuodi.dpdns.org
+https://chat.example.com
 ```
 
 （生产走 HTTPS + Cloudflare，iOS 的 ATS 会放行 HTTPS。）
