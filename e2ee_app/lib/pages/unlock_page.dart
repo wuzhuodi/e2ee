@@ -15,6 +15,7 @@ class UnlockPage extends StatefulWidget {
     required this.username,
     required this.onUnlocked,
     this.onSwitchAccount,
+    this.onBeforeResetLocalData,
     this.title,
   });
 
@@ -22,6 +23,7 @@ class UnlockPage extends StatefulWidget {
   final Future<void> Function(BuildContext unlockContext, VaultSession session)
       onUnlocked;
   final Future<void> Function(BuildContext unlockContext)? onSwitchAccount;
+  final Future<void> Function()? onBeforeResetLocalData;
   final String? title;
 
   @override
@@ -333,7 +335,8 @@ class _UnlockPageState extends State<UnlockPage> {
                 children: [
                   Text(
                     '此操作将永久删除账号“${widget.username}”在本机上的：\n'
-                    '• 本地聊天历史数据库\n'
+                    '• 本地聊天历史数据库（不保留先前群聊与私人聊天名称）\n'
+                    '• 自动退出已加入的所有群聊并清空未送达离线消息\n'
                     '• 本地保险库主密钥与快捷解锁槽\n'
                     '• 本机 Signal 身份钥与会话密钥\n\n'
                     '清除后可重新设置本地主密码并正常使用（对方需重新核对你的安全码）。',
@@ -377,6 +380,14 @@ class _UnlockPageState extends State<UnlockPage> {
       _error = null;
     });
     try {
+      final beforeReset = widget.onBeforeResetLocalData;
+      if (beforeReset != null) {
+        try {
+          await beforeReset();
+        } catch (e) {
+          debugPrint('重置前清理服务端会话失败: $e');
+        }
+      }
       SignalStoreKeyRing.clearKey();
       await ChatDatabase.deleteDatabaseFiles(widget.username);
       await VaultManager.instance.wipeVault(widget.username);

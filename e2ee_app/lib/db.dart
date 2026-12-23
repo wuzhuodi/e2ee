@@ -207,6 +207,13 @@ class ChatDatabase {
 
   Future<List<String>> getPeers() => _impl.getPeers();
 
+  /// 删除指定会话（单聊 peer 或群聊 `group:<id>`）的全部本地历史消息。
+  Future<void> deletePeerMessages(String peer) =>
+      _impl.deletePeerMessages(peer);
+
+  /// 清空本地数据库中的全部聊天记录（含所有单聊与群聊会话名称）。
+  Future<void> clearAllMessages() => _impl.clearAllMessages();
+
   /// 锁定数据库：关闭连接并清零内存中的密钥副本。
   Future<void> lock() => _impl.lock();
 
@@ -229,6 +236,10 @@ abstract class _ChatDbImpl {
   Future<StoredMessage?> loadLastMessage(String peer);
 
   Future<List<String>> getPeers();
+
+  Future<void> deletePeerMessages(String peer);
+
+  Future<void> clearAllMessages();
 
   Future<void> lock();
 }
@@ -295,6 +306,18 @@ class _SqlCipherImpl implements _ChatDbImpl {
       'SELECT peer_id FROM messages GROUP BY peer_id ORDER BY MAX(timestamp) DESC',
     );
     return rows.map((r) => r['peer_id'] as String).toList();
+  }
+
+  @override
+  Future<void> deletePeerMessages(String peer) async {
+    if (_closed) throw StateError('数据库已锁定');
+    await _db.delete('messages', where: 'peer_id = ?', whereArgs: [peer]);
+  }
+
+  @override
+  Future<void> clearAllMessages() async {
+    if (_closed) throw StateError('数据库已锁定');
+    await _db.delete('messages');
   }
 
   @override
@@ -389,6 +412,18 @@ class _FfiImpl implements _ChatDbImpl {
       'SELECT peer_id FROM messages GROUP BY peer_id ORDER BY MAX(timestamp) DESC',
     );
     return rows.map((r) => r['peer_id'] as String).toList();
+  }
+
+  @override
+  Future<void> deletePeerMessages(String peer) async {
+    if (_closed) throw StateError('数据库已锁定');
+    await _db.delete('messages', where: 'peer_id = ?', whereArgs: [peer]);
+  }
+
+  @override
+  Future<void> clearAllMessages() async {
+    if (_closed) throw StateError('数据库已锁定');
+    await _db.delete('messages');
   }
 
   @override

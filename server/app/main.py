@@ -349,7 +349,7 @@ def _serialize_group(conn, group_id: str) -> dict | None:
 
 
 @app.post("/api/groups")
-def create_group(
+async def create_group(
     req: CreateGroupRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
@@ -386,7 +386,12 @@ def create_group(
                 "INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)",
                 (group_id, uid),
             )
-        return _serialize_group(conn, group_id)
+        result = _serialize_group(conn, group_id)
+        notify_ids = [uid for uid in found.values() if uid != user["user_id"]]
+
+    if notify_ids:
+        await messaging.notify_group_updated(group_id, notify_ids)
+    return result
 
 
 @app.get("/api/groups")
@@ -428,7 +433,7 @@ def get_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
 
 
 @app.post("/api/groups/{group_id}/members")
-def add_group_member(
+async def add_group_member(
     group_id: str,
     req: AddMemberRequest,
     user: dict = Depends(get_current_user),
@@ -453,23 +458,89 @@ def add_group_member(
             "INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)",
             (group_id, target["id"]),
         )
-        return _serialize_group(conn, group_id)
+        member_ids = [
+            r["user_id"]
+            for r in conn.execute(
+                "SELECT user_id FROM group_members WHERE group_id = ?",
+                (group_id,),
+            ).fetchall()
+        ]
+        result = _serialize_group(conn, group_id)
+
+    await messaging.notify_group_updated(group_id, member_ids)
+    return result
 
 
 @app.delete("/api/groups/{group_id}/members/me")
-def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
+async def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
     with get_conn() as conn:
         conn.execute(
             "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
             (group_id, user["user_id"]),
         )
-        remain = conn.execute(
-            "SELECT COUNT(*) FROM group_members WHERE group_id = ?",
-            (group_id,),
-        ).fetchone()[0]
-        if remain == 0:
+        # 立即清理该用户在该群尚未投递的离线密文，确保退群后不会再收到该群任何消息
+        conn.execute(
+            "DELETE FROM pending_messages WHERE to_user_id = ? AND group_id = ?",
+            (user["user_id"], group_id),
+        )
+        remain_ids = [
+            r["user_id"]
+            for r in conn.execute(
+                "SELECT user_id FROM group_members WHERE group_id = ?",
+                (group_id,),
+            ).fetchall()
+        ]
+        if not remain_ids:
             conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+
+    if remain_ids:
+        await messaging.notify_group_updated(group_id, remain_ids)
     return {"status": "ok"}
+
+
+@app.delete("/api/me/conversations")
+async def clear_my_conversations(user: dict = Depends(get_current_user)) -> dict:
+    """清除聊天记录时调用：退出所有已加入群聊并清空该用户服务端未投递密文队列。"""
+    notify_map: dict[str, list[int]] = {}
+    with get_conn() as conn:
+        gids = [
+            r["group_id"]
+            for r in conn.execute(
+                "SELECT group_id FROM group_members WHERE user_id = ?",
+                (user["user_id"],),
+            ).fetchall()
+        ]
+        conn.execute(
+            "DELETE FROM group_members WHERE user_id = ?",
+            (user["user_id"],),
+        )
+        for gid in gids:
+            remain_ids = [
+                r["user_id"]
+                for r in conn.execute(
+                    "SELECT user_id FROM group_members WHERE group_id = ?",
+                    (gid,),
+                ).fetchall()
+            ]
+            if not remain_ids:
+                conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
+            else:
+                notify_map[gid] = remain_ids
+
+        cur = conn.execute(
+            "DELETE FROM pending_messages WHERE to_user_id = ?",
+            (user["user_id"],),
+        )
+        cleared_pending = cur.rowcount
+
+    for gid, member_ids in notify_map.items():
+        await messaging.notify_group_updated(gid, member_ids)
+
+    return {
+        "status": "ok",
+        "left_groups": len(gids),
+        "cleared_pending": cleared_pending,
+    }
 
 
 # ---------- WebSocket ----------

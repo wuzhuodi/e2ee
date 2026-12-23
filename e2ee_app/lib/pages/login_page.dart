@@ -90,6 +90,9 @@ class _LoginPageState extends State<LoginPage> {
       MaterialPageRoute(
         builder: (_) => UnlockPage(
           username: sessionInfo.username,
+          onBeforeResetLocalData: () =>
+              Api(sessionInfo.base, sessionInfo.token)
+                  .clearServerConversations(),
           onUnlocked: (unlockContext, vaultSession) async {
             try {
               final client = await ChatClient.openUnlocked(

@@ -588,7 +588,8 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         content: const Text(
           '此操作将永久物理删除本机上的：\n'
-          '• 全部聊天历史数据库\n'
+          '• 全部聊天历史数据库（不保留先前群聊与私人聊天名称）\n'
+          '• 自动退出已加入的所有群聊并清空服务端未送达消息\n'
           '• 本地保险库主密钥与快捷解锁槽\n'
           '• 全部 Signal 身份钥与会话密钥\n\n'
           '操作不可恢复，删除后对方需重新核对你的 60 位安全码。确定继续吗？',
@@ -831,7 +832,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   '清除本地聊天记录与密钥',
                   style: TextStyle(color: cs.error),
                 ),
-                subtitle: const Text('危险操作：物理删除本地数据库、快捷解锁槽与 Signal 私钥'),
+                subtitle: const Text('危险操作：删除本地数据库与密钥、退出所有群聊且不保留会话列表'),
                 onTap: _wipeLocalData,
               ),
               const SizedBox(height: 24),

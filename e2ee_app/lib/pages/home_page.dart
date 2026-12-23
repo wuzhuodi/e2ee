@@ -342,6 +342,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             username: widget.client.username,
             onUnlocked: (_, session) =>
                 widget.client.unlockWithSession(session),
+            onBeforeResetLocalData: () =>
+                widget.client.clearServerConversationsQuietly(),
             onSwitchAccount: (unlockContext) async {
               final client = widget.client;
               await client.logout();

@@ -160,6 +160,7 @@ class ChatClient extends ChangeNotifier {
   final Map<String, bool> _hasMoreHistory = {};
   final List<String> _contacts = [];
   final Map<String, GroupInfo> _groups = {};
+  final Set<String> _leftGroupIds = {};
   final Map<String, Uint8List> _attachmentCache = {};
   final Map<String, DateTime> _lastKeyChecked = {};
   final Map<String, Completer<void>> _pendingSends = {};
@@ -608,14 +609,45 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  /// 危险操作：彻底物理删除该用户的本地聊天数据库、保险库元数据、快捷解锁槽和全部 Signal 密钥。
+  /// 尽力清理服务端会话元数据（退出所有已加入群聊并清空未投递密文），供解锁页重置数据时调用。
+  Future<void> clearServerConversationsQuietly() async {
+    _lockedPendingMessages.clear();
+    _leftGroupIds.clear();
+    final api = _api;
+    if (api == null) return;
+    try {
+      await api.clearServerConversations();
+    } catch (e) {
+      debugPrint('清理服务端会话元数据失败: $e');
+    }
+  }
+
+  /// 危险操作：彻底物理删除该用户的本地聊天数据库、保险库元数据、快捷解锁槽和全部 Signal 密钥，
+  /// 并同步退出服务端已加入的所有群聊、清空未投递离线消息，确保不保留任何先前群聊与私人聊天名称。
   /// 各步骤独立容错执行，避免 Windows 文件句柄占用导致后续密钥与会话未清理；返回过程中收集到的错误列表。
   Future<List<String>> wipeLocalData() async {
     final errors = <String>[];
     final api = _api;
+    // 先清空本地数据库全部消息行，防止极端情况下 Windows 文件锁导致旧库残留历史会话名
+    final db = _db;
+    if (db != null) {
+      try {
+        await db.clearAllMessages();
+      } catch (e) {
+        debugPrint('清空本地消息表失败: $e');
+      }
+    }
+    // 在吊销令牌前先退出服务端所有群聊并清空未投递密文队列，防止重新登录后复活旧群聊与私聊联系人名称
     if (api != null) {
+      try {
+        await api.clearServerConversations();
+      } catch (e) {
+        debugPrint('清理服务端群聊与待投递消息失败: $e');
+        errors.add('同步清理服务端群聊记录失败（若当前离线，重连后可能需要手动退群）');
+      }
       unawaited(api.logout());
     }
+    _leftGroupIds.clear();
     try {
       await lock(disconnectWs: true);
     } catch (e) {
@@ -854,6 +886,14 @@ class ChatClient extends ChangeNotifier {
       }
       return;
     }
+    if (type == 'group_updated') {
+      if (!_isLocked) {
+        unawaited(refreshGroups().catchError((Object e) {
+          debugPrint('收到群成员变更通知后刷新群组失败: $e');
+        }));
+      }
+      return;
+    }
     if (type == 'message') {
       // 兼容旧服务端（不发 auth_ok 直接发消息的场景）
       if (!_connected) {
@@ -861,6 +901,12 @@ class ChatClient extends ChangeNotifier {
         _reconnecting = false;
         _reconnectAttempt = 0;
         _startHeartbeat();
+      }
+      final incomingGroupId = msg['group_id'] as String?;
+      if (incomingGroupId != null && _leftGroupIds.contains(incomingGroupId)) {
+        // 已退出群聊的消息：即使处于锁屏态也直接忽略并 ACK，不入库、不弹任何通知
+        _sendAck(msg['id']);
+        return;
       }
       if (_isLocked) {
         // 锁定态：不解密、不 ACK，仅记录待解锁后处理（带容量上限防止恶意刷爆内存），并弹出无发送者/无内容的隐私通知
@@ -907,14 +953,37 @@ class ChatClient extends ChangeNotifier {
       if (payload.isGroup) {
         final gid = payload.groupId!;
         final convId = 'group:$gid';
+        if (_leftGroupIds.contains(gid)) {
+          // 已退出该群聊：彻底丢弃，不写入数据库、不恢复会话、不弹通知，并 ACK 删除服务端密文
+          _sendAck(raw['id']);
+          return;
+        }
         if (!_groups.containsKey(gid)) {
-          _groups[gid] = GroupInfo(
-            id: gid,
-            name: payload.groupName ?? '群聊',
-            createdBy: '',
-            members: [from, username],
-          );
-          unawaited(_fetchGroupQuietly(gid));
+          // 收到未知群消息时必须向服务端核验成员身份，绝不允许已退出的群聊借旧缓存消息复活
+          final api = _api;
+          if (api == null) return;
+          try {
+            final fetched = await api.getGroup(gid);
+            if (!fetched.members.contains(username)) {
+              _leftGroupIds.add(gid);
+              await _purgeGroupLocally(gid);
+              _sendAck(raw['id']);
+              return;
+            }
+            _groups[gid] = fetched;
+          } on ApiException catch (e) {
+            if (e.statusCode == 403 || e.statusCode == 404) {
+              _leftGroupIds.add(gid);
+              await _purgeGroupLocally(gid);
+              _sendAck(raw['id']);
+              return;
+            }
+            debugPrint('校验群成员身份失败($gid): $e');
+            return;
+          } catch (e) {
+            debugPrint('校验群成员身份异常($gid): $e');
+            return;
+          }
         }
         final dbRaw = MessagePayload.attachSender(plaintext, from);
         final incomingMsg = Message.fromPayload(
@@ -1032,36 +1101,58 @@ class ChatClient extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 刷新当前用户所在的群组列表。
+  /// 清理单个群聊在本地内存与数据库中的全部会话痕迹。
+  Future<void> _purgeGroupLocally(String groupId) async {
+    final convId = 'group:$groupId';
+    _groups.remove(groupId);
+    _contacts.remove(convId);
+    _conversations.remove(convId);
+    _lastPreviews.remove(convId);
+    _lastTimes.remove(convId);
+    _unreadCounts.remove(convId);
+    _loadedPeers.remove(convId);
+    _hasMoreHistory.remove(convId);
+    final db = _db;
+    if (db != null) {
+      try {
+        await db.deletePeerMessages(convId);
+      } catch (e) {
+        debugPrint('删除群聊本地消息失败($groupId): $e');
+      }
+    }
+  }
+
+  /// 刷新当前用户所在的群组列表，并移除已退出或已解散的本地群聊记录。
   Future<void> refreshGroups() async {
     if (_disposed || _api == null) return;
     final list = await _api!.listGroups();
+    final activeIds = <String>{};
     for (final g in list) {
+      activeIds.add(g.id);
+      _leftGroupIds.remove(g.id);
       _groups[g.id] = g;
       if (!_contacts.contains(g.conversationId)) {
         _contacts.add(g.conversationId);
       }
     }
-    notifyListeners();
-  }
-
-  Future<void> _fetchGroupQuietly(String groupId) async {
-    if (_disposed || _api == null) return;
-    try {
-      final g = await _api!.getGroup(groupId);
-      _groups[g.id] = g;
-      if (!_contacts.contains(g.conversationId)) {
-        _contacts.insert(0, g.conversationId);
-      }
-      notifyListeners();
-    } catch (e) {
-      debugPrint('拉取群组信息失败($groupId): $e');
+    final staleGroupIds = <String>{
+      ..._groups.keys.where((gid) => !activeIds.contains(gid)),
+      ..._contacts
+          .where(isGroupConversation)
+          .map(groupIdOf)
+          .where((gid) => !activeIds.contains(gid)),
+    };
+    for (final gid in staleGroupIds) {
+      _leftGroupIds.add(gid);
+      await _purgeGroupLocally(gid);
     }
+    notifyListeners();
   }
 
   /// 创建新群组。
   Future<GroupInfo> createGroup(String name, List<String> members) async {
     final g = await _api!.createGroup(name, members);
+    _leftGroupIds.remove(g.id);
     _groups[g.id] = g;
     _bumpContact(g.conversationId);
     notifyListeners();
@@ -1076,13 +1167,11 @@ class ChatClient extends ChangeNotifier {
     return g;
   }
 
-  /// 退出群组并从会话列表移除。
+  /// 退出群组并彻底移除本地会话与历史消息，后续不再接收该群任何消息。
   Future<void> leaveGroup(String groupId) async {
     await _api!.leaveGroup(groupId);
-    final convId = 'group:$groupId';
-    _groups.remove(groupId);
-    _contacts.remove(convId);
-    _conversations.remove(convId);
+    _leftGroupIds.add(groupId);
+    await _purgeGroupLocally(groupId);
     notifyListeners();
   }
 
@@ -1258,10 +1347,25 @@ class ChatClient extends ChangeNotifier {
     try {
       if (isGroupConversation(target)) {
         final gid = groupIdOf(target);
-        var group = _groups[gid];
-        if (group == null) {
+        // 发送群消息前先同步服务端最新成员列表，避免向已退群成员发送密文
+        GroupInfo group;
+        try {
           group = await _api!.getGroup(gid);
+          if (!group.members.contains(username)) {
+            _leftGroupIds.add(gid);
+            await _purgeGroupLocally(gid);
+            notifyListeners();
+            throw Exception('你已不在该群聊中，无法发送消息');
+          }
           _groups[gid] = group;
+        } on ApiException catch (e) {
+          if (e.statusCode == 403 || e.statusCode == 404) {
+            _leftGroupIds.add(gid);
+            await _purgeGroupLocally(gid);
+            notifyListeners();
+            throw Exception('你已不在该群聊中，无法发送消息');
+          }
+          rethrow;
         }
         final others = group.members.where((m) => m != username).toList();
         if (others.isEmpty) {
@@ -1271,7 +1375,7 @@ class ChatClient extends ChangeNotifier {
         var sentCount = 0;
         for (final member in others) {
           try {
-            await _sendToSinglePeer(member, wirePayload);
+            await _sendToSinglePeer(member, wirePayload, groupId: gid);
             sentCount++;
           } on IdentityChangedException {
             rethrow;
@@ -1309,7 +1413,11 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  Future<void> _sendToSinglePeer(String to, String wirePayload) async {
+  Future<void> _sendToSinglePeer(
+    String to,
+    String wirePayload, {
+    String? groupId,
+  }) async {
     final hasSess = await _crypto!.hasSession(to);
     final lastChecked = _lastKeyChecked[to];
     final needKeyCheck = !hasSess ||
@@ -1333,12 +1441,16 @@ class ChatClient extends ChangeNotifier {
     _pendingSends[msgId] = sentCompleter;
 
     try {
-      _channel!.sink.add(jsonEncode({
+      final frame = <String, dynamic>{
         'type': 'message',
         'to': to,
         'id': msgId,
         'ciphertext': b64,
-      }));
+      };
+      if (groupId != null) {
+        frame['group_id'] = groupId;
+      }
+      _channel!.sink.add(jsonEncode(frame));
       await sentCompleter.future.timeout(
         _sendAckTimeout,
         onTimeout: () {

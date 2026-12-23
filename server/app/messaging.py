@@ -50,6 +50,19 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+async def notify_group_updated(group_id: str, member_user_ids: list[int]) -> None:
+    """向在线群成员推送群成员变更通知，促使客户端立即刷新成员列表。"""
+    payload = json.dumps({"type": "group_updated", "group_id": group_id})
+    for uid in member_user_ids:
+        ws = manager.get(uid)
+        if ws is None:
+            continue
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            manager.disconnect(uid, ws)
+
+
 async def handle_ws(
     ws: WebSocket,
     user_id: int,
@@ -104,6 +117,7 @@ def _store_pending(
     to_user_id: int,
     from_user_id: int,
     ciphertext: bytes,
+    group_id: str | None = None,
 ) -> bool:
     """将密文写入 pending_messages；超限时返回 False。"""
     with get_conn() as conn:
@@ -116,10 +130,10 @@ def _store_pending(
         conn.execute(
             """
             INSERT OR IGNORE INTO pending_messages
-                (msg_id, to_user_id, from_user_id, ciphertext)
-            VALUES (?, ?, ?, ?)
+                (msg_id, to_user_id, from_user_id, ciphertext, group_id)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (msg_id, to_user_id, from_user_id, ciphertext),
+            (msg_id, to_user_id, from_user_id, ciphertext, group_id),
         )
     return True
 
@@ -134,6 +148,8 @@ async def _handle_send(
     to_username = data.get("to")
     msg_id = data.get("id")
     ciphertext_b64 = data.get("ciphertext")
+    raw_group_id = data.get("group_id")
+    group_id = raw_group_id.strip() if isinstance(raw_group_id, str) and raw_group_id.strip() else None
     if (
         not isinstance(to_username, str)
         or not to_username
@@ -155,12 +171,37 @@ async def _handle_send(
         to_row = conn.execute(
             "SELECT id FROM users WHERE username = ?", (to_username,)
         ).fetchone()
-    if to_row is None:
-        return
-    to_user_id = to_row["id"]
+        if to_row is None:
+            return
+        to_user_id = to_row["id"]
+
+        if group_id is not None:
+            sender_in_group = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, from_user_id),
+            ).fetchone()
+            if sender_in_group is None:
+                await sender_ws.send_text(
+                    json.dumps({"type": "error", "id": msg_id, "detail": "你已不在该群聊中"})
+                )
+                return
+            target_in_group = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, to_user_id),
+            ).fetchone()
+            if target_in_group is None:
+                # 接收方已退出群聊：不落盘、不转发、不弹通知，同时通知发送方刷新群成员列表
+                await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
+                try:
+                    await sender_ws.send_text(
+                        json.dumps({"type": "group_updated", "group_id": group_id})
+                    )
+                except Exception:
+                    pass
+                return
 
     # 先持久化，确保即使目标连接半开或发送异常也不丢消息；客户端收到后统一发 ACK 删除。
-    if not _store_pending(msg_id, to_user_id, from_user_id, ciphertext):
+    if not _store_pending(msg_id, to_user_id, from_user_id, ciphertext, group_id=group_id):
         await sender_ws.send_text(
             json.dumps({"type": "error", "id": msg_id, "detail": "对方离线消息队列已满"})
         )
@@ -175,6 +216,8 @@ async def _handle_send(
             "ciphertext": ciphertext_b64,
             "offline": False,
         }
+        if group_id is not None:
+            payload["group_id"] = group_id
         try:
             await target_ws.send_text(json.dumps(payload))
         except Exception:
@@ -185,11 +228,25 @@ async def _handle_send(
 
 
 async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
-    """上线时推送所有未投递密文（推送后不删，等 ACK）。"""
+    """上线时推送所有未投递密文（推送后不删，等 ACK）；跳过已退出群聊的残留密文。"""
     with get_conn() as conn:
+        # 清理任何该用户已不在群成员表中的群离线密文
+        conn.execute(
+            """
+            DELETE FROM pending_messages
+            WHERE to_user_id = ?
+              AND group_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM group_members gm
+                  WHERE gm.group_id = pending_messages.group_id
+                    AND gm.user_id = pending_messages.to_user_id
+              )
+            """,
+            (user_id,),
+        )
         rows = conn.execute(
             """
-            SELECT pm.msg_id, pm.ciphertext, u.username AS from_username
+            SELECT pm.msg_id, pm.ciphertext, pm.group_id, u.username AS from_username
             FROM pending_messages pm JOIN users u ON u.id = pm.from_user_id
             WHERE pm.to_user_id = ?
             ORDER BY pm.id
@@ -205,6 +262,8 @@ async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
             "ciphertext": base64.b64encode(row["ciphertext"]).decode(),
             "offline": True,
         }
+        if row["group_id"]:
+            payload["group_id"] = row["group_id"]
         await ws.send_text(json.dumps(payload))
 
 

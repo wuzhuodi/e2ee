@@ -286,6 +286,31 @@ class Api {
     }
   }
 
+  /// 清除聊天记录时同步清理服务端会话元数据：退出所有已加入群聊并清空未投递离线密文队列。
+  /// 兼容旧版服务端（若无 `/api/me/conversations` 返回 404，则降级逐个退出已加入群聊）。
+  Future<void> clearServerConversations() async {
+    final url = '$base/api/me/conversations';
+    final resp = await _runWithClient(
+      (c) => c.delete(Uri.parse(url), headers: _auth),
+      url,
+      const Duration(seconds: 8),
+    );
+    if (resp.statusCode == 200) return;
+    if (resp.statusCode == 404) {
+      final groups = await listGroups();
+      for (final g in groups) {
+        try {
+          await leaveGroup(g.id);
+        } catch (_) {}
+      }
+      return;
+    }
+    throw ApiException(
+      resp.statusCode,
+      '清理服务端会话元数据失败 HTTP ${resp.statusCode}: ${resp.body}',
+    );
+  }
+
   /// 获取所有已上传公钥包的用户（会话列表用）。
   /// 第一版：服务器暂不提供用户列表接口，直接返回空，由上层维护已知联系人。
   Future<List<String>> listUsers() async => const [];

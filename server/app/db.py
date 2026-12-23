@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS pending_messages (
     to_user_id   INTEGER NOT NULL,
     from_user_id INTEGER NOT NULL,
     ciphertext   BLOB NOT NULL,
+    group_id     TEXT,
     created_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -100,6 +101,17 @@ def init_db() -> None:
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        # 兼容既有数据库：为 pending_messages 补充可选 group_id 列，用于退群时清理该群离线密文
+        cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(pending_messages)").fetchall()
+        }
+        if "group_id" not in cols:
+            conn.execute("ALTER TABLE pending_messages ADD COLUMN group_id TEXT")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_to_user_group "
+            "ON pending_messages (to_user_id, group_id)"
+        )
 
 
 def cleanup_pending_messages() -> int:
