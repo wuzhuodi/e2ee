@@ -392,6 +392,34 @@ void main() {
         friendlyErrorMessage(ApiException(401, 'HTTP 401 unauthorized')),
         contains('用户名或密码错误'),
       );
+      // 服务端返回的友好中文 detail 应直接展示，不带 HTTP 状态码或 JSON 外壳
+      expect(
+        friendlyErrorMessage(
+          ApiException.fromResponse(
+            404,
+            '创建群聊失败',
+            '{"detail":"以下用户不存在: ghost"}',
+          ),
+        ),
+        '以下用户不存在: ghost',
+      );
+      // 英文或含技术错误码的文案自动降级为友好兜底提示
+      expect(
+        friendlyErrorMessage(
+          Exception('写入 Keychain 失败 (OSStatus=-25299)'),
+          fallback: '启用生物验证失败，请稍后重试',
+        ),
+        '启用生物验证失败，请稍后重试',
+      );
+      // 保留友好的中文 FormatException（如图片/视频校验提示）
+      expect(
+        friendlyErrorMessage(const FormatException('视频超过 50 MB 上限，请选择更小的视频')),
+        '视频超过 50 MB 上限，请选择更小的视频',
+      );
+      expect(
+        friendlyErrorMessage(const FormatException('Unexpected character at 0')),
+        '数据格式异常，无法处理',
+      );
     });
 
     test('onAppResumed does not re-lock after inactive->resumed without pause',

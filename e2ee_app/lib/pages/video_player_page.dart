@@ -41,8 +41,9 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
       setState(() => _initialized = true);
       await _controller.play();
     } catch (e) {
+      debugPrint('视频播放失败: $e');
       if (!mounted) return;
-      setState(() => _error = '视频播放失败: $e');
+      setState(() => _error = '无法播放该视频，可能是格式暂不支持或文件已损坏');
     }
   }
 

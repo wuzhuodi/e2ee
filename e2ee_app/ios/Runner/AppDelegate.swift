@@ -55,8 +55,8 @@ import UserNotifications
           DispatchQueue.main.async {
             result(FlutterError(
               code: "AUTH_FAILED",
-              message: evalError?.localizedDescription ?? "生物验证未通过",
-              details: nil
+              message: "生物验证未通过或已取消",
+              details: evalError?.localizedDescription
             ))
           }
           return
@@ -88,8 +88,8 @@ import UserNotifications
           } else {
             result(FlutterError(
               code: "KEY_ERROR",
-              message: "写入 Keychain 失败 (OSStatus=\(status))",
-              details: nil
+              message: "保存生物验证密钥失败，请重试",
+              details: "OSStatus=\(status)"
             ))
           }
         }
@@ -131,8 +131,8 @@ import UserNotifications
           } else {
             result(FlutterError(
               code: "KEY_INVALIDATED",
-              message: "读取硬件保护密钥失败 (OSStatus=\(status))",
-              details: nil
+              message: "生物验证密钥不可用，请使用本地主密码解锁",
+              details: "OSStatus=\(status)"
             ))
           }
         }

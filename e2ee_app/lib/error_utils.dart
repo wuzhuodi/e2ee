@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:gal/gal.dart';
+import 'package:http/http.dart' as http;
 import 'package:libsignal/libsignal.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'api.dart';
 import 'vault.dart';
 
-/// 将底层异常映射为面向用户的清晰中文提示，避免直接暴露 `Exception:` 或堆栈细节。
+/// 将底层异常映射为面向普通用户的清晰中文提示，绝不暴露英文堆栈、状态码外壳或技术名词。
 String friendlyErrorMessage(
   Object error, {
   String fallback = '操作失败，请稍后重试',
@@ -22,50 +25,75 @@ String friendlyErrorMessage(
   }
 
   if (error is ApiException) {
+    final detail = error.serverDetail?.trim();
+    if (detail != null && _isFriendlyChinese(detail)) {
+      return detail;
+    }
     return switch (error.statusCode) {
-      400 => '请求参数有误，请检查后重试',
-      401 => '用户名或密码错误，或登录状态已过期',
-      403 => '没有权限执行该操作',
-      404 => '目标账号或群组不存在',
+      400 => '输入内容有误，请检查后重试',
+      401 => '用户名或密码错误，或登录已过期，请重新登录',
+      403 => '当前没有权限执行此操作',
+      404 => '未找到目标账号、群聊或文件',
       409 => '操作冲突，请刷新后重试',
-      413 => '文件体积超出服务器限制',
-      429 => '请求过于频繁，请稍后再试',
-      >= 500 => '服务器内部异常，请稍后再试',
-      _ => _stripTechPrefix(error.message, fallback),
+      413 => '文件过大，超出服务器允许的上限',
+      429 => '操作过于频繁，请稍后再试',
+      >= 500 => '服务器暂时不可用，请稍后再试',
+      _ => fallback,
     };
   }
 
   if (error is TimeoutException) {
     final msg = error.message?.trim();
-    if (msg != null && msg.isNotEmpty && _containsChinese(msg)) {
+    if (msg != null && _isFriendlyChinese(msg)) {
       return msg;
     }
-    return '连接服务器超时，请检查服务器地址、本地网络权限或防火墙';
+    return '连接服务器超时，请检查网络、服务器地址或本地网络权限';
   }
 
   if (error is HandshakeException || error is TlsException) {
-    return 'HTTPS 证书校验失败，请检查服务器 TLS 配置';
+    return '安全连接建立失败，请检查服务器 HTTPS 证书配置';
   }
 
-  if (error is SocketException) {
-    return '无法连接到服务器，请检查网络连接、服务器地址或防火墙设置';
+  if (error is SocketException || error is http.ClientException) {
+    return '无法连接到服务器，请检查网络连接或服务器地址';
+  }
+
+  if (error is WebSocketChannelException) {
+    return '与服务器的实时连接已断开，请检查网络后重试';
+  }
+
+  if (error is FileSystemException) {
+    return '读取或保存本地文件失败，请检查存储空间和文件权限';
+  }
+
+  if (error is GalException) {
+    return switch (error.type) {
+      GalExceptionType.accessDenied => '未获得相册权限，请在系统设置中开启后重试',
+      GalExceptionType.notEnoughSpace => '设备存储空间不足，无法保存到相册',
+      GalExceptionType.notSupportedFormat => '暂不支持将该格式保存到系统相册',
+      _ => '保存到相册失败，请稍后重试',
+    };
   }
 
   if (error is FormatException) {
-    return '输入格式或数据内容异常，请检查后重试';
+    final msg = error.message.trim();
+    if (_isFriendlyChinese(msg)) {
+      return msg;
+    }
+    return '数据格式异常，无法处理';
   }
 
   if (error is ArgumentError) {
     final msg = error.message?.toString().trim();
-    if (msg != null && msg.isNotEmpty && _containsChinese(msg)) {
+    if (msg != null && _isFriendlyChinese(msg)) {
       return msg;
     }
-    return '输入参数不符合要求，请检查后重试';
+    return '输入内容不符合要求，请检查后重试';
   }
 
   if (error is StateError) {
     final msg = error.message.trim();
-    if (msg.isNotEmpty && _containsChinese(msg)) {
+    if (_isFriendlyChinese(msg)) {
       return msg;
     }
     return fallback;
@@ -74,17 +102,29 @@ String friendlyErrorMessage(
   if (error is LibSignalException) {
     return switch (error.code) {
       LibSignalErrorCode.untrustedIdentity => '对方安全码已变更，请先核对安全码',
-      LibSignalErrorCode.invalidMessage => '本地密钥或密文校验失败，请确认密码正确或重置本地数据',
+      LibSignalErrorCode.invalidMessage => '本地密钥或数据校验失败，请确认密码正确或重置本地数据',
       LibSignalErrorCode.sessionNotFound ||
       LibSignalErrorCode.invalidSession =>
-        '加密会话已失效，请重新建立连接后重试',
-      _ => '加解密处理失败，请稍后重试',
+        '加密会话已失效，请稍后重试或重新建立连接',
+      _ => '消息加解密失败，请稍后重试',
     };
   }
 
   if (error is PlatformException) {
+    switch (error.code) {
+      case 'camera_access_denied':
+        return '未获得相机权限，请在系统设置中允许访问相机';
+      case 'photo_access_denied':
+        return '未获得相册权限，请在系统设置中允许访问相册';
+      case 'AUTH_FAILED':
+        return '生物验证未通过或已取消';
+      case 'KEY_INVALIDATED':
+        return '检测到设备生物特征已变更，请使用本地主密码解锁';
+      case 'UNSUPPORTED':
+        return '当前设备不支持硬件生物验证，请使用主密码或 PIN 码';
+    }
     final msg = error.message?.trim();
-    if (msg != null && msg.isNotEmpty && _containsChinese(msg)) {
+    if (msg != null && _isFriendlyChinese(msg)) {
       return msg;
     }
     return fallback;
@@ -101,15 +141,30 @@ String _stripTechPrefix(String raw, String fallback) {
     'Bad state: ',
     'Invalid argument(s): ',
     'FormatException: ',
+    'ClientException: ',
+    'SocketException: ',
+    'FileSystemException: ',
+    'TimeoutException: ',
   ]) {
     if (s.startsWith(prefix)) {
       s = s.substring(prefix.length).trim();
     }
   }
-  if (s.isEmpty || !_containsChinese(s)) {
+  if (!_isFriendlyChinese(s)) {
     return fallback;
   }
   return s;
 }
 
-bool _containsChinese(String s) => RegExp(r'[\u4e00-\u9fff]').hasMatch(s);
+/// 判断文案是否为适合直接展示给普通用户的清晰中文（过滤含异常名、HTTP 原始响应、系统错误码与堆栈的文本）。
+bool _isFriendlyChinese(String s) {
+  if (s.isEmpty || s.length > 160) return false;
+  if (!RegExp(r'[\u4e00-\u9fff]').hasMatch(s)) return false;
+  if (_techLeakPattern.hasMatch(s)) return false;
+  return true;
+}
+
+final RegExp _techLeakPattern = RegExp(
+  r'(Exception|Error:|OSStatus=|HTTP\s+[45]\d\d|aead::|errno\s*=|stack\s*trace|^\s*#0\b|\{"detail")',
+  caseSensitive: false,
+);

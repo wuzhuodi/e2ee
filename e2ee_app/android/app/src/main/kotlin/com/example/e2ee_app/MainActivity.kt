@@ -141,7 +141,7 @@ class MainActivity : FlutterFragmentActivity() {
             }
         } catch (e: Exception) {
             deleteKeystoreAlias(alias)
-            result.error("KEY_ERROR", "生成硬件密钥失败: ${e.message}", null)
+            result.error("KEY_ERROR", "启用生物验证失败，请稍后重试", e.message)
             return
         }
 
@@ -174,7 +174,7 @@ class MainActivity : FlutterFragmentActivity() {
                     } catch (e: Exception) {
                         plaintext.fill(0)
                         deleteKeystoreAlias(alias)
-                        result.error("CRYPTO_ERROR", "硬件密钥加密失败: ${e.message}", null)
+                        result.error("CRYPTO_ERROR", "保存生物验证密钥失败，请重试", e.message)
                     }
                 }
 
@@ -226,7 +226,7 @@ class MainActivity : FlutterFragmentActivity() {
             result.error("KEY_INVALIDATED", "检测到设备生物特征变更，硬件密钥已自动失效", null)
             return
         } catch (e: Exception) {
-            result.error("KEY_INVALIDATED", "无法加载硬件密钥: ${e.message}", null)
+            result.error("KEY_INVALIDATED", "生物验证密钥已失效，请使用本地主密码解锁", e.message)
             return
         }
 
@@ -252,7 +252,7 @@ class MainActivity : FlutterFragmentActivity() {
                         decrypted.fill(0)
                         result.success(outB64)
                     } catch (e: Exception) {
-                        result.error("CRYPTO_ERROR", "硬件密钥解密失败: ${e.message}", null)
+                        result.error("CRYPTO_ERROR", "生物验证解锁失败，请重试或改用主密码", e.message)
                     }
                 }
 

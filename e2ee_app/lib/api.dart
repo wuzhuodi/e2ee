@@ -33,17 +33,36 @@ class GroupInfo {
   String get conversationId => 'group:$id';
 }
 
-/// HTTP 接口异常，携带状态码以便区分认证失效（401）与网络故障。
+/// HTTP 接口异常，携带状态码与服务端返回的 detail，以便区分认证失效（401）并展示友好提示。
 class ApiException implements Exception {
-  ApiException(this.statusCode, this.message);
+  ApiException(this.statusCode, this.message, {this.serverDetail});
 
   final int statusCode;
   final String message;
+  final String? serverDetail;
 
   bool get isUnauthorized => statusCode == 401;
 
+  static ApiException fromResponse(int statusCode, String fallbackTitle, String body) {
+    String? detail;
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) {
+        final d = decoded['detail'];
+        if (d is String && d.trim().isNotEmpty) {
+          detail = d.trim();
+        }
+      }
+    } catch (_) {}
+    return ApiException(
+      statusCode,
+      '$fallbackTitle HTTP $statusCode: $body',
+      serverDetail: detail,
+    );
+  }
+
   @override
-  String toString() => message;
+  String toString() => serverDetail ?? message;
 }
 
 /// 服务端 HTTP 客户端：登录、登出、公钥包上传/获取。
@@ -75,7 +94,7 @@ class Api {
       return await fn(client).timeout(
         timeout,
         onTimeout: () => throw TimeoutException(
-          '连接超时（$targetUrl），请检查服务器地址、本地网络权限或防火墙',
+          '连接服务器超时，请检查网络、服务器地址或本地网络权限',
           timeout,
         ),
       );
@@ -96,10 +115,7 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '登录失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '登录失败', resp.body);
     }
     final token = jsonDecode(resp.body)['token'] as String;
     return Api(base, token);
@@ -132,10 +148,7 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '上传公钥失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '上传公钥失败', resp.body);
     }
   }
 
@@ -147,9 +160,10 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
+      throw ApiException.fromResponse(
         resp.statusCode,
-        '获取 $username 公钥失败 HTTP ${resp.statusCode}: ${resp.body}',
+        '获取对方公钥失败',
+        resp.body,
       );
     }
     return jsonDecode(resp.body) as Map<String, dynamic>;
@@ -171,10 +185,7 @@ class Api {
       _attachmentTimeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '上传附件失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '上传文件失败', resp.body);
     }
     return jsonDecode(resp.body)['id'] as String;
   }
@@ -188,10 +199,7 @@ class Api {
       _attachmentTimeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '下载附件失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '下载文件失败', resp.body);
     }
     return resp.bodyBytes;
   }
@@ -208,10 +216,7 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '创建群组失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '创建群聊失败', resp.body);
     }
     return GroupInfo.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
@@ -224,10 +229,7 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '获取群组列表失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '获取群聊列表失败', resp.body);
     }
     final list = jsonDecode(resp.body) as List<dynamic>;
     return list
@@ -243,10 +245,7 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '获取群组信息失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '获取群聊信息失败', resp.body);
     }
     return GroupInfo.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
@@ -263,10 +262,7 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '邀请成员失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '邀请成员失败', resp.body);
     }
     return GroupInfo.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
@@ -279,10 +275,7 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException(
-        resp.statusCode,
-        '退出群组失败 HTTP ${resp.statusCode}: ${resp.body}',
-      );
+      throw ApiException.fromResponse(resp.statusCode, '退出群聊失败', resp.body);
     }
   }
 
@@ -305,10 +298,7 @@ class Api {
       }
       return;
     }
-    throw ApiException(
-      resp.statusCode,
-      '清理服务端会话元数据失败 HTTP ${resp.statusCode}: ${resp.body}',
-    );
+    throw ApiException.fromResponse(resp.statusCode, '清理服务端会话失败', resp.body);
   }
 
   /// 获取所有已上传公钥包的用户（会话列表用）。

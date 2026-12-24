@@ -470,7 +470,7 @@ class ChatClient extends ChangeNotifier {
 
     for (final c in _pendingSends.values) {
       if (!c.isCompleted) {
-        c.completeError(Exception('应用已锁定'));
+        c.completeError(Exception('应用已锁定，请先解锁'));
       }
     }
     _pendingSends.clear();
@@ -1043,26 +1043,26 @@ class ChatClient extends ChangeNotifier {
         await _crypto!.resetSession(from);
         final hasNewServerKey = await _preparePendingIdentityChange(from);
         if (hasNewServerKey) {
-          _addSystemNotice(from, '⚠ 对方安全码已变更，会话已重置。请核对安全码后重新建立连接。');
+          _addSystemNotice(from, '对方安全码已变更，请先核对安全码后再继续聊天。');
         } else {
           _addSystemNotice(
             from,
-            '⚠ 对方消息的身份钥与服务器当前公钥不一致（可能是对方切换设备后尚未同步公钥），请让对方重新登录后再试。',
+            '对方设备密钥尚未同步，请让对方重新登录后再试。',
           );
         }
       } else if (e.code == LibSignalErrorCode.invalidSession ||
           e.code == LibSignalErrorCode.sessionNotFound) {
         // 会话异常：重置会话但不发 ACK，保留密文重试机会
         await _crypto!.resetSession(from);
-        _addSystemNotice(from, '⚠ 收到暂无法解密的消息，会话已重置，待重新同步后重试。');
+        _addSystemNotice(from, '收到一条暂时无法解密的消息，正在重新同步加密会话。');
       } else {
         // 其他加解密异常：不发 ACK，避免服务端永久删除密文
-        _addSystemNotice(from, '⚠ 收到暂无法解密的消息，已保留以便后续重试。');
+        _addSystemNotice(from, '收到一条暂时无法解密的消息，稍后可重试。');
       }
     } catch (e) {
       debugPrint('解密异常: $e');
       // 通用异常不发 ACK，保留密文重试机会
-      _addSystemNotice(from, '⚠ 消息解密时发生异常，已保留以便后续重试。');
+      _addSystemNotice(from, '消息解密遇到临时异常，稍后可重试。');
     }
   }
 
@@ -1191,7 +1191,7 @@ class ChatClient extends ChangeNotifier {
     final key = msg.attachmentKey;
     final nonce = msg.attachmentNonce;
     if (attId == null || key == null || nonce == null) {
-      throw Exception('附件元信息缺失');
+      throw Exception('文件信息不完整，无法下载');
     }
     final cached = _attachmentCache[attId];
     if (cached != null) return cached;
@@ -1396,14 +1396,14 @@ class ChatClient extends ChangeNotifier {
         }
         if (sentCount == 0) {
           throw Exception(
-            '群内所有成员均发送失败（可能尚未登录初始化密钥）: ${failedPeers.join(", ")}',
+            '发送失败，以下成员尚未完成密钥初始化（请让对方先登录一次）：${failedPeers.join("、")}',
           );
         }
         await _add(localMsg, rawForDb: localRawForDb);
         if (failedPeers.isNotEmpty) {
           _addSystemNotice(
             target,
-            '⚠ 以下成员暂未初始化密钥，本次未送达: ${failedPeers.join(", ")}',
+            '以下成员暂未完成密钥初始化，本次消息未送达：${failedPeers.join("、")}',
           );
         }
       } else {
@@ -1514,7 +1514,7 @@ class ChatClient extends ChangeNotifier {
       ProtocolAddress(name: peer, deviceId: 1),
     );
     if (peerIdentity == null) {
-      throw Exception('尚未与该联系人建立会话，无法计算安全码');
+      throw Exception('尚未与该联系人建立加密连接，请先互发一条消息后再查看安全码');
     }
     final fp = Fingerprint(
       iterations: 5200,

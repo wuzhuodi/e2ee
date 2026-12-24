@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../chat_client.dart';
 import '../crypto.dart';
+import '../error_utils.dart';
 import '../image_utils.dart';
 import '../message_payload.dart';
 import '../notifications.dart';
@@ -112,9 +113,13 @@ class _ChatPageState extends State<ChatPage> {
         }
       }
     } catch (e) {
+      debugPrint('发送消息失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('发送失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(friendlyErrorMessage(e, fallback: '消息发送失败，请稍后重试')),
+        ),
+      );
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -271,9 +276,15 @@ class _ChatPageState extends State<ChatPage> {
         imageQuality: 85,
       );
     } catch (e) {
+      debugPrint('选择图片失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('选择图片失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: '选择图片失败，请检查相册或相机权限'),
+          ),
+        ),
+      );
       return;
     }
     if (picked == null || !mounted) return;
@@ -291,9 +302,13 @@ class _ChatPageState extends State<ChatPage> {
         _pendingImage = prepared;
       });
     } catch (e) {
+      debugPrint('处理图片失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('处理图片失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(friendlyErrorMessage(e, fallback: '图片处理失败，请换一张图片重试')),
+        ),
+      );
     } finally {
       if (mounted) setState(() => _preparingMedia = false);
     }
@@ -315,9 +330,15 @@ class _ChatPageState extends State<ChatPage> {
         picked = await openFile(acceptedTypeGroups: [videoGroup]);
       }
     } catch (e) {
+      debugPrint('选择视频失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('选择视频失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: '选择视频失败，请检查相册或相机权限'),
+          ),
+        ),
+      );
       return;
     }
     if (picked == null || !mounted) return;
@@ -345,9 +366,13 @@ class _ChatPageState extends State<ChatPage> {
         );
       });
     } catch (e) {
+      debugPrint('读取视频失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('读取视频失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(friendlyErrorMessage(e, fallback: '读取视频失败，请重新选择')),
+        ),
+      );
     } finally {
       if (mounted) setState(() => _preparingMedia = false);
     }
@@ -359,9 +384,13 @@ class _ChatPageState extends State<ChatPage> {
     try {
       picked = await openFile();
     } catch (e) {
+      debugPrint('选择文件失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('选择文件失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(friendlyErrorMessage(e, fallback: '选择文件失败，请重试')),
+        ),
+      );
       return;
     }
     if (picked == null || !mounted) return;
@@ -392,9 +421,13 @@ class _ChatPageState extends State<ChatPage> {
         );
       });
     } catch (e) {
+      debugPrint('读取文件失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('读取文件失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(friendlyErrorMessage(e, fallback: '读取文件失败，请检查文件是否完整')),
+        ),
+      );
     } finally {
       if (mounted) setState(() => _preparingMedia = false);
     }
@@ -478,9 +511,15 @@ class _ChatPageState extends State<ChatPage> {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('已信任新安全码')));
       } catch (e) {
+        debugPrint('确认新安全码失败: $e');
         if (!mounted) return;
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('接受失败: $e')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              friendlyErrorMessage(e, fallback: '确认新安全码失败，请稍后重试'),
+            ),
+          ),
+        );
       }
     } else {
       widget.client.rejectIdentityChange(targetPeer);
@@ -512,9 +551,15 @@ class _ChatPageState extends State<ChatPage> {
         ),
       );
     } catch (e) {
+      debugPrint('查看安全码失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('$e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: '暂时无法查看安全码，请先发送一条消息建立连接'),
+          ),
+        ),
+      );
     }
   }
 
@@ -582,9 +627,14 @@ class _ChatPageState extends State<ChatPage> {
                       await widget.client.leaveGroup(group.id);
                       if (mounted) Navigator.pop(context);
                     } catch (e) {
+                      debugPrint('退出群聊失败: $e');
                       if (!mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('退出失败: $e')),
+                        SnackBar(
+                          content: Text(
+                            friendlyErrorMessage(e, fallback: '退出群聊失败，请检查网络后重试'),
+                          ),
+                        ),
                       );
                     }
                   },
@@ -629,9 +679,15 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('已邀请 $name 加入群聊')));
     } catch (e) {
+      debugPrint('邀请成员失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('邀请失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: '邀请成员失败，请确认用户名是否正确'),
+          ),
+        ),
+      );
     }
   }
 
@@ -729,9 +785,15 @@ class _ChatPageState extends State<ChatPage> {
         );
       }
     } catch (e) {
+      debugPrint('下载/解密附件失败: $e');
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('下载/解密附件失败: $e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: '文件下载或解密失败，请稍后重试'),
+          ),
+        ),
+      );
     } finally {
       if (mounted) {
         setState(() => _downloadingAttachments.remove(attId));
@@ -760,15 +822,15 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
         const SnackBar(content: Text('视频已保存到系统相册')),
       );
-    } on GalException catch (e) {
-      if (!feedbackContext.mounted) return;
-      ScaffoldMessenger.of(feedbackContext).showSnackBar(
-        SnackBar(content: Text('保存视频失败: ${e.type.message}')),
-      );
     } catch (e) {
+      debugPrint('保存视频失败: $e');
       if (!feedbackContext.mounted) return;
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
-        SnackBar(content: Text('保存视频失败: $e')),
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: '保存视频到相册失败，请检查相册权限和存储空间'),
+          ),
+        ),
       );
     }
   }
@@ -1504,15 +1566,15 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
         const SnackBar(content: Text('当前平台暂不支持保存图片')),
       );
-    } on GalException catch (e) {
-      if (!feedbackContext.mounted) return;
-      ScaffoldMessenger.of(feedbackContext).showSnackBar(
-        SnackBar(content: Text('保存到相册失败: ${e.type.message}')),
-      );
     } catch (e) {
+      debugPrint('保存图片失败: $e');
       if (!feedbackContext.mounted) return;
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
-        SnackBar(content: Text('保存图片失败: $e')),
+        SnackBar(
+          content: Text(
+            friendlyErrorMessage(e, fallback: '保存图片失败，请检查相册权限和存储空间'),
+          ),
+        ),
       );
     }
   }

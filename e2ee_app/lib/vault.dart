@@ -281,14 +281,12 @@ class HardwareBiometricAdapter implements BiometricAdapter {
       return Map<String, dynamic>.from(res);
     } on PlatformException catch (e) {
       if (e.code == 'UNSUPPORTED') {
-        throw const VaultBiometricFailedException('当前设备不支持强生物识别硬件密钥');
+        throw const VaultBiometricFailedException('当前设备不支持硬件生物验证，请改用主密码或 PIN 码');
       }
       if (e.code == 'AUTH_FAILED') {
         throw const VaultBiometricFailedException('生物验证未通过，未启用');
       }
-      throw VaultBiometricFailedException(
-        e.message?.isNotEmpty == true ? e.message! : '启用生物验证失败',
-      );
+      throw const VaultBiometricFailedException('启用生物验证失败，请稍后重试');
     }
   }
 
@@ -649,7 +647,8 @@ class VaultManager {
       kdf = KdfParams.fromJson(meta['kdf_params'] as Map<String, dynamic>);
       deviceSecret = Uint8List.fromList(base64Decode(devRaw));
     } catch (e) {
-      throw FormatException('PIN 本地元数据读取异常，未扣减尝试次数：$e');
+      debugPrint('PIN 本地元数据读取异常: $e');
+      throw const FormatException('PIN 快捷解锁数据异常（未扣减尝试次数），请改用主密码或重新设置 PIN');
     }
 
     Uint8List? pinKdfKey;
