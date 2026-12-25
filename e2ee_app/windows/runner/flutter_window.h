@@ -11,6 +11,14 @@
 
 #include "win32_window.h"
 
+inline constexpr wchar_t kSingleInstanceMutexName[] =
+    L"Local\\com.example.e2ee_app.SingleInstanceMutex";
+inline constexpr wchar_t kShowExistingInstanceMsgName[] =
+    L"com.example.e2ee_app.ShowExistingInstance";
+inline constexpr wchar_t kAppWindowClassName[] =
+    L"FLUTTER_RUNNER_WIN32_WINDOW";
+inline constexpr wchar_t kAppWindowTitle[] = L"E2EE App";
+
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
  public:
@@ -48,6 +56,7 @@ class FlutterWindow : public Win32Window {
   // false: close button exits the application.
   bool close_to_tray_ = true;
   UINT taskbar_created_msg_ = 0;
+  UINT show_existing_msg_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

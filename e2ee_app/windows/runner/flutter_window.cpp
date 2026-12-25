@@ -122,6 +122,7 @@ bool FlutterWindow::OnCreate() {
       });
 
   taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
+  show_existing_msg_ = RegisterWindowMessageW(kShowExistingInstanceMsgName);
   InitTrayIcon();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -153,6 +154,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   // Handle TaskbarCreated (e.g. after explorer.exe restarts).
   if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
     InitTrayIcon();
+    return 0;
+  }
+
+  // Handle activation request from a second launched instance.
+  if (show_existing_msg_ != 0 && message == show_existing_msg_) {
+    RestoreFromTray(hwnd);
     return 0;
   }
 
