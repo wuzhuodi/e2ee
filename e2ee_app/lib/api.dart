@@ -7,6 +7,60 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
+/// 服务器管理员配置的功能开关（两项独立控制）。
+class ServerFeatures {
+  const ServerFeatures({
+    this.showUsers = false,
+    this.showOnline = false,
+  });
+
+  factory ServerFeatures.fromJson(Map<String, dynamic> j) {
+    return ServerFeatures(
+      showUsers: j['show_users'] == true,
+      showOnline: j['show_online'] == true,
+    );
+  }
+
+  final bool showUsers;
+  final bool showOnline;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServerFeatures &&
+          other.showUsers == showUsers &&
+          other.showOnline == showOnline;
+
+  @override
+  int get hashCode => Object.hash(showUsers, showOnline);
+}
+
+/// 服务器成员条目（当管理员关闭「显示在线状态」时 [online] 为 null）。
+class ServerUser {
+  const ServerUser({
+    required this.username,
+    this.online,
+  });
+
+  factory ServerUser.fromJson(Map<String, dynamic> j) {
+    final rawOnline = j['online'];
+    return ServerUser(
+      username: j['username'] as String,
+      online: rawOnline is bool ? rawOnline : null,
+    );
+  }
+
+  final String username;
+  final bool? online;
+
+  ServerUser copyWith({bool? online, bool clearOnline = false}) {
+    return ServerUser(
+      username: username,
+      online: clearOnline ? null : (online ?? this.online),
+    );
+  }
+}
+
 /// 群组信息（仅包含成员列表与群名元数据）。
 class GroupInfo {
   const GroupInfo({
@@ -301,7 +355,80 @@ class Api {
     throw ApiException.fromResponse(resp.statusCode, '清理服务端会话失败', resp.body);
   }
 
-  /// 获取所有已上传公钥包的用户（会话列表用）。
-  /// 第一版：服务器暂不提供用户列表接口，直接返回空，由上层维护已知联系人。
-  Future<List<String>> listUsers() async => const [];
+  /// 获取服务器功能开关配置（兼容无此接口的旧版服务端，404 时两项均视为关闭）。
+  Future<ServerFeatures> getServerConfig() async {
+    final url = '$base/api/server-config';
+    final resp = await _runWithClient(
+      (c) => c.get(Uri.parse(url), headers: _auth),
+      url,
+      _timeout,
+    );
+    if (resp.statusCode == 200) {
+      return ServerFeatures.fromJson(
+        jsonDecode(resp.body) as Map<String, dynamic>,
+      );
+    }
+    if (resp.statusCode == 404) {
+      return const ServerFeatures();
+    }
+    throw ApiException.fromResponse(resp.statusCode, '获取服务器配置失败', resp.body);
+  }
+
+  /// 获取服务器内人员列表（需管理员开启 `show_users`；在线字段由 `show_online` 独立决定）。
+  Future<({ServerFeatures features, List<ServerUser> users})>
+      fetchServerUsers() async {
+    final url = '$base/api/users';
+    final resp = await _runWithClient(
+      (c) => c.get(Uri.parse(url), headers: _auth),
+      url,
+      _timeout,
+    );
+    if (resp.statusCode == 200) {
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      final features = ServerFeatures.fromJson(body);
+      final rawUsers = body['users'] as List<dynamic>? ?? const [];
+      final users = rawUsers
+          .map((e) => ServerUser.fromJson(e as Map<String, dynamic>))
+          .toList();
+      return (features: features, users: users);
+    }
+    if (resp.statusCode == 404) {
+      return (features: const ServerFeatures(), users: const <ServerUser>[]);
+    }
+    throw ApiException.fromResponse(resp.statusCode, '获取成员列表失败', resp.body);
+  }
+
+  /// 查询已知联系人的在线状态（受 `show_online` 独立控制，即使关闭 `show_users` 也可查询已知联系人）。
+  Future<({bool showOnline, Map<String, bool> presence})> fetchPresence(
+    List<String> usernames,
+  ) async {
+    final url = '$base/api/users/presence';
+    final resp = await _runWithClient(
+      (c) => c.post(
+        Uri.parse(url),
+        headers: {..._auth, 'Content-Type': 'application/json'},
+        body: jsonEncode({'usernames': usernames}),
+      ),
+      url,
+      _timeout,
+    );
+    if (resp.statusCode == 200) {
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      final showOnline = body['show_online'] == true;
+      final rawMap = body['presence'];
+      final map = <String, bool>{};
+      if (rawMap is Map) {
+        rawMap.forEach((k, v) {
+          if (k is String && v is bool) {
+            map[k] = v;
+          }
+        });
+      }
+      return (showOnline: showOnline, presence: map);
+    }
+    if (resp.statusCode == 404) {
+      return (showOnline: false, presence: const <String, bool>{});
+    }
+    throw ApiException.fromResponse(resp.statusCode, '查询在线状态失败', resp.body);
+  }
 }

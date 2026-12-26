@@ -5,7 +5,7 @@ import logging
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .db import get_conn
+from .db import get_conn, get_server_features, set_user_online_db
 
 logger = logging.getLogger("uvicorn")
 
@@ -16,38 +16,142 @@ MAX_PENDING_PER_USER = 500
 
 
 class ConnectionManager:
-    """维护 user_id -> WebSocket 的在线映射（单进程内存）。"""
+    """维护 user_id -> WebSocket 的在线映射与在线状态订阅（单进程内存）。"""
 
     def __init__(self) -> None:
         self.active: dict[int, WebSocket] = {}
+        self.usernames: dict[int, str] = {}
+        self.watched: dict[int, set[str]] = {}
 
     async def connect(
         self,
         user_id: int,
         ws: WebSocket,
         *,
+        username: str = "",
         already_accepted: bool = False,
     ) -> None:
         if not already_accepted:
             await ws.accept()
         old = self.active.get(user_id)
         self.active[user_id] = ws
+        if username:
+            self.usernames[user_id] = username
+        self.watched.setdefault(user_id, set())
         if old is not None and old is not ws:
             try:
                 await old.close(code=4000)
             except Exception:
                 pass
 
-    def disconnect(self, user_id: int, ws: WebSocket) -> None:
-        # 仅当活跃连接仍是当前对象时才移除，防止旧连接断开误删新连接。
+    def disconnect(self, user_id: int, ws: WebSocket) -> bool:
+        """仅当活跃连接仍是当前对象时才移除；返回该用户是否因此真正离线。"""
         if self.active.get(user_id) is ws:
             self.active.pop(user_id, None)
+            self.usernames.pop(user_id, None)
+            self.watched.pop(user_id, None)
+            return True
+        return False
 
     def get(self, user_id: int) -> WebSocket | None:
         return self.active.get(user_id)
 
+    def is_online(self, user_id: int) -> bool:
+        return user_id in self.active
+
+    def set_watched(self, user_id: int, usernames: list[str] | set[str]) -> None:
+        if user_id not in self.active:
+            return
+        cleaned = {
+            u.strip()
+            for u in usernames
+            if isinstance(u, str) and u.strip()
+        }
+        # 限制单连接最多订阅 200 个联系人，防止内存膨胀
+        self.watched[user_id] = set(list(cleaned)[:200])
+
 
 manager = ConnectionManager()
+
+
+async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
+    """当管理员开启「显示在线状态」时，向有权限感知的在线客户端实时推送上下线事件。"""
+    if not username:
+        return
+    features = get_server_features()
+    if not features["show_online"]:
+        return
+
+    if features["show_users"]:
+        target_ids = [uid for uid in list(manager.active.keys()) if uid != user_id]
+    else:
+        # 未开启「显示服务器内人员」时，仅向同群成员或已添加该联系人的会话推送，绝不泄露未知用户名
+        with get_conn() as conn:
+            shared_group_uids = {
+                r["user_id"]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT gm2.user_id
+                    FROM group_members gm1
+                    JOIN group_members gm2 ON gm1.group_id = gm2.group_id
+                    WHERE gm1.user_id = ? AND gm2.user_id != ?
+                    """,
+                    (user_id, user_id),
+                ).fetchall()
+            }
+        watcher_uids = {
+            uid
+            for uid, wset in list(manager.watched.items())
+            if uid != user_id and username in wset
+        }
+        target_ids = [
+            uid
+            for uid in (shared_group_uids | watcher_uids)
+            if uid in manager.active
+        ]
+
+    if not target_ids:
+        return
+    payload = json.dumps(
+        {"type": "presence", "username": username, "online": online}
+    )
+    for uid in target_ids:
+        ws = manager.get(uid)
+        if ws is None:
+            continue
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            manager.disconnect(uid, ws)
+
+
+async def broadcast_server_config(features: dict[str, bool]) -> None:
+    """管理员修改服务器功能开关后，实时推送给所有在线客户端即时生效。"""
+    payload = json.dumps(
+        {
+            "type": "server_config",
+            "show_users": features["show_users"],
+            "show_online": features["show_online"],
+        }
+    )
+    for uid, ws in list(manager.active.items()):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            manager.disconnect(uid, ws)
+
+
+async def broadcast_users_updated() -> None:
+    """当开启成员列表且服务器新增/变更账号时，通知在线客户端刷新成员目录。"""
+    features = get_server_features()
+    if not features["show_users"]:
+        return
+    payload = json.dumps({"type": "users_updated"})
+    for uid, ws in list(manager.active.items()):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            manager.disconnect(uid, ws)
 
 
 async def notify_group_updated(group_id: str, member_user_ids: list[int]) -> None:
@@ -63,6 +167,32 @@ async def notify_group_updated(group_id: str, member_user_ids: list[int]) -> Non
             manager.disconnect(uid, ws)
 
 
+async def kick_live_user(user_id: int, username: str) -> None:
+    """管理员强制下线或删除用户时，立即断开其活跃 WebSocket 连接并广播离线状态。"""
+    ws = manager.get(user_id)
+    if ws is None:
+        try:
+            set_user_online_db(user_id, False)
+        except Exception:
+            pass
+        return
+    went_offline = manager.disconnect(user_id, ws)
+    if went_offline:
+        try:
+            set_user_online_db(user_id, False)
+        except Exception:
+            pass
+    try:
+        await ws.close(code=4401)
+    except Exception:
+        pass
+    if went_offline:
+        try:
+            await broadcast_presence(user_id, username, False)
+        except Exception:
+            pass
+
+
 async def handle_ws(
     ws: WebSocket,
     user_id: int,
@@ -71,10 +201,30 @@ async def handle_ws(
     already_accepted: bool = False,
 ) -> None:
     """单个 WebSocket 连接的生命周期。"""
-    await manager.connect(user_id, ws, already_accepted=already_accepted)
+    await manager.connect(
+        user_id,
+        ws,
+        username=username,
+        already_accepted=already_accepted,
+    )
     try:
+        set_user_online_db(user_id, True)
+    except Exception:
+        pass
+    went_offline = False
+    try:
+        features = get_server_features()
         if already_accepted:
-            await ws.send_text(json.dumps({"type": "auth_ok"}))
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "auth_ok",
+                        "show_users": features["show_users"],
+                        "show_online": features["show_online"],
+                    }
+                )
+            )
+        await broadcast_presence(user_id, username, True)
         # 上线先推送离线密文
         await _deliver_pending(user_id, ws)
         while True:
@@ -94,7 +244,16 @@ async def handle_ws(
     except Exception:
         logger.exception("websocket error for user=%s", username)
     finally:
-        manager.disconnect(user_id, ws)
+        went_offline = manager.disconnect(user_id, ws)
+        if went_offline:
+            try:
+                set_user_online_db(user_id, False)
+            except Exception:
+                pass
+            try:
+                await broadcast_presence(user_id, username, False)
+            except Exception:
+                pass
 
 
 async def _handle_client_message(
@@ -110,6 +269,13 @@ async def _handle_client_message(
         await _handle_send(ws, user_id, username, data)
     elif msg_type == "ack":
         await _handle_ack(user_id, data)
+    elif msg_type == "watch_presence":
+        names = data.get("usernames")
+        if isinstance(names, list):
+            manager.set_watched(
+                user_id,
+                [u for u in names if isinstance(u, str)],
+            )
 
 
 def _store_pending(

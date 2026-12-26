@@ -852,6 +852,16 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         onTap: connected ? null : () => client.reconnectNow(),
       ),
+      ListTile(
+        leading: const Icon(Icons.admin_panel_settings_outlined),
+        title: const Text('服务器功能策略'),
+        subtitle: Text(
+          !client.serverConfigLoaded
+              ? (connected ? '正在同步服务器功能开关…' : '连接服务器后自动同步')
+              : '服务器成员列表：${client.canShowServerUsers ? "已开启" : "已关闭"} · '
+                  '在线状态显示：${client.canShowOnlineStatus ? "已开启" : "已关闭"}（由服务器管理员独立设置）',
+        ),
+      ),
       const ListTile(
         leading: Icon(Icons.key_outlined),
         title: Text('本地密钥隔离'),

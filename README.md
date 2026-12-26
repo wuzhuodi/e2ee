@@ -10,6 +10,8 @@
   - 视频与任意文件（上限 50 MB）先在客户端用随机 256 位密钥（AES-256-GCM-SIV）加密上传，再经 Signal 通道分发密钥与指针；服务端不接触文件名、密钥与明文。移动端支持内置全屏播放视频与系统目录选择器自选文件保存位置。
 - **跨平台**：一套 Flutter 代码支持 Android、iOS、Windows。
 - **零明文服务端**：服务器只存账号哈希、令牌哈希、公钥包和未投递密文，不存明文、私钥和聊天记录。
+- **服务器成员与实时在线状态（管理员可分开设置）**：支持查看服务器内成员目录并快捷发起单聊或群聊，同时在会话列表、单聊页与群成员列表中实时显示在线/离线状态；服务器管理员可通过 Windows 远程管理端或 `manage.py config` 将「显示服务器内人员」与「显示在线状态」两项开关独立开启或关闭（即时推送生效，无需重启服务）。
+- **Windows 远程服务器管理端 (`e2ee_admin/`)**：独立的 Windows 桌面管理程序，通过加密 SSH 直连 Linux 服务器（无需暴露任何公网管理接口），支持账号增删改密与强制踢下线、两项独立功能开关设置、群组查看与解散、存储占用统计与清理、systemd 服务启停/实时日志查看，以及一键在线备份下载 SQLite 数据库。
 - **本地安全与通知**：
   - 本地聊天记录与 Signal 私钥采用 **Argon2id + AES-256-GCM-SIV 信封加密**（HKDF 子密钥分离，且按「服务器 + 用户名」独立隔离密钥与数据库），支持本地主密码、PIN 码（6~8 位数字，5 次失败自动回退主密码）与移动端硬件绑定生物验证（Android Keystore / iOS Keychain）解锁、热启动/自动锁定、独立清除本地与会话数据，以及移动端防截屏/后台模糊遮罩。
   - 支持 60 位安全码核对防中间人攻击；支持三端隐私保护本地通知、断线心跳重连、切回前台半开探活自动重连与历史消息分页加载。
@@ -20,7 +22,8 @@
 [Flutter App] ── HTTPS/WSS ──> Cloudflare ──> Nginx ──> FastAPI + SQLite
 ```
 
-- `e2ee_app/`：Flutter 客户端（Android / iOS / Windows）
+- `e2ee_app/`：Flutter 聊天客户端（Android / iOS / Windows）
+- `e2ee_admin/`：Windows 远程服务器管理端（SSH 直连图形化管理）
 - `server/`：FastAPI 服务端（登录/登出、公钥包、WebSocket 转发、离线暂存与清理）
 - `server/deploy/`：Nginx、systemd 与部署脚本
 - `e2ee_client/`：命令行客户端与端到端测试
@@ -30,7 +33,7 @@
 ## 快速使用
 
 1. **登录**：先自行部署服务端，再安装对应平台客户端，服务器地址填写你部署的 HTTPS 地址（例如 `https://chat.example.com`）。
-2. **账号**：无公开注册，由管理员在服务器用 `server/manage.py create_user` 创建。
+2. **账号与功能开关**：无公开注册，管理员可使用 **Windows 远程服务器管理端 (`e2ee_admin`)** 通过 SSH 图形化管理，或在服务器上运行 `server/manage.py` 命令行工具管理账号与独立功能开关。
 3. **服务端部署**：见 [`server/deploy/README.md`](server/deploy/README.md)。
 4. **iOS 侧载**：见 [`.github/docs/ios-side-load.md`](.github/docs/ios-side-load.md)（免费证书 7 天需重签）。
 
@@ -43,15 +46,20 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-产物包含 `app-release.apk`（Android）、`e2ee_app-unsigned.ipa`（iOS 未签名）、`e2ee_app-windows.zip`（Windows）。
+产物包含 `app-release.apk`（Android）、`e2ee_app-unsigned.ipa`（iOS 未签名）、`e2ee_app-windows.zip`（Windows 聊天客户端）与 `e2ee_admin-windows.zip`（Windows 远程服务器管理端）。
 
 **本地构建**：
 
 ```bash
+# 聊天客户端
 cd e2ee_app
 flutter build apk --release                 # Android
 flutter build windows --release             # Windows
 flutter build ios --release --no-codesign   # iOS（需 macOS）
+
+# Windows 远程服务器管理端
+cd ../e2ee_admin
+flutter build windows --release
 ```
 
 ## 已知限制

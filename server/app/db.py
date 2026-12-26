@@ -1,6 +1,8 @@
 """数据库连接与表结构（SQLite 单文件）。"""
+import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -74,6 +76,23 @@ CREATE TABLE IF NOT EXISTS group_members (
     PRIMARY KEY (group_id, user_id)
 );
 
+CREATE TABLE IF NOT EXISTS server_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS online_presence (
+    user_id      INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    connected_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS admin_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_pending_to_user ON pending_messages (to_user_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments (created_at);
@@ -96,6 +115,10 @@ def get_conn() -> sqlite3.Connection:
         conn.close()
 
 
+SETTING_SHOW_USERS = "show_users"
+SETTING_SHOW_ONLINE = "show_online"
+
+
 def init_db() -> None:
     ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
@@ -112,6 +135,61 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_pending_to_user_group "
             "ON pending_messages (to_user_id, group_id)"
         )
+        # 初始化两项独立的服务器管理员功能开关（默认开启，已存在则保留管理员设定）
+        conn.execute(
+            "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
+            (SETTING_SHOW_USERS,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
+            (SETTING_SHOW_ONLINE,),
+        )
+
+
+def _read_features_from_conn(conn: sqlite3.Connection) -> dict[str, bool]:
+    rows = conn.execute(
+        "SELECT key, value FROM server_settings WHERE key IN (?, ?)",
+        (SETTING_SHOW_USERS, SETTING_SHOW_ONLINE),
+    ).fetchall()
+    mapping = {r["key"]: r["value"] for r in rows}
+    return {
+        "show_users": mapping.get(SETTING_SHOW_USERS, "1") == "1",
+        "show_online": mapping.get(SETTING_SHOW_ONLINE, "1") == "1",
+    }
+
+
+def get_server_features(conn: sqlite3.Connection | None = None) -> dict[str, bool]:
+    """读取管理员配置的两项独立功能开关：show_users 与 show_online。"""
+    if conn is not None:
+        return _read_features_from_conn(conn)
+    with get_conn() as c:
+        return _read_features_from_conn(c)
+
+
+def set_server_features(
+    *,
+    show_users: bool | None = None,
+    show_online: bool | None = None,
+) -> dict[str, bool]:
+    """独立更新服务器内人员显示开关与在线状态显示开关（未传入的项保持原值不变）。"""
+    with get_conn() as conn:
+        if show_users is not None:
+            conn.execute(
+                """
+                INSERT INTO server_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (SETTING_SHOW_USERS, "1" if show_users else "0"),
+            )
+        if show_online is not None:
+            conn.execute(
+                """
+                INSERT INTO server_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (SETTING_SHOW_ONLINE, "1" if show_online else "0"),
+            )
+        return _read_features_from_conn(conn)
 
 
 def cleanup_pending_messages() -> int:
@@ -148,3 +226,248 @@ def cleanup_expired_attachments() -> int:
         except OSError:
             pass
     return len(ids)
+
+
+def cleanup_expired_sessions() -> int:
+    """清理已过期的登录会话令牌，返回清理条数。"""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM sessions WHERE expires_at < ?",
+            (now_iso,),
+        )
+        return cur.rowcount
+
+
+def clear_online_presence() -> None:
+    """服务进程启动时清空上次遗留的在线状态记录。"""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM online_presence")
+
+
+def set_user_online_db(user_id: int, online: bool) -> None:
+    """同步单个用户的实时 WebSocket 在线状态到 SQLite，供 SSH 管理端跨进程查询。"""
+    with get_conn() as conn:
+        if online:
+            conn.execute(
+                """
+                INSERT INTO online_presence (user_id, connected_at)
+                VALUES (?, datetime('now'))
+                ON CONFLICT(user_id) DO UPDATE SET connected_at = excluded.connected_at
+                """,
+                (user_id,),
+            )
+        else:
+            conn.execute("DELETE FROM online_presence WHERE user_id = ?", (user_id,))
+
+
+def enqueue_admin_event(
+    event_type: str,
+    payload: dict,
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    """写入管理事件队列，由运行中的服务端轮询消费并即时断开连接或广播变更。"""
+    raw = json.dumps(payload, ensure_ascii=False)
+    if conn is not None:
+        conn.execute(
+            "INSERT INTO admin_events (event_type, payload) VALUES (?, ?)",
+            (event_type, raw),
+        )
+        return
+    with get_conn() as c:
+        c.execute(
+            "INSERT INTO admin_events (event_type, payload) VALUES (?, ?)",
+            (event_type, raw),
+        )
+
+
+def pop_admin_events(limit: int = 100) -> list[dict]:
+    """原子读取并移除待处理的管理事件。"""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, event_type, payload FROM admin_events ORDER BY id LIMIT ?",
+            (limit,),
+        ).fetchall()
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM admin_events WHERE id IN ({placeholders})", tuple(ids))
+
+    events: list[dict] = []
+    for r in rows:
+        try:
+            data = json.loads(r["payload"])
+        except Exception:
+            data = {}
+        events.append({"type": r["event_type"], "payload": data})
+    return events
+
+
+def delete_user_cascade(username: str) -> dict:
+    """彻底删除用户账号及其会话、公钥、离线队列、上传附件与群成员关系，并投递即时下线事件。"""
+    target_name = username.strip()
+    if not target_name:
+        raise ValueError("用户名不能为空")
+
+    affected_groups: list[dict] = []
+    att_ids: list[str] = []
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, username FROM users WHERE username = ?",
+            (target_name,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"用户 {target_name} 不存在")
+        uid = int(row["id"])
+
+        att_ids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM attachments WHERE uploader_id = ?",
+                (uid,),
+            ).fetchall()
+        ]
+        conn.execute("DELETE FROM attachments WHERE uploader_id = ?", (uid,))
+        conn.execute(
+            "DELETE FROM pending_messages WHERE to_user_id = ? OR from_user_id = ?",
+            (uid, uid),
+        )
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM key_bundles WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM online_presence WHERE user_id = ?", (uid,))
+
+        gids = {
+            r["group_id"]
+            for r in conn.execute(
+                "SELECT group_id FROM group_members WHERE user_id = ?",
+                (uid,),
+            ).fetchall()
+        }
+        gids.update(
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM groups WHERE created_by = ?",
+                (uid,),
+            ).fetchall()
+        )
+        conn.execute("DELETE FROM group_members WHERE user_id = ?", (uid,))
+
+        for gid in gids:
+            remain = [
+                int(r["user_id"])
+                for r in conn.execute(
+                    """
+                    SELECT user_id FROM group_members
+                    WHERE group_id = ?
+                    ORDER BY joined_at, user_id
+                    """,
+                    (gid,),
+                ).fetchall()
+            ]
+            if not remain:
+                conn.execute(
+                    "DELETE FROM pending_messages WHERE group_id = ?",
+                    (gid,),
+                )
+                conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
+            else:
+                conn.execute(
+                    "UPDATE groups SET created_by = ? WHERE id = ? AND created_by = ?",
+                    (remain[0], gid, uid),
+                )
+                affected_groups.append({"group_id": gid, "member_ids": remain})
+
+        conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+        enqueue_admin_event(
+            "user_deleted",
+            {
+                "user_id": uid,
+                "username": target_name,
+                "affected_groups": affected_groups,
+            },
+            conn=conn,
+        )
+
+    for att_id in att_ids:
+        try:
+            (ATTACHMENTS_DIR / f"{att_id}.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return {
+        "user_id": uid,
+        "username": target_name,
+        "removed_attachments": len(att_ids),
+        "updated_groups": len(affected_groups),
+    }
+
+
+def kick_user_sessions(username: str, *, revoke_tokens: bool = True) -> dict:
+    """强制将指定用户踢下线（可选同时吊销所有登录令牌）。"""
+    target_name = username.strip()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, username FROM users WHERE username = ?",
+            (target_name,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"用户 {target_name} 不存在")
+        uid = int(row["id"])
+        revoked = 0
+        if revoke_tokens:
+            cur = conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+            revoked = cur.rowcount
+        enqueue_admin_event(
+            "kick_user",
+            {"user_id": uid, "username": target_name},
+            conn=conn,
+        )
+    return {"user_id": uid, "username": target_name, "revoked_sessions": revoked}
+
+
+def dissolve_group_by_id(group_id: str) -> dict:
+    """管理员强制解散群聊，清理该群未投递密文并通知在线成员移除会话。"""
+    gid = group_id.strip()
+    with get_conn() as conn:
+        g = conn.execute(
+            "SELECT id, name FROM groups WHERE id = ?",
+            (gid,),
+        ).fetchone()
+        if g is None:
+            raise ValueError("群组不存在")
+        member_ids = [
+            int(r["user_id"])
+            for r in conn.execute(
+                "SELECT user_id FROM group_members WHERE group_id = ?",
+                (gid,),
+            ).fetchall()
+        ]
+        cur_pm = conn.execute(
+            "DELETE FROM pending_messages WHERE group_id = ?",
+            (gid,),
+        )
+        conn.execute("DELETE FROM group_members WHERE group_id = ?", (gid,))
+        conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
+        enqueue_admin_event(
+            "group_dissolved",
+            {"group_id": gid, "member_ids": member_ids},
+            conn=conn,
+        )
+    return {
+        "group_id": gid,
+        "name": g["name"],
+        "notified_members": len(member_ids),
+        "cleared_pending": cur_pm.rowcount,
+    }
+
+
+def backup_database(dest_path: Path) -> int:
+    """使用 SQLite 在线备份 API 生成一致性单文件快照，返回备份文件字节大小。"""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if dest_path.exists():
+        dest_path.unlink()
+    with closing(sqlite3.connect(DB_PATH, timeout=10.0)) as src:
+        with closing(sqlite3.connect(dest_path)) as dst:
+            src.backup(dst)
+    return dest_path.stat().st_size

@@ -15,9 +15,13 @@ from . import messaging, security
 from .db import (
     ATTACHMENTS_DIR,
     cleanup_expired_attachments,
+    cleanup_expired_sessions,
     cleanup_pending_messages,
+    clear_online_presence,
     get_conn,
+    get_server_features,
     init_db,
+    pop_admin_events,
 )
 
 SESSION_DAYS = 30
@@ -33,11 +37,7 @@ async def _cleanup_loop() -> None:
     while True:
         await asyncio.sleep(_CLEANUP_INTERVAL_SECONDS)
         try:
-            with get_conn() as conn:
-                conn.execute(
-                    "DELETE FROM sessions WHERE expires_at < ?",
-                    (datetime.now(timezone.utc).isoformat(),),
-                )
+            cleanup_expired_sessions()
             removed = cleanup_pending_messages()
             removed_att = cleanup_expired_attachments()
             if removed or removed_att:
@@ -55,16 +55,96 @@ async def _cleanup_loop() -> None:
             logging.getLogger("uvicorn").exception("cleanup loop error")
 
 
+# 管理员通过 manage.py 修改开关或创建新用户时的轮询同步间隔（秒）。
+_CONFIG_WATCH_INTERVAL_SECONDS = 2.0
+
+
+def _read_users_signature(conn) -> tuple[int, int]:
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM users"
+    ).fetchone()
+    return (int(row["cnt"]), int(row["max_id"]))
+
+
+async def _config_watch_loop() -> None:
+    """监测管理员通过 manage.py 对功能开关或用户表的变更，无需重启即时广播到在线客户端。"""
+    last_features: dict[str, bool] | None = None
+    last_users_sig: tuple[int, int] | None = None
+    try:
+        with get_conn() as conn:
+            last_features = get_server_features(conn)
+            last_users_sig = _read_users_signature(conn)
+    except Exception:
+        pass
+
+    while True:
+        await asyncio.sleep(_CONFIG_WATCH_INTERVAL_SECONDS)
+        try:
+            with get_conn() as conn:
+                features = get_server_features(conn)
+                users_sig = _read_users_signature(conn)
+            if last_features is not None and features != last_features:
+                last_features = features
+                await messaging.broadcast_server_config(features)
+            else:
+                last_features = features
+            if last_users_sig is not None and users_sig != last_users_sig:
+                last_users_sig = users_sig
+                await messaging.broadcast_users_updated()
+            else:
+                last_users_sig = users_sig
+
+            events = pop_admin_events()
+            for ev in events:
+                ev_type = ev.get("type")
+                payload = ev.get("payload") or {}
+                if ev_type == "kick_user":
+                    uid = payload.get("user_id")
+                    uname = str(payload.get("username") or "")
+                    if isinstance(uid, int):
+                        await messaging.kick_live_user(uid, uname)
+                elif ev_type == "user_deleted":
+                    uid = payload.get("user_id")
+                    uname = str(payload.get("username") or "")
+                    if isinstance(uid, int):
+                        await messaging.kick_live_user(uid, uname)
+                    for grp in payload.get("affected_groups") or []:
+                        gid = grp.get("group_id")
+                        mids = grp.get("member_ids")
+                        if isinstance(gid, str) and isinstance(mids, list):
+                            await messaging.notify_group_updated(
+                                gid,
+                                [int(x) for x in mids if isinstance(x, int)],
+                            )
+                    await messaging.broadcast_users_updated()
+                elif ev_type == "group_dissolved":
+                    gid = payload.get("group_id")
+                    mids = payload.get("member_ids")
+                    if isinstance(gid, str) and isinstance(mids, list):
+                        await messaging.notify_group_updated(
+                            gid,
+                            [int(x) for x in mids if isinstance(x, int)],
+                        )
+        except Exception:
+            import logging
+
+            logging.getLogger("uvicorn").exception("config watch loop error")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    task = asyncio.create_task(_cleanup_loop())
+    clear_online_presence()
+    cleanup_task = asyncio.create_task(_cleanup_loop())
+    watch_task = asyncio.create_task(_config_watch_loop())
     yield
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    cleanup_task.cancel()
+    watch_task.cancel()
+    for t in (cleanup_task, watch_task):
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="E2EE Chat Server", lifespan=lifespan)
@@ -146,6 +226,90 @@ def login(req: LoginRequest) -> LoginResponse:
 @app.get("/api/me")
 def me(user: dict = Depends(get_current_user)) -> dict:
     return {"username": user["username"]}
+
+
+# ---------- 服务器人员列表与在线状态（两项开关独立控制） ----------
+
+class PresenceQueryRequest(BaseModel):
+    usernames: list[str]
+
+
+@app.get("/api/server-config")
+def server_config(user: dict = Depends(get_current_user)) -> dict:
+    """返回服务器管理员配置的功能开关（是否显示成员列表、是否显示在线状态）。"""
+    return get_server_features()
+
+
+@app.get("/api/users")
+def list_server_users(user: dict = Depends(get_current_user)) -> dict:
+    """获取服务器内人员列表；仅当管理员开启 show_users 时可用，online 字段受 show_online 独立控制。"""
+    with get_conn() as conn:
+        features = get_server_features(conn)
+        if not features["show_users"]:
+            raise HTTPException(
+                status_code=403,
+                detail="服务器管理员已关闭成员列表显示",
+            )
+        rows = conn.execute(
+            "SELECT id, username FROM users ORDER BY username COLLATE NOCASE"
+        ).fetchall()
+
+    show_online = features["show_online"]
+    users = [
+        {
+            "username": r["username"],
+            "online": messaging.manager.is_online(r["id"]) if show_online else None,
+        }
+        for r in rows
+    ]
+    return {
+        "show_users": True,
+        "show_online": show_online,
+        "users": users,
+    }
+
+
+@app.post("/api/users/presence")
+def query_users_presence(
+    req: PresenceQueryRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    """查询已知联系人的在线状态（受 show_online 独立控制，即使关闭 show_users 也可查询已知会话联系人）。"""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_name in req.usernames:
+        if not isinstance(raw_name, str):
+            continue
+        name = raw_name.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+        if len(cleaned) >= 200:
+            break
+
+    messaging.manager.set_watched(user["user_id"], cleaned)
+
+    with get_conn() as conn:
+        features = get_server_features(conn)
+        if not features["show_online"]:
+            return {"show_online": False, "presence": {}}
+        if not cleaned:
+            return {"show_online": True, "presence": {}}
+        placeholders = ",".join("?" for _ in cleaned)
+        rows = conn.execute(
+            f"SELECT id, username FROM users WHERE username IN ({placeholders})",
+            tuple(cleaned),
+        ).fetchall()
+
+    online_names = {
+        r["username"] for r in rows if messaging.manager.is_online(r["id"])
+    }
+    # 对离线用户与不存在用户名统一返回 False，避免关闭 show_users 时通过在线查询枚举离线账号
+    return {
+        "show_online": True,
+        "presence": {name: (name in online_names) for name in cleaned},
+    }
 
 
 @app.post("/api/logout")

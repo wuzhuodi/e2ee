@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../api.dart';
 import '../chat_client.dart';
 import '../crypto.dart';
 import '../error_utils.dart';
@@ -563,101 +564,214 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  Widget _buildPresenceDot(BuildContext context, bool online, {double size = 8}) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: online ? Colors.green : cs.outline,
+        shape: BoxShape.circle,
+      ),
+    );
+  }
+
   Future<void> _showGroupInfo() async {
-    final group = widget.client.groupOf(widget.peer);
-    if (group == null) return;
+    final initialGroup = widget.client.groupOf(widget.peer);
+    if (initialGroup == null) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.group),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '${group.name}（${group.members.length} 人）',
-                      style: Theme.of(ctx).textTheme.titleMedium,
-                    ),
-                  ),
-                  TextButton.icon(
-                    onPressed: () async {
-                      Navigator.pop(ctx);
-                      await _inviteMember(group.id);
-                    },
-                    icon: const Icon(Icons.person_add_outlined, size: 18),
-                    label: const Text('邀请'),
-                  ),
-                ],
+      builder: (ctx) => ListenableBuilder(
+        listenable: widget.client,
+        builder: (ctx, _) {
+          final cs = Theme.of(ctx).colorScheme;
+          final group = widget.client.groupOf(widget.peer) ?? initialGroup;
+          final showOnline =
+              widget.client.canShowOnlineStatus && widget.client.connected;
+          final onlineCount = showOnline
+              ? group.members
+                  .where((m) => widget.client.isPeerOnline(m) == true)
+                  .length
+              : 0;
+          final titleText = showOnline
+              ? '${group.name}（${group.members.length} 人，$onlineCount 人在线）'
+              : '${group.name}（${group.members.length} 人）';
+
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(ctx).size.height * 0.72,
               ),
-              const Divider(),
-              ...group.members.map(
-                (m) => ListTile(
-                  dense: true,
-                  leading: const Icon(Icons.person_outline),
-                  title: Text(m == widget.client.username ? '$m（我）' : m),
-                  trailing: m == widget.client.username
-                      ? null
-                      : IconButton(
-                          icon: const Icon(Icons.verified_user_outlined, size: 20),
-                          tooltip: '查看安全码',
-                          onPressed: () {
-                            Navigator.pop(ctx);
-                            _showSafetyNumber(m);
-                          },
-                        ),
-                ),
-              ),
-              const Divider(),
-              SizedBox(
-                width: double.infinity,
-                child: TextButton.icon(
-                  style: TextButton.styleFrom(foregroundColor: Colors.red),
-                  icon: const Icon(Icons.exit_to_app),
-                  label: const Text('退出群聊'),
-                  onPressed: () async {
-                    Navigator.pop(ctx);
-                    try {
-                      await widget.client.leaveGroup(group.id);
-                      if (mounted) Navigator.pop(context);
-                    } catch (e) {
-                      debugPrint('退出群聊失败: $e');
-                      if (!mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            friendlyErrorMessage(e, fallback: '退出群聊失败，请检查网络后重试'),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.group),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            titleText,
+                            style: Theme.of(ctx).textTheme.titleMedium,
                           ),
                         ),
-                      );
-                    }
-                  },
+                        TextButton.icon(
+                          onPressed: () async {
+                            Navigator.pop(ctx);
+                            await _inviteMember(group.id);
+                          },
+                          icon: const Icon(Icons.person_add_outlined, size: 18),
+                          label: const Text('邀请'),
+                        ),
+                      ],
+                    ),
+                    const Divider(),
+                    Flexible(
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: group.members.map((m) {
+                          final isMe = m == widget.client.username;
+                          final memberOnline = widget.client.isPeerOnline(m);
+                          return ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.person_outline),
+                            title: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    isMe ? '$m（我）' : m,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                if (memberOnline != null) ...[
+                                  const SizedBox(width: 8),
+                                  _buildPresenceDot(ctx, memberOnline, size: 8),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    memberOnline ? '在线' : '离线',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: memberOnline
+                                          ? Colors.green
+                                          : cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            trailing: isMe
+                                ? null
+                                : IconButton(
+                                    icon: const Icon(
+                                      Icons.verified_user_outlined,
+                                      size: 20,
+                                    ),
+                                    tooltip: '查看安全码',
+                                    onPressed: () {
+                                      Navigator.pop(ctx);
+                                      _showSafetyNumber(m);
+                                    },
+                                  ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                    const Divider(),
+                    SizedBox(
+                      width: double.infinity,
+                      child: TextButton.icon(
+                        style:
+                            TextButton.styleFrom(foregroundColor: Colors.red),
+                        icon: const Icon(Icons.exit_to_app),
+                        label: const Text('退出群聊'),
+                        onPressed: () async {
+                          Navigator.pop(ctx);
+                          try {
+                            await widget.client.leaveGroup(group.id);
+                            if (mounted) Navigator.pop(context);
+                          } catch (e) {
+                            debugPrint('退出群聊失败: $e');
+                            if (!mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  friendlyErrorMessage(
+                                    e,
+                                    fallback: '退出群聊失败，请检查网络后重试',
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-        ),
+            ),
+          );
+        },
       ),
     );
   }
 
   Future<void> _inviteMember(String groupId) async {
     final ctrl = TextEditingController();
+    final existingMembers =
+        widget.client.groupOf(widget.peer)?.members.toSet() ?? const <String>{};
+    final candidates = widget.client.canShowServerUsers
+        ? widget.client.serverUsers
+            .where((u) => !existingMembers.contains(u.username))
+            .toList()
+        : const <ServerUser>[];
+
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('邀请新成员'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '对方用户名'),
-          onSubmitted: (_) => Navigator.pop(ctx, ctrl.text.trim()),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: ctrl,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: '对方用户名',
+                  border: OutlineInputBorder(),
+                ),
+                onSubmitted: (_) => Navigator.pop(ctx, ctrl.text.trim()),
+              ),
+              if (candidates.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  '从服务器成员选择：',
+                  style: Theme.of(ctx).textTheme.labelMedium,
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: candidates.map((u) {
+                    final online = widget.client.isPeerOnline(u.username);
+                    return ActionChip(
+                      avatar: online == null
+                          ? null
+                          : _buildPresenceDot(ctx, online, size: 8),
+                      label: Text(u.username),
+                      onPressed: () => Navigator.pop(ctx, u.username),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -1039,6 +1153,14 @@ class _ChatPageState extends State<ChatPage> {
         final hasPendingKey =
             !_isGroup && widget.client.pendingSafetyNumber(widget.peer) != null;
         final connected = widget.client.connected;
+        final showOnline = widget.client.canShowOnlineStatus && connected;
+        final peerOnline =
+            _isGroup ? null : widget.client.isPeerOnline(widget.peer);
+        final groupOnlineCount = (_isGroup && group != null && showOnline)
+            ? group.members
+                .where((m) => widget.client.isPeerOnline(m) == true)
+                .length
+            : null;
         final msgs = widget.client.messagesOf(widget.peer);
         final hasMore = widget.client.hasMoreHistory(widget.peer);
         final totalCount = msgs.length + (hasMore ? 1 : 0);
@@ -1051,8 +1173,25 @@ class _ChatPageState extends State<ChatPage> {
                 Text(title),
                 if (_isGroup && group != null)
                   Text(
-                    '${group.members.length} 位成员 · 端到端加密',
+                    groupOnlineCount != null
+                        ? '${group.members.length} 位成员（$groupOnlineCount 人在线） · 端到端加密'
+                        : '${group.members.length} 位成员 · 端到端加密',
                     style: Theme.of(context).textTheme.bodySmall,
+                  )
+                else if (!_isGroup && peerOnline != null)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildPresenceDot(context, peerOnline, size: 7),
+                      const SizedBox(width: 5),
+                      Flexible(
+                        child: Text(
+                          '${peerOnline ? "在线" : "离线"} · 端到端加密',
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
                   ),
               ],
             ),

@@ -1,0 +1,577 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart';
+
+import 'error_utils.dart';
+import 'models.dart';
+import 'profile_store.dart';
+import 'remote_agent_script.dart';
+
+typedef HostKeyVerifyCallback = Future<bool> Function(HostKeyPromptInfo info);
+
+/// 管理 SSH 长连接、主机指纹校验（TOFU）、远程 Python 管理脚本调用、服务日志与 SFTP 在线备份下载。
+class SshAdminController extends ChangeNotifier {
+  SshAdminController({ProfileStore? profileStore})
+      : _profileStore = profileStore ?? ProfileStore();
+
+  final ProfileStore _profileStore;
+
+  List<ServerProfile> _profiles = const [];
+  ServerProfile? _activeProfile;
+  SSHClient? _ssh;
+  DashboardSnapshot? _snapshot;
+  String _serviceLogs = '';
+  bool _connecting = false;
+  bool _busy = false;
+  bool _loadingLogs = false;
+  String? _statusMessage;
+  Timer? _autoRefreshTimer;
+  bool _autoRefreshEnabled = true;
+
+  List<ServerProfile> get profiles => List.unmodifiable(_profiles);
+  ServerProfile? get activeProfile => _activeProfile;
+  DashboardSnapshot? get snapshot => _snapshot;
+  String get serviceLogs => _serviceLogs;
+  bool get isConnected => _ssh != null && !(_ssh!.isClosed);
+  bool get isConnecting => _connecting;
+  bool get isBusy => _busy;
+  bool get isLoadingLogs => _loadingLogs;
+  String? get statusMessage => _statusMessage;
+  bool get autoRefreshEnabled => _autoRefreshEnabled;
+
+  Future<void> init() async {
+    _profiles = await _profileStore.loadProfiles();
+    notifyListeners();
+  }
+
+  Future<String?> loadLastProfileId() => _profileStore.loadLastProfileId();
+
+  Future<String?> readRememberedSecret(String profileId) =>
+      _profileStore.readRememberedSecret(profileId);
+
+  Future<void> upsertProfile(ServerProfile profile, {String? secret}) async {
+    final next = List<ServerProfile>.of(_profiles);
+    final idx = next.indexWhere((p) => p.id == profile.id);
+    if (idx >= 0) {
+      next[idx] = profile;
+    } else {
+      next.insert(0, profile);
+    }
+    _profiles = next;
+    await _profileStore.saveProfiles(next);
+    await _profileStore.saveLastProfileId(profile.id);
+    if (profile.rememberSecret && secret != null && secret.isNotEmpty) {
+      await _profileStore.writeRememberedSecret(profile.id, secret);
+    } else if (!profile.rememberSecret) {
+      await _profileStore.deleteRememberedSecret(profile.id);
+    }
+    if (_activeProfile?.id == profile.id) {
+      _activeProfile = profile;
+    }
+    notifyListeners();
+  }
+
+  Future<void> deleteProfile(String profileId) async {
+    _profiles = _profiles.where((p) => p.id != profileId).toList();
+    await _profileStore.saveProfiles(_profiles);
+    await _profileStore.deleteRememberedSecret(profileId);
+    notifyListeners();
+  }
+
+  void setAutoRefresh(bool enabled) {
+    _autoRefreshEnabled = enabled;
+    _configureAutoRefreshTimer();
+    notifyListeners();
+  }
+
+  void _configureAutoRefreshTimer() {
+    _autoRefreshTimer?.cancel();
+    if (!_autoRefreshEnabled || !isConnected) return;
+    _autoRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (isConnected && !_busy && !_connecting) {
+        unawaited(refreshSnapshot(silent: true));
+      }
+    });
+  }
+
+  static String _formatFingerprint(Uint8List bytes) {
+    // 若传入原始公钥字节较长则取 SHA-256，若已是 16/32 字节摘要则直接格式化十六进制指纹
+    final digestBytes =
+        (bytes.length == 16 || bytes.length == 32) ? bytes : sha256.convert(bytes).bytes;
+    return digestBytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join(':');
+  }
+
+  static void _validateSafeUnixToken(String value, String fieldLabel) {
+    if (!RegExp(r'^[A-Za-z0-9_./-]+$').hasMatch(value)) {
+      throw AdminOperationException('$fieldLabel 包含不支持的特殊字符');
+    }
+  }
+
+  /// 建立 SSH 连接并拉取首帧服务器全量状态快照。
+  Future<void> connect({
+    required ServerProfile profile,
+    required String secret,
+    required HostKeyVerifyCallback onVerifyHostKey,
+  }) async {
+    if (_connecting) return;
+    _validateSafeUnixToken(profile.appDir, '服务端部署目录');
+    _validateSafeUnixToken(profile.serviceName, 'systemd 服务名');
+
+    await disconnect();
+    _connecting = true;
+    _statusMessage = null;
+    notifyListeners();
+
+    SSHSocket? socket;
+    SSHClient? client;
+    try {
+      List<SSHKeyPair>? identities;
+      if (profile.authMode == SshAuthMode.privateKey) {
+        if (profile.privateKeyPath.isEmpty) {
+          throw const AdminOperationException('请选择本地 SSH 私钥文件');
+        }
+        final keyFile = File(profile.privateKeyPath);
+        if (!await keyFile.exists()) {
+          throw const AdminOperationException('指定的 SSH 私钥文件不存在');
+        }
+        final pem = await keyFile.readAsString();
+        identities = SSHKeyPair.fromPem(
+          pem,
+          secret.isEmpty ? null : secret,
+        );
+      } else if (secret.isEmpty) {
+        throw const AdminOperationException('请输入 SSH 登录密码');
+      }
+
+      final knownHosts = await _profileStore.loadKnownHosts();
+      final savedEntry = knownHosts[profile.hostPortKey];
+      String? savedFingerprint;
+      if (savedEntry != null && savedEntry.contains('|')) {
+        savedFingerprint = savedEntry.split('|').last;
+      }
+
+      socket = await SSHSocket.connect(
+        profile.host,
+        profile.port,
+        timeout: const Duration(seconds: 12),
+      );
+
+      String? acceptedType;
+      String? acceptedFp;
+
+      client = SSHClient(
+        socket,
+        username: profile.username,
+        identities: identities,
+        onPasswordRequest:
+            profile.authMode == SshAuthMode.password ? () => secret : null,
+        onVerifyHostKey: (type, fingerprintBytes) async {
+          final fp = _formatFingerprint(fingerprintBytes);
+          if (savedFingerprint != null && savedFingerprint == fp) {
+            return true;
+          }
+          final approved = await onVerifyHostKey(
+            HostKeyPromptInfo(
+              host: profile.host,
+              port: profile.port,
+              keyType: type,
+              fingerprint: fp,
+              previousFingerprint: savedFingerprint,
+            ),
+          );
+          if (approved) {
+            acceptedType = type;
+            acceptedFp = fp;
+          }
+          return approved;
+        },
+      );
+
+      await client.authenticated.timeout(const Duration(seconds: 20));
+      if (acceptedType != null && acceptedFp != null) {
+        await _profileStore.trustHostKey(
+          hostPortKey: profile.hostPortKey,
+          keyType: acceptedType!,
+          fingerprint: acceptedFp!,
+        );
+      }
+
+      _ssh = client;
+      _activeProfile = profile;
+      await upsertProfile(profile, secret: secret);
+
+      // 监听底层连接意外断开
+      unawaited(
+        client.done.then((_) {
+          if (identical(_ssh, client)) {
+            _ssh = null;
+            _autoRefreshTimer?.cancel();
+            _statusMessage = 'SSH 连接已断开';
+            notifyListeners();
+          }
+        }).catchError((_) {}),
+      );
+
+      await refreshSnapshot();
+      await fetchServiceLogs(lines: 120);
+      _configureAutoRefreshTimer();
+    } catch (e) {
+      client?.close();
+      socket?.destroy();
+      _ssh = null;
+      _activeProfile = null;
+      _snapshot = null;
+      rethrow;
+    } finally {
+      _connecting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> disconnect() async {
+    _autoRefreshTimer?.cancel();
+    final current = _ssh;
+    _ssh = null;
+    _activeProfile = null;
+    _snapshot = null;
+    _serviceLogs = '';
+    _statusMessage = null;
+    if (current != null) {
+      try {
+        current.close();
+      } catch (_) {}
+    }
+    notifyListeners();
+  }
+
+  Future<({int? exitCode, String stdout, String stderr})> _execRaw(
+    String command, {
+    Uint8List? stdinBytes,
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    final client = _ssh;
+    if (client == null || client.isClosed) {
+      throw const AdminOperationException('当前未连接到服务器，请先建立 SSH 连接');
+    }
+    final session = await client.execute(command).timeout(timeout);
+    final stdoutFuture = utf8.decoder.bind(session.stdout).join();
+    final stderrFuture = utf8.decoder.bind(session.stderr).join();
+    if (stdinBytes != null) {
+      session.stdin.add(stdinBytes);
+    }
+    await session.stdin.close();
+    await session.done.timeout(timeout);
+    final out = await stdoutFuture;
+    final err = await stderrFuture;
+    return (exitCode: session.exitCode, stdout: out, stderr: err);
+  }
+
+  /// 调用远程 Python 管理脚本并返回解析后的 `data` 字段。
+  ///
+  /// 注意：当 `asServiceOwner == true`（默认）且以 `root` 登录时，自动切换为 `/opt/chat/data`
+  /// 的属主（如 `chat`）执行 SQLite 读写，确保 WAL/SHM 文件权限绝不被 `root` 污染；
+  /// 当执行在线备份到 `/tmp` 并需由当前 SSH 用户通过 SFTP 下载时，传 `asServiceOwner: false`（仅只读打开源库）。
+  Future<Map<String, dynamic>> _invokeAgent(
+    String action, {
+    Map<String, dynamic> extra = const {},
+    bool asServiceOwner = true,
+  }) async {
+    final profile = _activeProfile;
+    if (profile == null) {
+      throw const AdminOperationException('尚未选择服务器配置');
+    }
+    final appDir = profile.appDir;
+    final reqPayload = <String, dynamic>{
+      'action': action,
+      'app_dir': appDir,
+      'service_name': profile.serviceName,
+      ...extra,
+    };
+    final b64Req = base64Encode(utf8.encode(jsonEncode(reqPayload)));
+
+    final shellCmd = asServiceOwner
+        ? "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
+            "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"未找到服务端 Python 虚拟环境，请确认部署路径是否正确\"}'; exit 0; fi; "
+            "OWNER=''; "
+            "if [ \"\$(id -u)\" = '0' ]; then "
+            "  if [ -d \"\$APP_DIR/data\" ]; then OWNER=\"\$(stat -c '%U' \"\$APP_DIR/data\" 2>/dev/null || true)\"; fi; "
+            "  if [ -z \"\$OWNER\" ] && id -u chat >/dev/null 2>&1; then OWNER='chat'; fi; "
+            "fi; "
+            "if [ -n \"\$OWNER\" ] && [ \"\$OWNER\" != 'root' ]; then "
+            "  if command -v runuser >/dev/null 2>&1; then exec runuser -u \"\$OWNER\" -- \"\$PY\" - '$b64Req'; "
+            "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" - \"\$1\"' \"\$PY\" '$b64Req'; fi; "
+            "else exec \"\$PY\" - '$b64Req'; fi"
+        : "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
+            "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"未找到服务端 Python 虚拟环境，请确认部署路径是否正确\"}'; exit 0; fi; "
+            "exec \"\$PY\" - '$b64Req'";
+
+    final res = await _execRaw(
+      shellCmd,
+      stdinBytes: Uint8List.fromList(utf8.encode(kRemotePythonAgent)),
+    );
+
+    final trimmed = res.stdout.trim();
+    if (trimmed.isEmpty) {
+      final errDetail = res.stderr.trim();
+      throw AdminOperationException(
+        errDetail.isNotEmpty
+            ? '远程执行失败：$errDetail'
+            : '远程服务器未返回结果（退出码 ${res.exitCode}）',
+      );
+    }
+
+    Map<String, dynamic> parsed;
+    try {
+      parsed = jsonDecode(trimmed) as Map<String, dynamic>;
+    } catch (_) {
+      throw const AdminOperationException('远程管理脚本返回格式异常');
+    }
+    if (parsed['ok'] != true) {
+      throw AdminOperationException(
+        parsed['error']?.toString() ?? '服务端拒绝了该管理请求',
+      );
+    }
+    return (parsed['data'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  Future<void> refreshSnapshot({bool silent = false}) async {
+    if (!isConnected) return;
+    if (!silent) {
+      _busy = true;
+      notifyListeners();
+    }
+    try {
+      final data = await _invokeAgent('snapshot');
+      _snapshot = DashboardSnapshot.fromJson(data);
+    } catch (e) {
+      if (!silent) rethrow;
+      debugPrint('后台自动刷新失败: $e');
+    } finally {
+      if (!silent) {
+        _busy = false;
+      }
+      notifyListeners();
+    }
+  }
+
+  Future<T> _runMutation<T>(Future<T> Function() fn) async {
+    _busy = true;
+    notifyListeners();
+    try {
+      return await fn();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> createUser(String username, String password) async {
+    await _runMutation(() async {
+      final data = await _invokeAgent(
+        'create_user',
+        extra: {'username': username.trim(), 'password': password},
+      );
+      _snapshot = DashboardSnapshot.fromJson(data);
+    });
+  }
+
+  Future<void> resetUserPassword(
+    String username,
+    String newPassword, {
+    bool revokeSessions = true,
+  }) async {
+    await _runMutation(() async {
+      final data = await _invokeAgent(
+        'reset_password',
+        extra: {
+          'username': username,
+          'password': newPassword,
+          'revoke_sessions': revokeSessions,
+        },
+      );
+      _snapshot = DashboardSnapshot.fromJson(data);
+    });
+  }
+
+  Future<void> kickUser(String username, {bool revokeTokens = true}) async {
+    await _runMutation(() async {
+      final data = await _invokeAgent(
+        'kick_user',
+        extra: {'username': username, 'revoke_tokens': revokeTokens},
+      );
+      _snapshot = DashboardSnapshot.fromJson(data);
+    });
+  }
+
+  Future<void> deleteUser(String username) async {
+    await _runMutation(() async {
+      final data = await _invokeAgent(
+        'delete_user',
+        extra: {'username': username},
+      );
+      _snapshot = DashboardSnapshot.fromJson(data);
+    });
+  }
+
+  Future<void> updateServerFeatures({
+    bool? showUsers,
+    bool? showOnline,
+  }) async {
+    await _runMutation(() async {
+      final data = await _invokeAgent(
+        'set_features',
+        extra: {
+          'show_users': ?showUsers,
+          'show_online': ?showOnline,
+        },
+      );
+      _snapshot = DashboardSnapshot.fromJson(data);
+    });
+  }
+
+  Future<void> dissolveGroup(String groupId) async {
+    await _runMutation(() async {
+      final data = await _invokeAgent(
+        'dissolve_group',
+        extra: {'group_id': groupId},
+      );
+      _snapshot = DashboardSnapshot.fromJson(data);
+    });
+  }
+
+  Future<Map<String, dynamic>> cleanupStorage({
+    bool clearAllPending = false,
+    bool clearAllAttachments = false,
+  }) async {
+    return _runMutation(() async {
+      final data = await _invokeAgent(
+        'cleanup_storage',
+        extra: {
+          'clear_all_pending': clearAllPending,
+          'clear_all_attachments': clearAllAttachments,
+        },
+      );
+      _snapshot = DashboardSnapshot.fromJson(data);
+      return (data['cleanup_summary'] as Map<String, dynamic>?) ?? const {};
+    });
+  }
+
+  /// 控制 systemd 服务（restart / start / stop）。
+  Future<void> controlService(String action, {String? unitOverride}) async {
+    final profile = _activeProfile;
+    if (profile == null) return;
+    if (!const {'restart', 'start', 'stop'}.contains(action)) {
+      throw const AdminOperationException('不支持的服务控制动作');
+    }
+    final unit = unitOverride ?? profile.serviceName;
+    _validateSafeUnixToken(unit, '服务名称');
+
+    await _runMutation(() async {
+      final cmd =
+          'if [ "\$(id -u)" = "0" ]; then systemctl $action $unit; '
+          'else sudo -n systemctl $action $unit; fi';
+      final res = await _execRaw(cmd, timeout: const Duration(seconds: 30));
+      if ((res.exitCode ?? 0) != 0) {
+        final detail = res.stderr.trim();
+        if (detail.contains('a password is required')) {
+          throw const AdminOperationException(
+            '当前 SSH 账号无免密 sudo 权限，请使用 root 账号或配置免密 systemctl 权限',
+          );
+        }
+        throw AdminOperationException(
+          '服务操作失败${detail.isNotEmpty ? "：$detail" : ""}',
+        );
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      final data = await _invokeAgent('snapshot');
+      _snapshot = DashboardSnapshot.fromJson(data);
+      await fetchServiceLogs(lines: 120);
+    });
+  }
+
+  /// 拉取 systemd 服务最近运行日志。
+  Future<void> fetchServiceLogs({int lines = 120}) async {
+    final profile = _activeProfile;
+    if (profile == null || !isConnected) return;
+    final unit = profile.serviceName;
+    _validateSafeUnixToken(unit, '服务名称');
+    _loadingLogs = true;
+    notifyListeners();
+    try {
+      final count = lines.clamp(20, 1000);
+      final cmd =
+          'if [ "\$(id -u)" = "0" ]; then journalctl -u $unit -n $count --no-pager -o short-iso; '
+          'else sudo -n journalctl -u $unit -n $count --no-pager -o short-iso 2>/dev/null || '
+          'journalctl -u $unit -n $count --no-pager -o short-iso; fi';
+      final res = await _execRaw(cmd, timeout: const Duration(seconds: 20));
+      final out = res.stdout.trim();
+      _serviceLogs = out.isNotEmpty
+          ? out
+          : (res.stderr.trim().isNotEmpty
+              ? '无法读取日志：${res.stderr.trim()}'
+              : '（暂无服务日志输出）');
+    } finally {
+      _loadingLogs = false;
+      notifyListeners();
+    }
+  }
+
+  /// 在线安全备份 SQLite 数据库并通过 SFTP 流式下载到本地路径，完成后自动清理远程临时文件。
+  Future<int> downloadDatabaseBackup(String localSavePath) async {
+    final client = _ssh;
+    if (client == null || client.isClosed) {
+      throw const AdminOperationException('当前未连接到服务器');
+    }
+    return _runMutation(() async {
+      final prep = await _invokeAgent('prepare_backup', asServiceOwner: true);
+      final remotePath = prep['remote_path'] as String?;
+      if (remotePath == null || !remotePath.contains('/.backups/chat_backup_')) {
+        throw const AdminOperationException('生成远程数据库快照失败');
+      }
+      var downloadedBytes = 0;
+      try {
+        final sftp = await client.sftp();
+        try {
+          final remoteFile = await sftp.open(
+            remotePath,
+            mode: SftpFileOpenMode.read,
+          );
+          try {
+            final sink = File(localSavePath).openWrite();
+            try {
+              await for (final chunk in remoteFile.read()) {
+                sink.add(chunk);
+                downloadedBytes += chunk.length;
+              }
+              await sink.flush();
+            } finally {
+              await sink.close();
+            }
+          } finally {
+            await remoteFile.close();
+          }
+        } finally {
+          sftp.close();
+        }
+      } finally {
+        try {
+          await _execRaw("rm -f '$remotePath'");
+        } catch (_) {}
+      }
+      return downloadedBytes;
+    });
+  }
+
+  @override
+  void dispose() {
+    _autoRefreshTimer?.cancel();
+    _ssh?.close();
+    super.dispose();
+  }
+}

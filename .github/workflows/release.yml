@@ -32,7 +32,7 @@ jobs:
               --title "E2EE Chat ${GITHUB_REF_NAME}" \
               --repo "${{ github.repository }}" \
               --draft \
-              --notes "三平台构建产物（Android APK / iOS 未签名 IPA / Windows zip）"
+              --notes "构建产物（Android APK / iOS 未签名 IPA / Windows 聊天客户端 zip / Windows 远程服务器管理端 zip）"
           fi
 
   android:
@@ -127,14 +127,26 @@ jobs:
           $atl = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "atlstr.h" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($atl) { Write-Host "ATL found: $($atl.FullName)" } else { Write-Error "atlstr.h not found" }
 
-      - name: pub get
+      - name: pub get (e2ee_app)
         run: flutter pub get
 
-      - name: Build Windows
+      - name: Build Windows (e2ee_app)
         run: flutter build windows --release
 
-      - name: Package zip
+      - name: Package zip (e2ee_app)
         run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "e2ee_app-windows.zip"
+
+      - name: pub get (e2ee_admin)
+        working-directory: e2ee_admin
+        run: flutter pub get
+
+      - name: Build Windows (e2ee_admin)
+        working-directory: e2ee_admin
+        run: flutter build windows --release
+
+      - name: Package zip (e2ee_admin)
+        working-directory: e2ee_admin
+        run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "e2ee_admin-windows.zip"
 
       - name: Publish to Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -143,14 +155,20 @@ jobs:
         run: |
           gh release view "${env:GITHUB_REF_NAME}" --repo "${{ github.repository }}" *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create "${env:GITHUB_REF_NAME}" --title "E2EE Chat ${env:GITHUB_REF_NAME}" --repo "${{ github.repository }}" --draft --notes "三平台构建产物"
+            gh release create "${env:GITHUB_REF_NAME}" --title "E2EE Chat ${env:GITHUB_REF_NAME}" --repo "${{ github.repository }}" --draft --notes "三平台构建产物与 Windows 管理端"
           }
-          gh release upload "${env:GITHUB_REF_NAME}" e2ee_app-windows.zip --repo "${{ github.repository }}" --clobber
+          gh release upload "${env:GITHUB_REF_NAME}" e2ee_app-windows.zip ..\e2ee_admin\e2ee_admin-windows.zip --repo "${{ github.repository }}" --clobber
 
       - uses: actions/upload-artifact@v7
         with:
           name: windows-zip
           path: e2ee_app/e2ee_app-windows.zip
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-admin-zip
+          path: e2ee_admin/e2ee_admin-windows.zip
           retention-days: 14
 
   ios:

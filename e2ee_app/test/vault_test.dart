@@ -489,5 +489,88 @@ void main() {
       expect(sB3.dbSubkeyHex, bDbHex);
       sB3.lock();
     });
+
+    test(
+        'ServerFeatures and ChatClient handle independent showUsers/showOnline toggles and lock hygiene',
+        () async {
+      final fBoth = ServerFeatures.fromJson({
+        'show_users': true,
+        'show_online': false,
+      });
+      expect(fBoth.showUsers, isTrue);
+      expect(fBoth.showOnline, isFalse);
+
+      final uNoOnline = ServerUser.fromJson({'username': 'wu', 'online': null});
+      expect(uNoOnline.username, 'wu');
+      expect(uNoOnline.online, isNull);
+
+      final client = ChatClient('https://chat.example.com', 'wu');
+      addTearDown(client.dispose);
+
+      // 未连接时在线状态一律返回 null
+      expect(client.isPeerOnline('shao'), isNull);
+      expect(client.serverConfigLoaded, isFalse);
+
+      // auth_ok 开启双开关
+      client.debugInjectWsFrame(jsonEncode({
+        'type': 'auth_ok',
+        'show_users': true,
+        'show_online': true,
+      }));
+      expect(client.connected, isTrue);
+      expect(client.serverConfigLoaded, isTrue);
+      expect(client.canShowServerUsers, isTrue);
+      expect(client.canShowOnlineStatus, isTrue);
+      expect(client.isPeerOnline('wu'), isTrue);
+
+      // 实时上下线事件推送
+      client.debugInjectWsFrame(jsonEncode({
+        'type': 'presence',
+        'username': 'shao',
+        'online': true,
+      }));
+      expect(client.isPeerOnline('shao'), isTrue);
+
+      client.debugInjectWsFrame(jsonEncode({
+        'type': 'presence',
+        'username': 'shao',
+        'online': false,
+      }));
+      expect(client.isPeerOnline('shao'), isFalse);
+
+      // 管理员单独关闭 show_online（保留 show_users）：立即隐藏所有在线状态
+      client.debugInjectWsFrame(jsonEncode({
+        'type': 'server_config',
+        'show_users': true,
+        'show_online': false,
+      }));
+      expect(client.canShowServerUsers, isTrue);
+      expect(client.canShowOnlineStatus, isFalse);
+      expect(client.isPeerOnline('shao'), isNull);
+      expect(client.isPeerOnline('wu'), isNull);
+
+      // 管理员切换为仅开启 show_online（关闭 show_users）
+      client.debugInjectWsFrame(jsonEncode({
+        'type': 'server_config',
+        'show_users': false,
+        'show_online': true,
+      }));
+      expect(client.canShowServerUsers, isFalse);
+      expect(client.canShowOnlineStatus, isTrue);
+      expect(client.serverUsers, isEmpty);
+
+      client.debugInjectWsFrame(jsonEncode({
+        'type': 'presence',
+        'username': 'shao',
+        'online': true,
+      }));
+      expect(client.isPeerOnline('shao'), isTrue);
+
+      // 锁屏后必须立即清空内存中的在线状态记录
+      await client.lock();
+      expect(client.isLocked, isTrue);
+      expect(client.serverUsers, isEmpty);
+      expect(client.isPeerOnline('shao'), isNull);
+    });
   });
 }

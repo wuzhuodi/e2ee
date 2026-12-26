@@ -166,6 +166,10 @@ class ChatClient extends ChangeNotifier {
   final List<String> _contacts = [];
   final Map<String, GroupInfo> _groups = {};
   final Set<String> _leftGroupIds = {};
+  ServerFeatures _serverFeatures = const ServerFeatures();
+  bool _serverConfigLoaded = false;
+  final List<ServerUser> _serverUsers = [];
+  final Map<String, bool> _peerOnline = {};
   final Map<String, Uint8List> _attachmentCache = {};
   final Map<String, DateTime> _lastKeyChecked = {};
   final Map<String, Completer<void>> _pendingSends = {};
@@ -192,7 +196,23 @@ class ChatClient extends ChangeNotifier {
   bool get isLocked => _isLocked;
   VaultPrefs get prefs => _prefs;
   String? get error => _error;
+  ServerFeatures get serverFeatures => _serverFeatures;
+  bool get serverConfigLoaded => _serverConfigLoaded;
+  bool get canShowServerUsers => _serverFeatures.showUsers;
+  bool get canShowOnlineStatus => _serverFeatures.showOnline;
+  List<ServerUser> get serverUsers => List.unmodifiable(_serverUsers);
   List<String> get contacts => List.unmodifiable(_contacts);
+
+  /// 返回指定用户的实时在线状态；当未连接服务器、管理员关闭「显示在线状态」或未知时返回 null。
+  bool? isPeerOnline(String peer) {
+    if (!_connected ||
+        !_serverFeatures.showOnline ||
+        isGroupConversation(peer)) {
+      return null;
+    }
+    if (peer == username) return true;
+    return _peerOnline[peer];
+  }
   List<Message> messagesOf(String peer) => _conversations[peer] ?? const [];
   bool hasMoreHistory(String peer) => _hasMoreHistory[peer] ?? false;
 
@@ -390,9 +410,17 @@ class ChatClient extends ChangeNotifier {
       }
     } else {
       await _syncKeys();
-      unawaited(refreshGroups().catchError((Object e) {
-        debugPrint('初始化刷新群组失败: $e');
-      }));
+      unawaited(
+        refreshGroups()
+            .catchError((Object e) {
+              debugPrint('初始化刷新群组失败: $e');
+            })
+            .whenComplete(() {
+              unawaited(refreshServerDirectory().catchError((Object e) {
+                debugPrint('初始化刷新服务器成员/在线状态失败: $e');
+              }));
+            }),
+      );
       if (!_connected || _channel == null) {
         await _connectWs();
       }
@@ -416,6 +444,7 @@ class ChatClient extends ChangeNotifier {
     try {
       await _syncKeys();
       await refreshGroups();
+      await refreshServerDirectory();
     } on ApiException catch (e) {
       if (e.isUnauthorized) {
         await clearSavedSession();
@@ -455,6 +484,8 @@ class ChatClient extends ChangeNotifier {
       _connected = false;
       _reconnecting = false;
       _lockedPendingMessages.clear();
+      _serverFeatures = const ServerFeatures();
+      _serverConfigLoaded = false;
 
       final sub = _wsSub;
       _wsSub = null;
@@ -490,6 +521,8 @@ class ChatClient extends ChangeNotifier {
     _unreadCounts.clear();
     _contacts.clear();
     _groups.clear();
+    _serverUsers.clear();
+    _peerOnline.clear();
     _pendingIdentityChange.clear();
     _pendingIdentityBundles.clear();
     _loadedPeers.clear();
@@ -793,6 +826,7 @@ class ChatClient extends ChangeNotifier {
     _resumeProbeTimer?.cancel();
     _connected = false;
     _channel = null;
+    _peerOnline.clear();
     for (final c in _pendingSends.values) {
       if (!c.isCompleted) {
         c.completeError(Exception('连接已断开，请重试'));
@@ -860,6 +894,12 @@ class ChatClient extends ChangeNotifier {
       _reconnectAttempt = 0;
       _error = null;
       _startHeartbeat();
+      if (msg.containsKey('show_users') || msg.containsKey('show_online')) {
+        _applyServerFeatures(
+          ServerFeatures.fromJson(msg),
+          triggerRefresh: false,
+        );
+      }
       final waiter = _authOkCompleter;
       _authOkCompleter = null;
       if (waiter != null && !waiter.isCompleted) {
@@ -869,11 +909,50 @@ class ChatClient extends ChangeNotifier {
         unawaited(_syncKeys().catchError((Object e) {
           debugPrint('重连后同步公钥失败: $e');
         }));
-        unawaited(refreshGroups().catchError((Object e) {
-          debugPrint('重连后刷新群组失败: $e');
-        }));
+        unawaited(
+          refreshGroups()
+              .catchError((Object e) {
+                debugPrint('重连后刷新群组失败: $e');
+              })
+              .whenComplete(() {
+                unawaited(refreshServerDirectory().catchError((Object e) {
+                  debugPrint('重连后刷新服务器成员/在线状态失败: $e');
+                }));
+              }),
+        );
       }
       notifyListeners();
+      return;
+    }
+    if (type == 'presence') {
+      if (!_serverFeatures.showOnline || _isLocked) return;
+      final targetUser = msg['username'];
+      final online = msg['online'];
+      if (targetUser is String && targetUser.isNotEmpty && online is bool) {
+        _peerOnline[targetUser] = online;
+        final idx = _serverUsers.indexWhere((u) => u.username == targetUser);
+        if (idx >= 0) {
+          _serverUsers[idx] = _serverUsers[idx].copyWith(online: online);
+        } else if (_serverFeatures.showUsers) {
+          unawaited(refreshServerDirectory().catchError((_) {}));
+        }
+        notifyListeners();
+      }
+      return;
+    }
+    if (type == 'server_config') {
+      _applyServerFeatures(
+        ServerFeatures.fromJson(msg),
+        triggerRefresh: !_isLocked,
+      );
+      return;
+    }
+    if (type == 'users_updated') {
+      if (!_isLocked && _serverFeatures.showUsers) {
+        unawaited(refreshServerDirectory().catchError((Object e) {
+          debugPrint('收到成员变更通知后刷新失败: $e');
+        }));
+      }
       return;
     }
     if (type == 'pong') {
@@ -1157,6 +1236,152 @@ class ChatClient extends ChangeNotifier {
       await _purgeGroupLocally(gid);
     }
     notifyListeners();
+    if (!_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
+  }
+
+  void _applyServerFeatures(
+    ServerFeatures next, {
+    required bool triggerRefresh,
+  }) {
+    final prev = _serverFeatures;
+    _serverConfigLoaded = true;
+    _serverFeatures = next;
+    if (!next.showUsers) {
+      _serverUsers.clear();
+    }
+    if (!next.showOnline) {
+      _peerOnline.clear();
+      for (var i = 0; i < _serverUsers.length; i++) {
+        _serverUsers[i] = _serverUsers[i].copyWith(clearOnline: true);
+      }
+    }
+    notifyListeners();
+
+    if (!triggerRefresh || _isLocked) return;
+    if (next.showUsers &&
+        (!prev.showUsers ||
+            _serverUsers.isEmpty ||
+            (next.showOnline && !prev.showOnline))) {
+      unawaited(refreshServerDirectory().catchError((Object e) {
+        debugPrint('刷新服务器成员列表失败: $e');
+      }));
+    } else if (!next.showUsers &&
+        next.showOnline &&
+        (!prev.showOnline || prev.showUsers)) {
+      unawaited(syncKnownPeersPresence().catchError((Object e) {
+        debugPrint('同步联系人在线状态失败: $e');
+      }));
+    }
+  }
+
+  List<String> _collectKnownPeers() {
+    final set = <String>{};
+    for (final c in _contacts) {
+      if (!isGroupConversation(c) && c.trim().isNotEmpty && c != username) {
+        set.add(c.trim());
+      }
+    }
+    for (final g in _groups.values) {
+      for (final m in g.members) {
+        if (m.trim().isNotEmpty && m != username) {
+          set.add(m.trim());
+        }
+      }
+    }
+    return set.toList();
+  }
+
+  /// 当关闭服务器成员列表但开启在线状态时，仅向服务器订阅并查询本地已知联系人/群成员的在线状态。
+  Future<void> syncKnownPeersPresence() async {
+    if (_disposed || _isLocked || _api == null) return;
+    final peers = _collectKnownPeers();
+    if (_connected && _channel != null) {
+      try {
+        _channel!.sink.add(
+          jsonEncode({'type': 'watch_presence', 'usernames': peers}),
+        );
+      } catch (_) {}
+    }
+    if (!_serverFeatures.showOnline) {
+      if (_peerOnline.isNotEmpty) {
+        _peerOnline.clear();
+        notifyListeners();
+      }
+      return;
+    }
+    if (peers.isEmpty) {
+      if (_peerOnline.isNotEmpty) {
+        _peerOnline.clear();
+        notifyListeners();
+      }
+      return;
+    }
+    final res = await _api!.fetchPresence(peers);
+    if (_disposed || _isLocked) return;
+    if (!res.showOnline) {
+      _applyServerFeatures(
+        ServerFeatures(
+          showUsers: _serverFeatures.showUsers,
+          showOnline: false,
+        ),
+        triggerRefresh: false,
+      );
+      return;
+    }
+    _peerOnline
+      ..clear()
+      ..addAll(res.presence);
+    notifyListeners();
+  }
+
+  /// 同步服务器功能开关，并按开关拉取服务器成员列表或已知联系人在线状态。
+  Future<void> refreshServerDirectory() async {
+    if (_disposed || _api == null) return;
+    final config = await _api!.getServerConfig();
+    if (_disposed) return;
+    _applyServerFeatures(config, triggerRefresh: false);
+    if (_isLocked) return;
+
+    if (config.showUsers) {
+      try {
+        final result = await _api!.fetchServerUsers();
+        if (_disposed || _isLocked) return;
+        _applyServerFeatures(result.features, triggerRefresh: false);
+        _serverUsers
+          ..clear()
+          ..addAll(result.users);
+        _peerOnline.clear();
+        if (result.features.showOnline) {
+          for (final u in result.users) {
+            if (u.online != null) {
+              _peerOnline[u.username] = u.online!;
+            }
+          }
+        }
+        notifyListeners();
+      } on ApiException catch (e) {
+        if (e.statusCode == 403) {
+          _applyServerFeatures(
+            ServerFeatures(
+              showUsers: false,
+              showOnline: _serverFeatures.showOnline,
+            ),
+            triggerRefresh: false,
+          );
+          if (_serverFeatures.showOnline) {
+            await syncKnownPeersPresence();
+          }
+          return;
+        }
+        rethrow;
+      }
+    } else if (config.showOnline) {
+      await syncKnownPeersPresence();
+    }
   }
 
   /// 创建新群组。
@@ -1166,6 +1391,11 @@ class ChatClient extends ChangeNotifier {
     _groups[g.id] = g;
     _bumpContact(g.conversationId);
     notifyListeners();
+    if (!_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
     return g;
   }
 
@@ -1174,6 +1404,11 @@ class ChatClient extends ChangeNotifier {
     final g = await _api!.addGroupMember(groupId, memberUsername);
     _groups[g.id] = g;
     notifyListeners();
+    if (!_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
     return g;
   }
 
@@ -1499,12 +1734,32 @@ class ChatClient extends ChangeNotifier {
     if (!_contacts.contains(name)) {
       _contacts.insert(0, name);
       notifyListeners();
+      if (!isGroupConversation(name) &&
+          !_isLocked &&
+          _serverFeatures.showOnline &&
+          !_serverFeatures.showUsers) {
+        unawaited(syncKnownPeersPresence().catchError((_) {}));
+      }
     }
   }
 
   void _bumpContact(String peer) {
+    final isNew = !_contacts.contains(peer);
     _contacts.remove(peer);
     _contacts.insert(0, peer);
+    if (isNew &&
+        !isGroupConversation(peer) &&
+        !_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
+  }
+
+  /// 仅供单元测试注入模拟的 WebSocket JSON 帧。
+  @visibleForTesting
+  void debugInjectWsFrame(String rawJson) {
+    _handleIncoming(rawJson);
   }
 
   /// 与 [peer] 的安全码（60 位数字），需已建立会话（有对方身份钥）。

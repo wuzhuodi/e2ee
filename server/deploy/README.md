@@ -112,6 +112,43 @@ https://你的域名
 
 （注意：现在走 HTTPS，`ws://` 会自动推导成 `wss://`，因为客户端代码里是 `base.replaceFirst('http','ws')`。）
 
+## 账号与功能开关管理
+
+### 方式一：使用 Windows 远程服务器管理端（推荐）
+
+直接运行 `e2ee_admin.exe`（Release 产物 `e2ee_admin-windows.zip`），填写服务器 IP、SSH 端口与账号（密码或私钥）即可图形化管理：
+- **账号管理**：查看全部用户及实时在线状态、创建账号（支持随机强密码生成）、重置密码、强制踢下线、彻底删除账号。
+- **功能开关设置**：分开控制「显示服务器内人员」与「显示在线状态」两项开关，修改后约 2 秒自动推送给在线客户端。
+- **群聊与存储**：查看/强制解散群聊、统计数据库与加密附件体积、一键清理过期缓存。
+- **服务运维**：查看系统资源与 `chat` / `nginx` 服务状态、重启服务、查看 `journalctl` 日志、一键在线备份并下载 `chat.db`。
+
+### 方式二：服务器命令行 `manage.py`
+
+管理员也可在服务器上通过 `manage.py` 执行管理操作（修改开关、踢人或删号无需重启 `chat` 服务即可在约 2 秒内自动生效）：
+
+```bash
+cd /opt/chat
+
+# 1. 账号管理：创建、查看、改密、踢下线、删除
+sudo -u chat venv/bin/python manage.py create_user bob
+sudo -u chat venv/bin/python manage.py list_users
+sudo -u chat venv/bin/python manage.py reset_password bob
+sudo -u chat venv/bin/python manage.py kick_user bob
+sudo -u chat venv/bin/python manage.py delete_user bob
+
+# 2. 查看或分开设置两项功能开关
+sudo -u chat venv/bin/python manage.py config
+sudo -u chat venv/bin/python manage.py config --show-users on|off
+sudo -u chat venv/bin/python manage.py config --show-online on|off
+
+# 3. 群聊、存储统计、清理与在线备份
+sudo -u chat venv/bin/python manage.py list_groups
+sudo -u chat venv/bin/python manage.py dissolve_group <群组ID>
+sudo -u chat venv/bin/python manage.py storage
+sudo -u chat venv/bin/python manage.py cleanup
+sudo -u chat venv/bin/python manage.py backup /tmp/chat-$(date +%F).db
+```
+
 ## 每日备份（只需备份数据库文件）
 
 ```bash

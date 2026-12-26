@@ -35,6 +35,11 @@ e2ee_app/windows/flutter/generated_plugin_registrant.cc
 e2ee_app/windows/flutter/generated_plugin_registrant.h
 e2ee_app/windows/flutter/generated_plugins.cmake
 e2ee_app/windows/flutter/ephemeral/
+e2ee_admin/windows/flutter/generated_plugin_registrant.cc
+e2ee_admin/windows/flutter/generated_plugin_registrant.h
+e2ee_admin/windows/flutter/generated_plugins.cmake
+e2ee_admin/windows/flutter/ephemeral/
+.vs/
 # 打包产物（放 Release，不进仓库）
 *.zip
 *.apk

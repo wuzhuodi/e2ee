@@ -95,6 +95,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               title: const Text('创建群聊'),
               onTap: () => Navigator.pop(ctx, 'group'),
             ),
+            if (widget.client.canShowServerUsers)
+              ListTile(
+                leading: const Icon(Icons.people_outline),
+                title: const Text('查看服务器成员'),
+                onTap: () => Navigator.pop(ctx, 'members'),
+              ),
           ],
         ),
       ),
@@ -104,7 +110,246 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await _newChat();
     } else if (choice == 'group') {
       await _newGroup();
+    } else if (choice == 'members') {
+      await _showServerMembers();
     }
+  }
+
+  Widget _buildPresenceDot(
+    BuildContext context,
+    bool online, {
+    double size = 10,
+    bool withBorder = false,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final color = online ? Colors.green : cs.outline;
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: color,
+        shape: BoxShape.circle,
+        border: withBorder ? Border.all(color: cs.surface, width: 2) : null,
+      ),
+    );
+  }
+
+  Widget _buildAvatarWithPresence(
+    BuildContext context, {
+    required IconData icon,
+    required bool? online,
+  }) {
+    final avatar = CircleAvatar(child: Icon(icon));
+    if (online == null) return avatar;
+    final label = online ? '在线' : '离线';
+    return Semantics(
+      label: label,
+      child: Tooltip(
+        message: label,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            avatar,
+            Positioned(
+              right: -1,
+              bottom: -1,
+              child: _buildPresenceDot(
+                context,
+                online,
+                size: 13,
+                withBorder: true,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showServerMembers() async {
+    if (widget.client.connected) {
+      widget.client.refreshServerDirectory().catchError((Object e) {
+        debugPrint('刷新服务器成员列表失败: $e');
+      });
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => ListenableBuilder(
+        listenable: widget.client,
+        builder: (ctx, _) {
+          final cs = Theme.of(ctx).colorScheme;
+          if (!widget.client.canShowServerUsers) {
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.visibility_off_outlined,
+                        size: 40, color: cs.outline),
+                    const SizedBox(height: 12),
+                    const Text('服务器管理员已关闭成员列表显示'),
+                    const SizedBox(height: 12),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('关闭'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          final showOnline =
+              widget.client.canShowOnlineStatus && widget.client.connected;
+          final users = List<ServerUser>.of(widget.client.serverUsers);
+          users.sort((a, b) {
+            if (showOnline) {
+              final aOn = widget.client.isPeerOnline(a.username) == true;
+              final bOn = widget.client.isPeerOnline(b.username) == true;
+              if (aOn != bOn) return aOn ? -1 : 1;
+            }
+            return a.username
+                .toLowerCase()
+                .compareTo(b.username.toLowerCase());
+          });
+          final onlineCount = showOnline
+              ? users
+                  .where(
+                    (u) => widget.client.isPeerOnline(u.username) == true,
+                  )
+                  .length
+              : 0;
+          final headerTitle = showOnline
+              ? '服务器成员（$onlineCount/${users.length} 在线）'
+              : '服务器成员（共 ${users.length} 人）';
+
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(ctx).size.height * 0.72,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.people_outline),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            headerTitle,
+                            style: Theme.of(ctx).textTheme.titleMedium,
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.refresh, size: 20),
+                          tooltip: '刷新成员列表',
+                          onPressed: !widget.client.connected
+                              ? null
+                              : () async {
+                                  try {
+                                    await widget.client
+                                        .refreshServerDirectory();
+                                  } catch (e) {
+                                    if (!ctx.mounted) return;
+                                    ScaffoldMessenger.of(ctx).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          friendlyErrorMessage(
+                                            e,
+                                            fallback: '刷新成员列表失败',
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                },
+                        ),
+                      ],
+                    ),
+                    const Divider(),
+                    if (users.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 24),
+                        child: Center(
+                          child: Text(
+                            widget.client.connected
+                                ? '正在加载成员列表…'
+                                : '当前未连接服务器，连接后可查看成员列表',
+                            style: TextStyle(color: cs.onSurfaceVariant),
+                          ),
+                        ),
+                      )
+                    else
+                      Flexible(
+                        child: ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: users.length,
+                          itemBuilder: (ctx, i) {
+                            final u = users[i];
+                            final isMe = u.username == widget.client.username;
+                            final online =
+                                widget.client.isPeerOnline(u.username);
+                            return ListTile(
+                              leading: _buildAvatarWithPresence(
+                                ctx,
+                                icon: Icons.person_outline,
+                                online: online,
+                              ),
+                              title: Text(
+                                isMe ? '${u.username}（我）' : u.username,
+                              ),
+                              subtitle: online == null
+                                  ? null
+                                  : Text(
+                                      online ? '在线' : '离线',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: online
+                                            ? Colors.green
+                                            : cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                              trailing: isMe
+                                  ? null
+                                  : const Icon(
+                                      Icons.chat_bubble_outline,
+                                      size: 18,
+                                    ),
+                              onTap: isMe
+                                  ? null
+                                  : () {
+                                      Navigator.pop(ctx);
+                                      widget.client.addContact(u.username);
+                                      widget.client
+                                          .markConversationRead(u.username);
+                                      Navigator.push(
+                                        context,
+                                        MaterialPageRoute(
+                                          builder: (_) => ChatPage(
+                                            client: widget.client,
+                                            peer: u.username,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _newChat() async {
@@ -124,29 +369,59 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             Navigator.pop(ctx, v);
           }
 
+          final candidates = widget.client.canShowServerUsers
+              ? widget.client.serverUsers
+                  .where((u) => u.username != widget.client.username)
+                  .toList()
+              : const <ServerUser>[];
+
           return AlertDialog(
             title: const Text('新聊天'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  controller: ctrl,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: '对方用户名',
-                    border: OutlineInputBorder(),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: ctrl,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      labelText: '对方用户名',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => submit(),
                   ),
-                  onSubmitted: (_) => submit(),
-                ),
-                if (inlineError != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    inlineError!,
-                    style: TextStyle(color: cs.error, fontSize: 13),
-                  ),
+                  if (candidates.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '从服务器成员选择：',
+                      style: Theme.of(ctx).textTheme.labelMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: candidates.map((u) {
+                        final online = widget.client.isPeerOnline(u.username);
+                        return ActionChip(
+                          avatar: online == null
+                              ? null
+                              : _buildPresenceDot(ctx, online, size: 8),
+                          label: Text(u.username),
+                          onPressed: () => Navigator.pop(ctx, u.username),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      inlineError!,
+                      style: TextStyle(color: cs.error, fontSize: 13),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
             actions: [
               TextButton(
@@ -216,6 +491,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             }
           }
 
+          final candidates = widget.client.canShowServerUsers
+              ? widget.client.serverUsers
+                  .where((u) => u.username != widget.client.username)
+                  .toList()
+              : const <ServerUser>[];
+          final selectedMembers = membersCtrl.text
+              .split(RegExp(r'[,，\s]+'))
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .toSet();
+
           return AlertDialog(
             title: const Text('创建加密群聊'),
             content: SingleChildScrollView(
@@ -242,8 +528,49 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       hintText: '例如：2, 3（自动包含自己）',
                       border: OutlineInputBorder(),
                     ),
+                    onChanged: (_) => setDialogState(() {}),
                     onSubmitted: (_) => submit(),
                   ),
+                  if (candidates.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      '点选服务器成员：',
+                      style: Theme.of(ctx).textTheme.labelMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: candidates.map((u) {
+                        final isSelected = selectedMembers.contains(u.username);
+                        final online = widget.client.isPeerOnline(u.username);
+                        return FilterChip(
+                          selected: isSelected,
+                          avatar: online == null
+                              ? null
+                              : _buildPresenceDot(ctx, online, size: 8),
+                          label: Text(u.username),
+                          onSelected: submitting
+                              ? null
+                              : (sel) {
+                                  final next = Set<String>.of(selectedMembers);
+                                  if (sel) {
+                                    next.add(u.username);
+                                  } else {
+                                    next.remove(u.username);
+                                  }
+                                  setDialogState(() {
+                                    membersCtrl.text = next.join(', ');
+                                    membersCtrl.selection =
+                                        TextSelection.collapsed(
+                                      offset: membersCtrl.text.length,
+                                    );
+                                  });
+                                },
+                        );
+                      }).toList(),
+                    ),
+                  ],
                   if (inlineError != null) ...[
                     const SizedBox(height: 8),
                     Text(
@@ -418,6 +745,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ],
             ),
             actions: [
+              if (widget.client.canShowServerUsers)
+                IconButton(
+                  icon: const Icon(Icons.people_outline),
+                  tooltip: '服务器成员',
+                  onPressed: _showServerMembers,
+                ),
               IconButton(
                 icon: const Icon(Icons.lock_outline),
                 tooltip: '立即锁定',
@@ -425,12 +758,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
               IconButton(
                 icon: const Icon(Icons.refresh),
-                tooltip: connected ? '刷新群组' : '重新连接',
+                tooltip: connected
+                    ? (widget.client.canShowServerUsers ? '刷新群组与成员' : '刷新群组')
+                    : '重新连接',
                 onPressed: () {
                   if (!connected) {
                     widget.client.reconnectNow();
                   } else {
                     widget.client.refreshGroups();
+                    widget.client.refreshServerDirectory();
                   }
                 },
               ),
@@ -486,7 +822,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
               Expanded(
                 child: contacts.isEmpty
-                    ? const Center(child: Text('暂无会话，点右下角 + 开始单聊或群聊'))
+                    ? Center(
+                        child: Text(
+                          widget.client.canShowServerUsers
+                              ? '暂无会话，可点击右上角成员图标或右下角 + 开始聊天'
+                              : '暂无会话，点右下角 + 开始单聊或群聊',
+                        ),
+                      )
                     : ListView.builder(
                         itemCount: contacts.length,
                         itemBuilder: (context, i) {
@@ -500,9 +842,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           final unread = widget.client.unreadCountOf(peer);
                           final hasKeyWarn = !isGroup &&
                               widget.client.pendingSafetyNumber(peer) != null;
+                          final peerOnline = isGroup
+                              ? null
+                              : widget.client.isPeerOnline(peer);
                           return ListTile(
-                            leading: CircleAvatar(
-                              child: Icon(isGroup ? Icons.group : Icons.person),
+                            leading: _buildAvatarWithPresence(
+                              context,
+                              icon: isGroup ? Icons.group : Icons.person,
+                              online: peerOnline,
                             ),
                             title: Row(
                               children: [
