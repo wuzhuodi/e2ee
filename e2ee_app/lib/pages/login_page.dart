@@ -102,6 +102,7 @@ class _LoginPageState extends State<LoginPage> {
       MaterialPageRoute(
         builder: (_) => UnlockPage(
           username: sessionInfo.username,
+          serverBase: sessionInfo.base,
           storageId:
               accountStorageId(sessionInfo.base, sessionInfo.username),
           onBeforeResetLocalData: () =>

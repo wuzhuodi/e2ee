@@ -687,6 +687,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (widget.client.isLocked) {
           return UnlockPage(
             username: widget.client.username,
+            serverBase: widget.client.base,
             storageId: widget.client.storageId,
             onUnlocked: (_, session) =>
                 widget.client.unlockWithSession(session),

@@ -105,6 +105,7 @@ class AccountStorageMigrator {
       await moveRaw('bio_wrapped_dek_$username', 'bio_wrapped_dek_$storageId');
       await _storage.delete(key: 'bio_wrap_secret_$username');
       await moveRaw('vault_prefs_$username', 'vault_prefs_$storageId');
+      await moveRaw('onboarding_done_$username', 'onboarding_done_$storageId');
       await moveRaw('db_key_$username', 'db_key_$storageId');
 
       if (hasLegacyDbFile) {

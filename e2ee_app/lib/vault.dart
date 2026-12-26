@@ -411,6 +411,7 @@ class VaultManager {
   String _legacyBioWrapSecretKey(String user) => 'bio_wrap_secret_$user';
   String _bioKeyAlias(String user) => 'e2ee_bio_dek_$user';
   String _prefsKey(String user) => 'vault_prefs_$user';
+  String _onboardingDoneKey(String user) => 'onboarding_done_$user';
   String _legacyUserDbKey(String user) => 'db_key_$user';
   static const String _legacyGlobalDbKey = 'db_key';
 
@@ -473,6 +474,16 @@ class VaultManager {
 
   Future<void> savePrefs(String username, VaultPrefs prefs) async {
     await _store.write(_prefsKey(username), jsonEncode(prefs.toJson()));
+  }
+
+  /// 该账号（服务器 + 用户名）在本客户端是否已完成首次登录欢迎引导。
+  Future<bool> isOnboardingCompleted(String username) async {
+    return (await _store.read(_onboardingDoneKey(username))) == 'true';
+  }
+
+  /// 标记该账号在本客户端已完成首次登录欢迎引导。
+  Future<void> markOnboardingCompleted(String username) async {
+    await _store.write(_onboardingDoneKey(username), 'true');
   }
 
   /// 首次创建保险库：生成随机 32 字节 DEK，用主密码派生 KEK 包裹并持久化 vault_meta_$username。
@@ -791,6 +802,7 @@ class VaultManager {
     await _store.delete(_bioWrappedKey(username));
     await _store.delete(_legacyBioWrapSecretKey(username));
     await _store.delete(_prefsKey(username));
+    await _store.delete(_onboardingDoneKey(username));
     await _store.delete(_legacyUserDbKey(username));
     await _store.delete(_legacyGlobalDbKey);
   }

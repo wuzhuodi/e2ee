@@ -8,6 +8,7 @@ import '../db.dart';
 import '../error_utils.dart';
 import '../stores.dart';
 import '../vault.dart';
+import 'welcome_wizard.dart';
 
 /// 本地保险库创建、旧密钥迁移与解锁页面（支持主密码 / PIN 码 / 硬件绑定生物验证）。
 class UnlockPage extends StatefulWidget {
@@ -15,6 +16,7 @@ class UnlockPage extends StatefulWidget {
     super.key,
     required this.username,
     required this.onUnlocked,
+    this.serverBase,
     this.storageId,
     this.onSwitchAccount,
     this.onBeforeResetLocalData,
@@ -22,6 +24,9 @@ class UnlockPage extends StatefulWidget {
   });
 
   final String username;
+
+  /// 当前连接的服务器地址（用于在首次登录欢迎页展示）。
+  final String? serverBase;
 
   /// 本地存储命名空间（服务器 + 用户名），缺省时回退为用户名。
   final String? storageId;
@@ -37,7 +42,6 @@ class UnlockPage extends StatefulWidget {
 
 class _UnlockPageState extends State<UnlockPage> {
   final _passwordCtrl = TextEditingController();
-  final _confirmCtrl = TextEditingController();
   final _pinCtrl = TextEditingController();
 
   bool _initializing = true;
@@ -47,6 +51,11 @@ class _UnlockPageState extends State<UnlockPage> {
   bool _hasPin = false;
   bool _hasBiometric = false;
   bool _bioAvailable = false;
+  bool _hwBioAvailable = false;
+  VaultPrefs _loadedPrefs = const VaultPrefs();
+  VaultSession? _postUnlockSession;
+  String? _unlockedMasterPwd;
+  bool _postUnlockSessionHandedOff = false;
   UnlockMethod _activeMode = UnlockMethod.password;
   String? _error;
   bool _obscurePwd = true;
@@ -63,9 +72,11 @@ class _UnlockPageState extends State<UnlockPage> {
 
   @override
   void dispose() {
+    if (!_postUnlockSessionHandedOff) {
+      _postUnlockSession?.lock();
+    }
     _backoffTimer?.cancel();
     _passwordCtrl.dispose();
-    _confirmCtrl.dispose();
     _pinCtrl.dispose();
     super.dispose();
   }
@@ -106,7 +117,8 @@ class _UnlockPageState extends State<UnlockPage> {
     final hasLegacy = !hasVault && await vm.hasLegacyPlainKey(_sid);
     final hasPin = hasVault && await vm.hasPinUnlock(_sid);
     final hasBio = hasVault && await vm.hasBiometricUnlock(_sid);
-    final bioAvail = hasBio && await vm.isBiometricAvailable();
+    final hwBioAvail = await vm.isBiometricAvailable();
+    final bioAvail = hasBio && hwBioAvail;
     final prefs = await vm.loadPrefs(_sid);
 
     UnlockMethod mode = UnlockMethod.password;
@@ -127,6 +139,8 @@ class _UnlockPageState extends State<UnlockPage> {
       _hasPin = hasPin;
       _hasBiometric = hasBio && bioAvail;
       _bioAvailable = bioAvail;
+      _hwBioAvailable = hwBioAvail;
+      _loadedPrefs = prefs;
       _activeMode = mode;
       _initializing = false;
     });
@@ -139,61 +153,25 @@ class _UnlockPageState extends State<UnlockPage> {
     }
   }
 
-  Future<void> _setupVault() async {
-    if (_busy) return;
-    final pwd = _passwordCtrl.text;
-    final confirm = _confirmCtrl.text;
-    if (pwd.length < VaultManager.minMasterPasswordLength) {
-      setState(() =>
-          _error = '本地主密码长度至少 ${VaultManager.minMasterPasswordLength} 位');
+  Future<void> _completeOrEnterWelcome(
+    VaultSession session, {
+    String? masterPassword,
+  }) async {
+    final done = await VaultManager.instance.isOnboardingCompleted(_sid);
+    if (!mounted) {
+      session.lock();
       return;
     }
-    if (pwd != confirm) {
-      setState(() => _error = '两次输入的密码不一致');
+    if (done) {
+      await widget.onUnlocked(context, session);
       return;
     }
-
     setState(() {
-      _busy = true;
+      _postUnlockSession = session;
+      _unlockedMasterPwd = masterPassword;
+      _postUnlockSessionHandedOff = false;
       _error = null;
     });
-
-    VaultSession? session;
-    try {
-      final vm = VaultManager.instance;
-      if (_isLegacyMigration) {
-        final migrated = await vm.migrateLegacyKey(_sid, pwd);
-        session = migrated.session;
-        try {
-          await ChatDatabase.migrateLegacyDatabase(
-            _sid,
-            legacyKeyHex: migrated.legacyDbKeyHex,
-            newDbSubkey: session.dbSubkey,
-            newDbSubkeyHex: session.dbSubkeyHex,
-          );
-        } catch (_) {
-          await vm.rollbackUnfinishedMigration(_sid);
-          rethrow;
-        }
-        await vm.deleteLegacyPlainKeys(_sid);
-      } else {
-        session = await vm.createVault(_sid, pwd);
-      }
-      if (!mounted) {
-        session.lock();
-        return;
-      }
-      await widget.onUnlocked(context, session);
-    } catch (e) {
-      debugPrint('初始化本地保险库失败: $e');
-      session?.lock();
-      if (!mounted) return;
-      setState(
-        () => _error = friendlyErrorMessage(e, fallback: '创建本地加密保险库失败，请重试'),
-      );
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
   }
 
   Future<void> _unlockPassword() async {
@@ -214,7 +192,7 @@ class _UnlockPageState extends State<UnlockPage> {
         session.lock();
         return;
       }
-      await widget.onUnlocked(context, session);
+      await _completeOrEnterWelcome(session, masterPassword: pwd);
     } catch (e) {
       debugPrint('主密码解锁失败: $e');
       session?.lock();
@@ -246,7 +224,7 @@ class _UnlockPageState extends State<UnlockPage> {
         session.lock();
         return;
       }
-      await widget.onUnlocked(context, session);
+      await _completeOrEnterWelcome(session);
     } on VaultPinLockedException catch (e) {
       session?.lock();
       if (!mounted) return;
@@ -282,7 +260,7 @@ class _UnlockPageState extends State<UnlockPage> {
         session.lock();
         return;
       }
-      await widget.onUnlocked(context, session);
+      await _completeOrEnterWelcome(session);
     } catch (e) {
       debugPrint('生物验证解锁失败: $e');
       session?.lock();
@@ -310,6 +288,10 @@ class _UnlockPageState extends State<UnlockPage> {
       _error = null;
     });
     try {
+      if (!_postUnlockSessionHandedOff) {
+        _postUnlockSession?.lock();
+        _postUnlockSession = null;
+      }
       await cb(context);
     } catch (e) {
       debugPrint('切换账号失败: $e');
@@ -401,12 +383,15 @@ class _UnlockPageState extends State<UnlockPage> {
           debugPrint('重置前清理服务端会话失败: $e');
         }
       }
+      if (!_postUnlockSessionHandedOff) {
+        _postUnlockSession?.lock();
+        _postUnlockSession = null;
+      }
       SignalStoreKeyRing.clearKey();
       await ChatDatabase.deleteDatabaseFiles(_sid);
       await VaultManager.instance.wipeVault(_sid);
       await wipeUserKeys(_sid);
       _passwordCtrl.clear();
-      _confirmCtrl.clear();
       _pinCtrl.clear();
       await _loadState();
     } catch (e) {
@@ -428,14 +413,14 @@ class _UnlockPageState extends State<UnlockPage> {
       );
     }
 
+    final showWelcomeWizard = !_hasVault || _postUnlockSession != null;
+
     return Scaffold(
       appBar: AppBar(
         automaticallyImplyLeading: false,
         title: Text(
           widget.title ??
-              (!_hasVault
-                  ? (_isLegacyMigration ? '升级本地安全加密' : '设置本地解锁密码')
-                  : '解锁本地加密数据'),
+              (showWelcomeWizard ? '欢迎与初始化设置' : '解锁本地加密数据'),
         ),
         actions: [
           if (widget.onSwitchAccount != null)
@@ -448,90 +433,33 @@ class _UnlockPageState extends State<UnlockPage> {
       body: Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 400),
-            child: !_hasVault ? _buildSetupForm() : _buildUnlockForm(),
-          ),
+          child: showWelcomeWizard
+              ? WelcomeSetupWizard(
+                  key: ValueKey('welcome_${_sid}_${!_hasVault}'),
+                  username: widget.username,
+                  serverBase: widget.serverBase,
+                  storageId: _sid,
+                  needsVaultCreation: !_hasVault,
+                  isLegacyMigration: _isLegacyMigration,
+                  bioAvailable: _hwBioAvailable,
+                  hasExistingPin: _hasPin,
+                  hasExistingBiometric: _hasBiometric,
+                  initialPrefs: _loadedPrefs,
+                  existingSession: _postUnlockSession,
+                  knownMasterPassword: _unlockedMasterPwd,
+                  onCompleted: (session) async {
+                    if (_postUnlockSession != null) {
+                      _postUnlockSessionHandedOff = true;
+                    }
+                    await widget.onUnlocked(context, session);
+                  },
+                )
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 400),
+                  child: _buildUnlockForm(),
+                ),
         ),
       ),
-    );
-  }
-
-  Widget _buildSetupForm() {
-    final cs = Theme.of(context).colorScheme;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Icon(Icons.enhanced_encryption, size: 52, color: cs.primary),
-        const SizedBox(height: 12),
-        Text(
-          '账号：${widget.username}',
-          textAlign: TextAlign.center,
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        Text(
-          _isLegacyMigration
-              ? '检测到旧版未受密码保护的本地数据，请设置一个本地主密码。系统将使用 Argon2id 信封加密无缝迁移现有聊天记录与 Signal 密钥。'
-              : '请设置本地主密码以保护本机聊天记录与 Signal 私钥（建议使用 12 位以上密码；忘记主密码将无法解密本地历史）。',
-          style: Theme.of(context).textTheme.bodySmall,
-          textAlign: TextAlign.center,
-        ),
-        const SizedBox(height: 20),
-        TextField(
-          controller: _passwordCtrl,
-          obscureText: _obscurePwd,
-          textInputAction: TextInputAction.next,
-          decoration: InputDecoration(
-            labelText: '本地主密码（至少 8 位）',
-            border: const OutlineInputBorder(),
-            suffixIcon: IconButton(
-              tooltip: _obscurePwd ? '显示密码' : '隐藏密码',
-              icon: Icon(_obscurePwd ? Icons.visibility_off : Icons.visibility),
-              onPressed: () => setState(() => _obscurePwd = !_obscurePwd),
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _confirmCtrl,
-          obscureText: _obscurePwd,
-          textInputAction: TextInputAction.done,
-          decoration: InputDecoration(
-            labelText: '确认本地主密码',
-            border: const OutlineInputBorder(),
-            suffixIcon: IconButton(
-              tooltip: _obscurePwd ? '显示密码' : '隐藏密码',
-              icon: Icon(_obscurePwd ? Icons.visibility_off : Icons.visibility),
-              onPressed: () => setState(() => _obscurePwd = !_obscurePwd),
-            ),
-          ),
-          onSubmitted: (_) {
-            if (!_busy) _setupVault();
-          },
-        ),
-        const SizedBox(height: 16),
-        if (_error != null) ...[
-          Text(
-            _error!,
-            style: TextStyle(color: cs.error),
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 12),
-        ],
-        FilledButton(
-          onPressed: _busy ? null : _setupVault,
-          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-          child: _busy
-              ? const SizedBox(
-                  height: 20,
-                  width: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : Text(_isLegacyMigration ? '设置密码并迁移' : '创建本地加密保险库'),
-        ),
-      ],
     );
   }
 
