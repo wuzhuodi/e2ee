@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../update_checker.dart';
 import '../vault.dart';
 import '../window_prefs.dart';
 import 'login_page.dart';
@@ -29,6 +30,9 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _hasPin = false;
   bool _hasBio = false;
   bool _closeToTray = true;
+  bool _autoCheckUpdate = false;
+  bool _checkingUpdate = false;
+  String _updateStatusSubtitle = '仅检查 GitHub 最新正式版（Latest），排除草稿版本';
 
   /// 本地存储命名空间（服务器 + 用户名），用于所有保险库操作。
   String get _user => widget.client.storageId;
@@ -37,6 +41,9 @@ class _SettingsPageState extends State<SettingsPage> {
   void initState() {
     super.initState();
     _loadCapabilities();
+    UpdateChecker.readAutoCheckEnabled().then((v) {
+      if (mounted) setState(() => _autoCheckUpdate = v);
+    });
     if (WindowCloseBehavior.isSupported) {
       WindowCloseBehavior.readCloseToTray().then((v) {
         if (mounted) setState(() => _closeToTray = v);
@@ -710,11 +717,56 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     );
     if (!mounted) return;
+    final autoCheck = await UpdateChecker.readAutoCheckEnabled();
+    if (mounted && autoCheck != _autoCheckUpdate) {
+      setState(() => _autoCheckUpdate = autoCheck);
+    }
     if (WindowCloseBehavior.isSupported) {
       final v = await WindowCloseBehavior.readCloseToTray();
       if (mounted && v != _closeToTray) {
         setState(() => _closeToTray = v);
       }
+    }
+  }
+
+  Future<void> _toggleAutoCheckUpdate(bool enabled) async {
+    await UpdateChecker.setAutoCheckEnabled(enabled);
+    if (!mounted) return;
+    setState(() => _autoCheckUpdate = enabled);
+    _snack(enabled ? '已开启每次启动自动检查更新' : '已关闭启动自动检查更新');
+  }
+
+  Future<void> _manualCheckUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() {
+      _checkingUpdate = true;
+      _updateStatusSubtitle = '正在连接 GitHub 检查最新正式版…';
+    });
+    try {
+      final result = await UpdateChecker.checkLatestRelease();
+      if (!mounted) return;
+      if (result.hasUpdate && result.latestRelease != null) {
+        final latest = result.latestRelease!;
+        setState(() {
+          _checkingUpdate = false;
+          _updateStatusSubtitle = '发现新版本 v${latest.normalizedVersion}，点击查看详情';
+        });
+        await UpdateChecker.showUpdateDialog(context, latest);
+      } else {
+        setState(() {
+          _checkingUpdate = false;
+          _updateStatusSubtitle = '当前已是最新版本（v$kAppVersion）';
+        });
+        _snack('当前已是最新版本（v$kAppVersion）');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final msg = friendlyErrorMessage(e, fallback: '检查更新失败，请稍后重试');
+      setState(() {
+        _checkingUpdate = false;
+        _updateStatusSubtitle = msg;
+      });
+      _snack(msg);
     }
   }
 
@@ -1052,21 +1104,44 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _buildAboutSection() {
-    return const [
-      ListTile(
+    return [
+      _groupHeader('应用信息'),
+      const ListTile(
         leading: Icon(Icons.apps_outlined),
         title: Text('应用名称'),
         trailing: Text(kAppName),
       ),
-      ListTile(
+      const ListTile(
         leading: Icon(Icons.tag),
         title: Text('版本号'),
         trailing: Text('v$kAppVersion'),
       ),
-      ListTile(
+      const ListTile(
         leading: Icon(Icons.copyright_outlined),
         title: Text('版权所有'),
         trailing: Text('Wu Zhuodi'),
+      ),
+      _groupHeader('版本更新'),
+      SwitchListTile(
+        secondary: const Icon(Icons.autorenew_outlined),
+        title: const Text('每次启动应用自动检查更新'),
+        subtitle: const Text('每次打开应用时自动检查 GitHub 最新正式版，有新版本时弹窗提醒'),
+        value: _autoCheckUpdate,
+        onChanged: _toggleAutoCheckUpdate,
+      ),
+      ListTile(
+        enabled: !_checkingUpdate,
+        leading: const Icon(Icons.system_update_outlined),
+        title: const Text('检查更新'),
+        subtitle: Text(_updateStatusSubtitle),
+        trailing: _checkingUpdate
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.chevron_right),
+        onTap: _checkingUpdate ? null : _manualCheckUpdate,
       ),
     ];
   }

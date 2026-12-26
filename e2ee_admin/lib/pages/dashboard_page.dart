@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../error_utils.dart';
 import '../models.dart';
 import '../ssh_admin_controller.dart';
+import '../update_checker.dart';
 
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key, required this.controller});
@@ -1695,6 +1696,11 @@ class _DashboardPageState extends State<DashboardPage> {
                           selectedIcon: Icon(Icons.terminal),
                           label: Text('服务运维与日志'),
                         ),
+                        NavigationRailDestination(
+                          icon: Icon(Icons.info_outline),
+                          selectedIcon: Icon(Icons.info),
+                          label: Text('关于'),
+                        ),
                       ],
                     ),
                     const VerticalDivider(width: 1),
@@ -1703,7 +1709,8 @@ class _DashboardPageState extends State<DashboardPage> {
                         0 => _buildUsersTab(context, snap),
                         1 => _buildFeaturesTab(context, snap),
                         2 => _buildGroupsAndStorageTab(context, snap),
-                        _ => _buildOperationsTab(context, snap),
+                        3 => _buildOperationsTab(context, snap),
+                        _ => const AdminAboutTabView(),
                       },
                     ),
                   ],

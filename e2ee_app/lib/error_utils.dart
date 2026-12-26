@@ -8,6 +8,7 @@ import 'package:libsignal/libsignal.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'api.dart';
+import 'update_checker.dart';
 import 'vault.dart';
 
 /// 将底层异常映射为面向普通用户的清晰中文提示，绝不暴露英文堆栈、状态码外壳或技术名词。
@@ -15,6 +16,10 @@ String friendlyErrorMessage(
   Object error, {
   String fallback = '操作失败，请稍后重试',
 }) {
+  if (error is UpdateCheckException) {
+    return error.message;
+  }
+
   if (error is VaultRateLimitedException ||
       error is VaultWrongPasswordException ||
       error is VaultWrongPinException ||

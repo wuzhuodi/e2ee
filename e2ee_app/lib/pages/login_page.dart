@@ -7,6 +7,7 @@ import '../api.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../update_checker.dart';
 import 'home_page.dart';
 import 'unlock_page.dart';
 
@@ -82,6 +83,15 @@ class _LoginPageState extends State<LoginPage> {
       setState(() {
         _autoLogin = autoLoginPref;
         _restoring = false;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(
+          UpdateChecker.checkOnStartupIfNeeded(
+            context,
+            canShowDialog: () => mounted && !_loading,
+          ),
+        );
       });
     }
   }

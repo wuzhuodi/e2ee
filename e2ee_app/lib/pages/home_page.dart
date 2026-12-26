@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import '../api.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../update_checker.dart';
 import 'chat_page.dart';
 import 'login_page.dart';
 import 'settings_page.dart';
@@ -30,6 +32,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _wasLocked = widget.client.isLocked;
     WidgetsBinding.instance.addObserver(this);
     widget.client.addListener(_onClientChanged);
+    if (!widget.client.isLocked) {
+      _scheduleStartupUpdateCheck();
+    }
+  }
+
+  void _scheduleStartupUpdateCheck() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || widget.client.isLocked) return;
+      unawaited(
+        UpdateChecker.checkOnStartupIfNeeded(
+          context,
+          canShowDialog: () => mounted && !widget.client.isLocked,
+        ),
+      );
+    });
   }
 
   @override
@@ -50,6 +67,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (!mounted || !widget.client.isLocked) return;
         Navigator.of(context).popUntil((route) => route.isFirst);
       });
+    } else if (!nowLocked && _wasLocked && mounted) {
+      _scheduleStartupUpdateCheck();
     }
     _wasLocked = nowLocked;
   }

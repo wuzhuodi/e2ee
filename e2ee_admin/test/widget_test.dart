@@ -1,18 +1,40 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui' show Size;
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:e2ee_admin/app_info.dart';
 import 'package:e2ee_admin/error_utils.dart';
 import 'package:e2ee_admin/main.dart';
 import 'package:e2ee_admin/models.dart';
+import 'package:e2ee_admin/update_checker.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _FakeHttpClient extends http.BaseClient {
+  _FakeHttpClient(this._handler);
+
+  final Future<http.Response> Function(http.BaseRequest request) _handler;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final resp = await _handler(request);
+    return http.StreamedResponse(
+      Stream.value(resp.bodyBytes),
+      resp.statusCode,
+      headers: resp.headers,
+      request: request,
+    );
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    UpdateChecker.debugResetStartupCheck();
   });
 
   test('ServerProfile, HostKeyPromptInfo, and DashboardSnapshot parse cleanly',
@@ -135,7 +157,49 @@ void main() {
     );
   });
 
-  testWidgets('E2eeAdminApp renders SSH ConnectPage on launch',
+  test('UpdateChecker compares versions and filters out drafts/older releases',
+      () async {
+    expect(await UpdateChecker.readAutoCheckEnabled(), isFalse);
+    await UpdateChecker.setAutoCheckEnabled(true);
+    expect(await UpdateChecker.readAutoCheckEnabled(), isTrue);
+
+    expect(UpdateChecker.compareVersions('v1.1.0', kAdminAppVersion), 0);
+    expect(UpdateChecker.compareVersions('v1.2.0', kAdminAppVersion), 1);
+    expect(UpdateChecker.compareVersions('v1.0.2', kAdminAppVersion), -1);
+
+    final draftClient = _FakeHttpClient((_) async {
+      return http.Response.bytes(
+        utf8.encode(jsonEncode({
+          'tag_name': 'v2.0.0',
+          'draft': true,
+          'prerelease': false,
+        })),
+        200,
+      );
+    });
+    final draftRes =
+        await UpdateChecker.checkLatestRelease(httpClient: draftClient);
+    expect(draftRes.hasUpdate, isFalse);
+
+    final newerClient = _FakeHttpClient((_) async {
+      return http.Response.bytes(
+        utf8.encode(jsonEncode({
+          'tag_name': 'v1.2.0',
+          'draft': false,
+          'prerelease': false,
+          'body': '新增管理端功能',
+          'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v1.2.0',
+        })),
+        200,
+      );
+    });
+    final newerRes =
+        await UpdateChecker.checkLatestRelease(httpClient: newerClient);
+    expect(newerRes.hasUpdate, isTrue);
+    expect(newerRes.latestRelease?.normalizedVersion, '1.2.0');
+  });
+
+  testWidgets('E2eeAdminApp renders SSH ConnectPage and opens About dialog',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -148,5 +212,14 @@ void main() {
     expect(find.text('SSH 远程连接配置'), findsOneWidget);
     expect(find.text('新建服务器连接'), findsOneWidget);
     expect(find.text('连接服务器'), findsOneWidget);
+    expect(find.text('关于'), findsOneWidget);
+
+    await tester.tap(find.text('关于'));
+    await tester.pumpAndSettle();
+
+    expect(find.text(kAdminAppName), findsOneWidget);
+    expect(find.text('v$kAdminAppVersion'), findsOneWidget);
+    expect(find.text('每次启动应用自动检查更新'), findsOneWidget);
+    expect(find.text('检查更新'), findsOneWidget);
   });
 }

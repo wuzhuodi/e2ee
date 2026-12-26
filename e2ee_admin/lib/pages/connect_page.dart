@@ -4,9 +4,11 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../app_info.dart';
 import '../error_utils.dart';
 import '../models.dart';
 import '../ssh_admin_controller.dart';
+import '../update_checker.dart';
 
 class ConnectPage extends StatefulWidget {
   const ConnectPage({super.key, required this.controller});
@@ -276,15 +278,16 @@ class _ConnectPageState extends State<ConnectPage> {
           body: Row(
             children: [
               // 左侧已保存服务器列表
-              Container(
-                width: 280,
-                decoration: BoxDecoration(
-                  color: cs.surfaceContainerLow,
-                  border: Border(
-                    right: BorderSide(color: cs.outlineVariant),
+              Material(
+                color: cs.surfaceContainerLow,
+                child: Container(
+                  width: 280,
+                  decoration: BoxDecoration(
+                    border: Border(
+                      right: BorderSide(color: cs.outlineVariant),
+                    ),
                   ),
-                ),
-                child: Column(
+                  child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Padding(
@@ -375,8 +378,20 @@ class _ConnectPageState extends State<ConnectPage> {
                               },
                             ),
                     ),
+                    const Divider(height: 1),
+                    ListTile(
+                      dense: true,
+                      leading: const Icon(Icons.info_outline, size: 20),
+                      title: const Text('关于'),
+                      subtitle: const Text(
+                        'v$kAdminAppVersion · 检查更新',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      trailing: const Icon(Icons.chevron_right, size: 18),
+                      onTap: () => showAdminAboutDialog(context),
+                    ),
                     Padding(
-                      padding: const EdgeInsets.all(14),
+                      padding: const EdgeInsets.fromLTRB(14, 4, 14, 14),
                       child: Text(
                         '通过加密 SSH 通道直连管理，无需暴露公网后台端口',
                         style: TextStyle(
@@ -386,6 +401,7 @@ class _ConnectPageState extends State<ConnectPage> {
                       ),
                     ),
                   ],
+                ),
                 ),
               ),
 
