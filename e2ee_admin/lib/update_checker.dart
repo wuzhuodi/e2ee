@@ -82,6 +82,12 @@ class UpdateChecker {
   static Uri latestReleaseUri([String repo = kGitHubRepo]) =>
       Uri.parse('https://api.github.com/repos/$repo/releases/latest');
 
+  static Uri webLatestReleaseUri([String repo = kGitHubRepo]) =>
+      Uri.parse('https://github.com/$repo/releases/latest');
+
+  static Uri releasesAtomUri([String repo = kGitHubRepo]) =>
+      Uri.parse('https://github.com/$repo/releases.atom');
+
   static String fallbackReleasesUrl([String repo = kGitHubRepo]) =>
       'https://github.com/$repo/releases/latest';
 
@@ -164,7 +170,12 @@ class UpdateChecker {
         );
       }
       if (resp.statusCode == 403 || resp.statusCode == 429) {
-        throw const UpdateCheckException('检查更新过于频繁，请稍后再试');
+        return await _checkLatestViaWebFallback(
+          client: client,
+          currentVersion: currentVersion,
+          repo: repo,
+          timeout: timeout,
+        );
       }
       if (resp.statusCode >= 500) {
         throw const UpdateCheckException('GitHub 服务暂时不可用，请稍后再试');
@@ -238,6 +249,165 @@ class UpdateChecker {
         client.close();
       }
     }
+  }
+
+  static Future<UpdateCheckResult> _checkLatestViaWebFallback({
+    required http.Client client,
+    required String currentVersion,
+    required String repo,
+    required Duration timeout,
+  }) async {
+    final webResp = await client
+        .get(
+          webLatestReleaseUri(repo),
+          headers: {
+            'Accept': 'application/json',
+            'User-Agent': 'E2EE-Server-Admin/$currentVersion',
+          },
+        )
+        .timeout(timeout);
+
+    if (webResp.statusCode == 404) {
+      return UpdateCheckResult(
+        currentVersion: currentVersion,
+        hasUpdate: false,
+      );
+    }
+    if (webResp.statusCode == 429) {
+      throw const UpdateCheckException('检查更新过于频繁，请稍后再试');
+    }
+    if (webResp.statusCode != 200) {
+      throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
+    }
+
+    String tagName = '';
+    final bodyText =
+        utf8.decode(webResp.bodyBytes, allowMalformed: true).trim();
+    if (bodyText.startsWith('{')) {
+      try {
+        final j = jsonDecode(bodyText);
+        if (j is Map<String, dynamic>) {
+          if (j['draft'] == true || j['prerelease'] == true) {
+            return UpdateCheckResult(
+              currentVersion: currentVersion,
+              hasUpdate: false,
+            );
+          }
+          tagName = (j['tag_name'] as String? ?? '').trim();
+        }
+      } catch (_) {}
+    }
+
+    if (tagName.isEmpty) {
+      final finalPath = webResp.request?.url.path ?? '';
+      const marker = '/releases/tag/';
+      final idx = finalPath.indexOf(marker);
+      if (idx >= 0) {
+        final rest = finalPath.substring(idx + marker.length).split('/').first;
+        tagName = Uri.decodeComponent(rest).trim();
+      }
+    }
+
+    final parts = parseVersionParts(tagName);
+    if (tagName.isEmpty || parts.isEmpty) {
+      return UpdateCheckResult(
+        currentVersion: currentVersion,
+        hasUpdate: false,
+      );
+    }
+
+    final normalized = parts.join('.');
+    final hasNewer = compareVersions(tagName, currentVersion) > 0;
+    final tagUrl = 'https://github.com/$repo/releases/tag/$tagName';
+
+    String title = 'v$normalized';
+    String notes = '';
+    String? publishedAt;
+
+    if (hasNewer) {
+      try {
+        final atomResp = await client
+            .get(
+              releasesAtomUri(repo),
+              headers: {'User-Agent': 'E2EE-Server-Admin/$currentVersion'},
+            )
+            .timeout(const Duration(seconds: 6));
+        if (atomResp.statusCode == 200) {
+          final parsedAtom = _extractAtomEntryForTag(
+            utf8.decode(atomResp.bodyBytes, allowMalformed: true),
+            tagName,
+          );
+          if (parsedAtom != null) {
+            if (parsedAtom.title.isNotEmpty) title = parsedAtom.title;
+            notes = parsedAtom.body;
+            publishedAt = parsedAtom.publishedAt;
+          }
+        }
+      } catch (_) {}
+    }
+
+    return UpdateCheckResult(
+      currentVersion: currentVersion,
+      hasUpdate: hasNewer,
+      latestRelease: ReleaseUpdateInfo(
+        tagName: tagName,
+        normalizedVersion: normalized,
+        title: title,
+        body: notes,
+        htmlUrl: tagUrl,
+        publishedAt: publishedAt,
+      ),
+    );
+  }
+
+  static ({String title, String body, String? publishedAt})?
+      _extractAtomEntryForTag(String atomXml, String targetTag) {
+    final entryRegex = RegExp(r'<entry>([\s\S]*?)</entry>');
+    final escapedTag = RegExp.escape(targetTag);
+    final linkRegex = RegExp('/releases/tag/$escapedTag(?:["\'/?#]|\\s|\$)');
+
+    for (final m in entryRegex.allMatches(atomXml)) {
+      final block = m.group(1) ?? '';
+      if (!linkRegex.hasMatch(block)) continue;
+
+      final titleMatch = RegExp(r'<title>([\s\S]*?)</title>').firstMatch(block);
+      final updatedMatch =
+          RegExp(r'<updated>([\s\S]*?)</updated>').firstMatch(block);
+      final contentMatch =
+          RegExp(r'<content[^>]*>([\s\S]*?)</content>').firstMatch(block);
+
+      final title = _unescapeXml(titleMatch?.group(1)?.trim() ?? '');
+      final updated = updatedMatch?.group(1)?.trim();
+      final rawContent = _unescapeXml(contentMatch?.group(1) ?? '');
+      final plainBody = _htmlToReadableText(rawContent);
+      return (title: title, body: plainBody, publishedAt: updated);
+    }
+    return null;
+  }
+
+  static String _unescapeXml(String input) {
+    return input
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&apos;', "'")
+        .replaceAll('&amp;', '&');
+  }
+
+  static String _htmlToReadableText(String html) {
+    if (html.trim().isEmpty) return '';
+    var s = html
+        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
+        .replaceAll(RegExp(r'<li[^>]*>', caseSensitive: false), '• ')
+        .replaceAll(
+          RegExp(r'</(p|div|li|h[1-6]|ul|ol|tr)>', caseSensitive: false),
+          '\n',
+        )
+        .replaceAll(RegExp(r'<[^>]+>'), '');
+    s = _unescapeXml(s);
+    final lines = s.split('\n').map((line) => line.trimRight()).toList();
+    return lines.join('\n').replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
   }
 
   static Future<void> checkOnStartupIfNeeded(

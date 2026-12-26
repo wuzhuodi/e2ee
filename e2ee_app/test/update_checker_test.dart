@@ -18,7 +18,7 @@ class _FakeHttpClient extends http.BaseClient {
       Stream.value(resp.bodyBytes),
       resp.statusCode,
       headers: resp.headers,
-      request: request,
+      request: resp.request ?? request,
     );
   }
 }
@@ -33,13 +33,13 @@ void main() {
 
   test('compareVersions handles v prefix, multi-digit segments, and build numbers',
       () {
-    expect(UpdateChecker.compareVersions('v1.1.0', '1.1.0'), 0);
-    expect(UpdateChecker.compareVersions('v1.1.0', '1.1.0+5'), 0);
-    expect(UpdateChecker.compareVersions('v1.2.0', '1.1.0'), 1);
-    expect(UpdateChecker.compareVersions('v1.0.2', '1.1.0'), -1);
+    expect(UpdateChecker.compareVersions('v1.2.0', '1.2.0'), 0);
+    expect(UpdateChecker.compareVersions('v1.2.0', '1.2.0+6'), 0);
+    expect(UpdateChecker.compareVersions('v1.3.0', '1.2.0'), 1);
+    expect(UpdateChecker.compareVersions('v1.0.2', '1.2.0'), -1);
     expect(UpdateChecker.compareVersions('v1.10.0', '1.2.0'), 1);
-    expect(UpdateChecker.compareVersions('1.1.1', 'v1.1.0'), 1);
-    expect(UpdateChecker.normalizeVersionString('v1.1.0+5'), '1.1.0');
+    expect(UpdateChecker.compareVersions('1.2.1', 'v1.2.0'), 1);
+    expect(UpdateChecker.normalizeVersionString('v1.2.0+6'), '1.2.0');
   });
 
   test('auto check preference defaults to false and persists changes', () async {
@@ -58,11 +58,11 @@ void main() {
         'https://api.github.com/repos/wuzhuodi/e2ee/releases/latest',
       );
       final payload = jsonEncode({
-        'tag_name': 'v1.2.0',
-        'name': 'E2EE Chat v1.2.0',
+        'tag_name': 'v1.3.0',
+        'name': 'E2EE Chat v1.3.0',
         'draft': false,
         'prerelease': false,
-        'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v1.2.0',
+        'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v1.3.0',
         'published_at': '2026-12-27T10:00:00Z',
         'body': '## 更新内容\n- 新增检查更新功能',
       });
@@ -74,12 +74,12 @@ void main() {
     });
 
     final res = await UpdateChecker.checkLatestRelease(
-      currentVersion: '1.1.0',
+      currentVersion: '1.2.0',
       httpClient: fakeClient,
     );
     expect(res.hasUpdate, isTrue);
     expect(res.latestRelease, isNotNull);
-    expect(res.latestRelease!.normalizedVersion, '1.2.0');
+    expect(res.latestRelease!.normalizedVersion, '1.3.0');
     expect(res.latestRelease!.body, contains('新增检查更新功能'));
     expect(res.latestRelease!.publishedDateLabel, isNotNull);
   });
@@ -87,7 +87,6 @@ void main() {
   test(
       'checkLatestRelease excludes drafts/prereleases and older Latest versions',
       () async {
-    // 1. 线上 Latest 比本地版本旧（例如 v1.1.0 仍是草稿，线上 Latest 为 v1.0.2）
     final olderClient = _FakeHttpClient((_) async {
       return http.Response.bytes(
         utf8.encode(jsonEncode({
@@ -100,12 +99,11 @@ void main() {
       );
     });
     final olderRes = await UpdateChecker.checkLatestRelease(
-      currentVersion: '1.1.0',
+      currentVersion: '1.2.0',
       httpClient: olderClient,
     );
     expect(olderRes.hasUpdate, isFalse);
 
-    // 2. 防御性过滤：即使响应中 draft=true 也绝不提示更新
     final draftClient = _FakeHttpClient((_) async {
       return http.Response.bytes(
         utf8.encode(jsonEncode({
@@ -117,32 +115,82 @@ void main() {
       );
     });
     final draftRes = await UpdateChecker.checkLatestRelease(
-      currentVersion: '1.1.0',
+      currentVersion: '1.2.0',
       httpClient: draftClient,
     );
     expect(draftRes.hasUpdate, isFalse);
     expect(draftRes.latestRelease, isNull);
 
-    // 3. 404（尚无正式版）视为已是最新
     final notFoundClient = _FakeHttpClient((_) async {
       return http.Response('', 404);
     });
     final notFoundRes = await UpdateChecker.checkLatestRelease(
-      currentVersion: '1.1.0',
+      currentVersion: '1.2.0',
       httpClient: notFoundClient,
     );
     expect(notFoundRes.hasUpdate, isFalse);
   });
 
-  test('checkLatestRelease maps rate limit 403 to friendly Chinese message',
+  test(
+      'checkLatestRelease falls back to github.com/releases/latest + atom on API 403 rate limit',
       () async {
-    final rateLimitedClient = _FakeHttpClient((_) async {
-      return http.Response('{"message":"API rate limit exceeded"}', 403);
+    final fallbackClient = _FakeHttpClient((req) async {
+      if (req.url.host == 'api.github.com') {
+        return http.Response('{"message":"API rate limit exceeded"}', 403);
+      }
+      if (req.url.path.endsWith('/releases/latest')) {
+        return http.Response.bytes(
+          utf8.encode(jsonEncode({
+            'id': 123,
+            'tag_name': 'v1.3.0',
+            'update_url': '/wuzhuodi/e2ee/releases/tag/v1.3.0',
+          })),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      if (req.url.path.endsWith('/releases.atom')) {
+        const atom = '''
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>v9.9.9-draft-tag</title>
+    <updated>2026-12-28T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/wuzhuodi/e2ee/releases/tag/v9.9.9"/>
+    <content type="html">&lt;p&gt;draft commit&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>E2EE Chat v1.3.0</title>
+    <updated>2026-12-27T12:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/wuzhuodi/e2ee/releases/tag/v1.3.0"/>
+    <content type="html">&lt;h2&gt;更新日志&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;免限流回退通道&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+</feed>
+''';
+        return http.Response.bytes(utf8.encode(atom), 200);
+      }
+      return http.Response('', 404);
+    });
+
+    final res = await UpdateChecker.checkLatestRelease(
+      currentVersion: '1.2.0',
+      httpClient: fallbackClient,
+    );
+    expect(res.hasUpdate, isTrue);
+    expect(res.latestRelease, isNotNull);
+    expect(res.latestRelease!.normalizedVersion, '1.3.0');
+    expect(res.latestRelease!.title, 'E2EE Chat v1.3.0');
+    expect(res.latestRelease!.body, contains('免限流回退通道'));
+    expect(res.latestRelease!.body, isNot(contains('draft commit')));
+
+    // 当双端均返回 429 时仍映射为友好中文提示
+    final hard429Client = _FakeHttpClient((_) async {
+      return http.Response('Too Many Requests', 429);
     });
     try {
       await UpdateChecker.checkLatestRelease(
-        currentVersion: '1.1.0',
-        httpClient: rateLimitedClient,
+        currentVersion: '1.2.0',
+        httpClient: hard429Client,
       );
       fail('expected UpdateCheckException');
     } catch (e) {

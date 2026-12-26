@@ -4,9 +4,9 @@ import 'package:e2ee_app/account_storage.dart';
 import 'package:e2ee_app/pages/welcome_wizard.dart';
 import 'package:e2ee_app/update_checker.dart';
 import 'package:e2ee_app/vault.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:libsignal/libsignal.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _MemKvStore implements VaultKvStore {
@@ -112,6 +112,13 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
+        theme: ThemeData(
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: Colors.teal,
+            brightness: Brightness.dark,
+          ),
+          useMaterial3: true,
+        ),
         home: Scaffold(
           body: SingleChildScrollView(
             child: WelcomeSetupWizard(
