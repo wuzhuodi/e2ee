@@ -16,6 +16,7 @@ class MessagePayload {
     this.attachmentId,
     this.attachmentKey,
     this.attachmentNonce,
+    this.attachmentEncVersion,
     this.fileSize,
     this.groupId,
     this.groupName,
@@ -60,6 +61,7 @@ class MessagePayload {
     required String mime,
     required String name,
     required int size,
+    int? encVersion,
     String? groupId,
     String? groupName,
     String? sender,
@@ -71,6 +73,7 @@ class MessagePayload {
           attachmentId: attachmentId,
           attachmentKey: key,
           attachmentNonce: nonce,
+          attachmentEncVersion: encVersion,
           fileSize: size,
           groupId: groupId,
           groupName: groupName,
@@ -84,6 +87,7 @@ class MessagePayload {
     required String mime,
     required String name,
     required int size,
+    int? encVersion,
     String? groupId,
     String? groupName,
     String? sender,
@@ -95,6 +99,7 @@ class MessagePayload {
           attachmentId: attachmentId,
           attachmentKey: key,
           attachmentNonce: nonce,
+          attachmentEncVersion: encVersion,
           fileSize: size,
           groupId: groupId,
           groupName: groupName,
@@ -114,6 +119,7 @@ class MessagePayload {
   final String? attachmentId;
   final String? attachmentKey;
   final String? attachmentNonce;
+  final int? attachmentEncVersion;
   final int? fileSize;
   final String? groupId;
   final String? groupName;
@@ -176,6 +182,7 @@ class MessagePayload {
     required String name,
     required String mime,
     required int size,
+    int? encVersion,
     String? groupId,
     String? groupName,
     String? sender,
@@ -186,6 +193,7 @@ class MessagePayload {
       'attachment_id': attachmentId,
       'key': key,
       'nonce': nonce,
+      if (encVersion != null && encVersion > 1) 'enc_v': encVersion,
       'name': name,
       'mime': mime,
       'size': size,
@@ -293,6 +301,7 @@ class MessagePayload {
             ? decoded['mime'] as String
             : (type == 'video' ? 'video/mp4' : 'application/octet-stream');
         final fileSize = size is int ? size : 0;
+        final encVersion = decoded['enc_v'] is int ? decoded['enc_v'] as int : null;
         if (type == 'video') {
           return MessagePayload.video(
             attachmentId: attId,
@@ -301,6 +310,7 @@ class MessagePayload {
             mime: mime,
             name: name,
             size: fileSize,
+            encVersion: encVersion,
             groupId: groupId,
             groupName: groupName,
             sender: sender,
@@ -313,6 +323,7 @@ class MessagePayload {
           mime: mime,
           name: name,
           size: fileSize,
+          encVersion: encVersion,
           groupId: groupId,
           groupName: groupName,
           sender: sender,

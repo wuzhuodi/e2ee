@@ -129,16 +129,28 @@ class Api {
   static const Duration _timeout = Duration(seconds: 15);
   static const Duration _attachmentTimeout = Duration(seconds: 120);
 
-  /// 创建带连接超时与短空闲超时的 HTTP 客户端，避免 iOS 切后台后复用陈旧连接卡死。
+  http.Client? _sharedClient;
+
+  /// 创建带连接超时与空闲超时的 HTTP 客户端，复用 TCP/TLS 连接池。
   static http.Client _newClient() {
     if (kIsWeb) return http.Client();
     final inner = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
-      ..idleTimeout = const Duration(seconds: 5);
+      ..idleTimeout = const Duration(seconds: 15);
     return IOClient(inner);
   }
 
-  static Future<T> _runWithClient<T>(
+  http.Client get _client => _sharedClient ??= _newClient();
+
+  /// 前台恢复或网络切换时调用：主动关闭旧连接池，避免 iOS/Android 切后台后复用陈旧连接卡死。
+  void resetHttpClient() {
+    _sharedClient?.close();
+    _sharedClient = null;
+  }
+
+  void close() => resetHttpClient();
+
+  static Future<T> _runWithOneShotClient<T>(
     Future<T> Function(http.Client client) fn,
     String targetUrl,
     Duration timeout,
@@ -157,9 +169,23 @@ class Api {
     }
   }
 
+  Future<T> _runWithClient<T>(
+    Future<T> Function(http.Client client) fn,
+    String targetUrl,
+    Duration timeout,
+  ) async {
+    return fn(_client).timeout(
+      timeout,
+      onTimeout: () => throw TimeoutException(
+        '连接服务器超时，请检查网络、服务器地址或本地网络权限',
+        timeout,
+      ),
+    );
+  }
+
   static Future<Api> login(String base, String username, String password) async {
     final url = '$base/api/login';
-    final resp = await _runWithClient(
+    final resp = await _runWithOneShotClient(
       (c) => c.post(
         Uri.parse(url),
         headers: {'Content-Type': 'application/json'},
@@ -206,8 +232,13 @@ class Api {
     }
   }
 
-  Future<Map<String, dynamic>> fetchKeys(String username) async {
-    final url = '$base/api/keys/$username';
+  Future<Map<String, dynamic>> fetchKeys(
+    String username, {
+    bool allowEmptyOpk = true,
+  }) async {
+    final url = allowEmptyOpk
+        ? '$base/api/keys/$username?v=2'
+        : '$base/api/keys/$username';
     final resp = await _runWithClient(
       (c) => c.get(Uri.parse(url), headers: _auth),
       url,
@@ -223,7 +254,26 @@ class Api {
     return jsonDecode(resp.body) as Map<String, dynamic>;
   }
 
-  /// 上传客户端已加密的附件密文，返回服务端分配的 attachment_id。
+  /// 查询当前账号在服务端剩余的一次性预钥数量（兼容旧版服务端 404）。
+  Future<({int ecPrekeyCount, int kyberPrekeyCount})?> getPreKeyCount() async {
+    final url = '$base/api/keys-count';
+    final resp = await _runWithClient(
+      (c) => c.get(Uri.parse(url), headers: _auth),
+      url,
+      _timeout,
+    );
+    if (resp.statusCode == 404) return null;
+    if (resp.statusCode != 200) {
+      throw ApiException.fromResponse(resp.statusCode, '查询预钥余量失败', resp.body);
+    }
+    final body = jsonDecode(resp.body) as Map<String, dynamic>;
+    return (
+      ecPrekeyCount: (body['ec_prekey_count'] as int?) ?? 0,
+      kyberPrekeyCount: (body['kyber_prekey_count'] as int?) ?? 0,
+    );
+  }
+
+  /// 上传客户端已加密的附件密文（内存态，兼容 v1），返回服务端分配的 attachment_id。
   Future<String> uploadAttachment(Uint8List ciphertext) async {
     final url = '$base/api/attachments';
     final resp = await _runWithClient(
@@ -244,7 +294,29 @@ class Api {
     return jsonDecode(resp.body)['id'] as String;
   }
 
-  /// 下载加密附件密文。
+  /// 流式上传已加密的附件密文文件（v2 推荐路径，避免大附件整块读入内存）。
+  Future<String> uploadAttachmentFile(File encryptedFile) async {
+    final url = '$base/api/attachments';
+    final length = await encryptedFile.length();
+    final resp = await _runWithClient((c) async {
+      final req = http.StreamedRequest('POST', Uri.parse(url));
+      req.headers.addAll({
+        ..._auth,
+        'Content-Type': 'application/octet-stream',
+      });
+      req.contentLength = length;
+      final sendFuture = c.send(req);
+      await encryptedFile.openRead().pipe(req.sink);
+      final streamed = await sendFuture;
+      return http.Response.fromStream(streamed);
+    }, url, _attachmentTimeout);
+    if (resp.statusCode != 200) {
+      throw ApiException.fromResponse(resp.statusCode, '上传文件失败', resp.body);
+    }
+    return jsonDecode(resp.body)['id'] as String;
+  }
+
+  /// 下载加密附件密文（内存态）。
   Future<Uint8List> downloadAttachment(String attachmentId) async {
     final url = '$base/api/attachments/$attachmentId';
     final resp = await _runWithClient(
@@ -256,6 +328,29 @@ class Api {
       throw ApiException.fromResponse(resp.statusCode, '下载文件失败', resp.body);
     }
     return resp.bodyBytes;
+  }
+
+  /// 流式下载加密附件密文直接落盘，避免大文件占满内存。
+  Future<void> downloadAttachmentToFile(
+    String attachmentId,
+    File destination,
+  ) async {
+    final url = '$base/api/attachments/$attachmentId';
+    await _runWithClient((c) async {
+      final req = http.Request('GET', Uri.parse(url));
+      req.headers.addAll(_auth);
+      final streamed = await c.send(req);
+      if (streamed.statusCode != 200) {
+        final body = await streamed.stream.bytesToString();
+        throw ApiException.fromResponse(streamed.statusCode, '下载文件失败', body);
+      }
+      final sink = destination.openWrite();
+      try {
+        await streamed.stream.pipe(sink);
+      } finally {
+        await sink.close();
+      }
+    }, url, _attachmentTimeout);
   }
 
   Future<GroupInfo> createGroup(String name, List<String> members) async {

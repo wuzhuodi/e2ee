@@ -99,110 +99,326 @@ class CryptoSession {
     );
   }
 
-  /// 返回当前可上传的公钥包 JSON：
-  /// - 优先复用本地已持久化且未被消费的预钥，避免每次重启覆盖旧私钥导致离线首条消息无法解密；
-  /// - 若一次性预钥已被消费，则仅补充生成新的不重复 ID 预钥，保留签名预钥与 Kyber 预钥。
-  Future<Map<String, dynamic>> generateBundle() async {
-    final existing = await identityStore.loadBundleMeta();
-    if (existing != null) {
-      final preKeyId = existing['prekey_id'] as int?;
-      final signedId = existing['signed_prekey_id'] as int?;
-      final kyberId = existing['kyber_prekey_id'] as int?;
-      final hasSigned =
-          signedId != null && await signedPreKeyStore.containsSignedPreKey(signedId);
-      final hasKyber =
-          kyberId != null && await kyberPreKeyStore.containsKyberPreKey(kyberId);
+  static const Duration preKeyRotationInterval = Duration(days: 14);
+  static const Duration retiredPreKeyGracePeriod = Duration(days: 14);
+  static const int defaultEcOpkBatchSize = 64;
+  static const int defaultKyberOpkBatchSize = 32;
+  static const int lowEcOpkThreshold = 16;
+  static const int lowKyberOpkThreshold = 8;
 
-      if (hasSigned && hasKyber) {
-        if (preKeyId != null && await preKeyStore.containsPreKey(preKeyId)) {
-          return Map<String, dynamic>.from(existing);
+  static const Map<String, dynamic> localCapabilities = {
+    'chunked_attachments': true,
+    'opk_pool': true,
+  };
+
+  /// 检查对方公钥包是否声明支持流式分块附件加密（v2）。
+  static bool peerSupportsChunkedAttachments(Map<String, dynamic> bundle) {
+    final caps = bundle['capabilities'];
+    if (caps is Map) {
+      return caps['chunked_attachments'] == true;
+    }
+    return false;
+  }
+
+  Future<int> _nextUniquePreKeyId() async {
+    var id = _randomKeyId();
+    while (await preKeyStore.containsPreKey(id)) {
+      id = _randomKeyId();
+    }
+    return id;
+  }
+
+  Future<int> _nextUniqueSignedPreKeyId() async {
+    var id = _randomKeyId();
+    while (await signedPreKeyStore.containsSignedPreKey(id)) {
+      id = _randomKeyId();
+    }
+    return id;
+  }
+
+  Future<int> _nextUniqueKyberPreKeyId() async {
+    var id = _randomKeyId();
+    while (await kyberPreKeyStore.containsKyberPreKey(id)) {
+      id = _randomKeyId();
+    }
+    return id;
+  }
+
+  Future<List<Map<String, dynamic>>> _generateEcOpkBatch(int count) async {
+    final batch = <Map<String, dynamic>>[];
+    for (var i = 0; i < count; i++) {
+      final id = await _nextUniquePreKeyId();
+      final priv = PrivateKey.generate();
+      final pub = priv.getPublicKey();
+      await preKeyStore.storePreKey(
+        id,
+        PreKeyRecord(id: id, publicKey: pub, privateKey: priv),
+      );
+      batch.add({'id': id, 'pub': base64Encode(pub.serialize())});
+    }
+    return batch;
+  }
+
+  Future<List<Map<String, dynamic>>> _generateKyberOpkBatch(int count) async {
+    final batch = <Map<String, dynamic>>[];
+    final ts = BigInt.from(DateTime.now().millisecondsSinceEpoch);
+    for (var i = 0; i < count; i++) {
+      final id = await _nextUniqueKyberPreKeyId();
+      final pair = KyberKeyPair.generate();
+      final pub = pair.getPublicKey();
+      final sig = identity.sign(message: pub.serialize().toList());
+      await kyberPreKeyStore.storeKyberPreKey(
+        id,
+        KyberPreKeyRecord.create(
+          id: id,
+          keyPair: pair,
+          signature: sig.toList(),
+          timestamp: ts,
+        ),
+        oneTime: true,
+      );
+      batch.add({
+        'id': id,
+        'pub': base64Encode(pub.serialize()),
+        'sig': base64Encode(sig),
+      });
+    }
+    return batch;
+  }
+
+  /// 返回当前可上传的公钥包 JSON：
+  /// - 支持 14 天定期轮换 SignedPreKey 与 Last-Resort Kyber 预钥，旧私钥保留 14 天宽限期后 GC；
+  /// - 批量生成一次性 EC OPK（默认 64 个）与一次性 Kyber OPK（默认 32 个）；
+  /// - 保留顶层 `prekey_id`/`prekey_pub` 兼容旧版服务端与 v1.2.0 客户端。
+  Future<Map<String, dynamic>> generateBundle({
+    int ecOpkCount = defaultEcOpkBatchSize,
+    int kyberOpkCount = defaultKyberOpkBatchSize,
+    DateTime? now,
+  }) async {
+    final currentTime = now ?? DateTime.now();
+    final nowMs = currentTime.millisecondsSinceEpoch;
+    final existing = await identityStore.loadBundleMeta();
+
+    var signedPreKeyId = existing?['signed_prekey_id'] as int?;
+    var signedPreKeyPub = existing?['signed_prekey_pub'] as String?;
+    var signedPreKeySig = existing?['signed_prekey_sig'] as String?;
+    var signedCreatedAt = existing?['signed_prekey_created_at'] as int? ?? 0;
+
+    var kyberPreKeyId = existing?['kyber_prekey_id'] as int?;
+    var kyberPreKeyPub = existing?['kyber_prekey_pub'] as String?;
+    var kyberPreKeySig = existing?['kyber_prekey_sig'] as String?;
+    var kyberCreatedAt = existing?['kyber_prekey_created_at'] as int? ?? 0;
+
+    final retiredSigned = <Map<String, dynamic>>[];
+    if (existing?['retired_signed_prekeys'] is List) {
+      for (final item in existing!['retired_signed_prekeys'] as List) {
+        if (item is Map) {
+          retiredSigned.add(Map<String, dynamic>.from(item));
         }
-        // 仅补充新的一次性预钥，不覆盖已有的签名预钥与 Kyber 预钥
-        var newPreKeyId = _randomKeyId();
-        while (await preKeyStore.containsPreKey(newPreKeyId)) {
-          newPreKeyId = _randomKeyId();
+      }
+    }
+    final retiredKyber = <Map<String, dynamic>>[];
+    if (existing?['retired_kyber_prekeys'] is List) {
+      for (final item in existing!['retired_kyber_prekeys'] as List) {
+        if (item is Map) {
+          retiredKyber.add(Map<String, dynamic>.from(item));
         }
-        final preKeyPrivate = PrivateKey.generate();
-        final preKeyPublic = preKeyPrivate.getPublicKey();
-        await preKeyStore.storePreKey(
-          newPreKeyId,
-          PreKeyRecord(
-            id: newPreKeyId,
-            publicKey: preKeyPublic,
-            privateKey: preKeyPrivate,
-          ),
-        );
-        final updated = Map<String, dynamic>.from(existing)
-          ..['prekey_id'] = newPreKeyId
-          ..['prekey_pub'] = base64Encode(preKeyPublic.serialize());
-        await identityStore.saveBundleMeta(updated);
-        return updated;
       }
     }
 
-    var preKeyId = _randomKeyId();
-    while (await preKeyStore.containsPreKey(preKeyId)) {
-      preKeyId = _randomKeyId();
+    // 1. 检查 SignedPreKey 是否需要首次生成或 14 天轮换
+    final hasSigned =
+        signedPreKeyId != null &&
+        signedPreKeyPub != null &&
+        signedPreKeySig != null &&
+        await signedPreKeyStore.containsSignedPreKey(signedPreKeyId);
+    final signedExpired =
+        hasSigned &&
+        signedCreatedAt > 0 &&
+        (nowMs - signedCreatedAt) >= preKeyRotationInterval.inMilliseconds;
+
+    if (!hasSigned || signedExpired) {
+      if (hasSigned) {
+        retiredSigned.add({'id': signedPreKeyId, 'retired_at': nowMs});
+      }
+      final newSignedId = await _nextUniqueSignedPreKeyId();
+      final signedPrivate = PrivateKey.generate();
+      final signedPublic = signedPrivate.getPublicKey();
+      final signedSig = identity.sign(message: signedPublic.serialize().toList());
+      await signedPreKeyStore.storeSignedPreKey(
+        newSignedId,
+        SignedPreKeyRecord(
+          id: newSignedId,
+          publicKey: signedPublic,
+          privateKey: signedPrivate,
+          signature: signedSig.toList(),
+          timestamp: BigInt.from(nowMs),
+        ),
+      );
+      signedPreKeyId = newSignedId;
+      signedPreKeyPub = base64Encode(signedPublic.serialize());
+      signedPreKeySig = base64Encode(signedSig);
+      signedCreatedAt = nowMs;
+    } else if (signedCreatedAt == 0) {
+      signedCreatedAt = nowMs;
     }
-    var signedPreKeyId = _randomKeyId();
-    while (await signedPreKeyStore.containsSignedPreKey(signedPreKeyId)) {
-      signedPreKeyId = _randomKeyId();
+
+    // 2. 检查 Last-Resort Kyber 预钥是否需要首次生成或 14 天轮换
+    final hasKyber =
+        kyberPreKeyId != null &&
+        kyberPreKeyPub != null &&
+        kyberPreKeySig != null &&
+        await kyberPreKeyStore.containsKyberPreKey(kyberPreKeyId);
+    final kyberExpired =
+        hasKyber &&
+        kyberCreatedAt > 0 &&
+        (nowMs - kyberCreatedAt) >= preKeyRotationInterval.inMilliseconds;
+
+    if (!hasKyber || kyberExpired) {
+      if (hasKyber) {
+        retiredKyber.add({'id': kyberPreKeyId, 'retired_at': nowMs});
+      }
+      final newKyberId = await _nextUniqueKyberPreKeyId();
+      final kyberPair = KyberKeyPair.generate();
+      final kyberPublic = kyberPair.getPublicKey();
+      final kyberSig = identity.sign(message: kyberPublic.serialize().toList());
+      await kyberPreKeyStore.storeKyberPreKey(
+        newKyberId,
+        KyberPreKeyRecord.create(
+          id: newKyberId,
+          keyPair: kyberPair,
+          signature: kyberSig.toList(),
+          timestamp: BigInt.from(nowMs),
+        ),
+        oneTime: false,
+      );
+      kyberPreKeyId = newKyberId;
+      kyberPreKeyPub = base64Encode(kyberPublic.serialize());
+      kyberPreKeySig = base64Encode(kyberSig);
+      kyberCreatedAt = nowMs;
+    } else if (kyberCreatedAt == 0) {
+      kyberCreatedAt = nowMs;
     }
-    var kyberPreKeyId = _randomKeyId();
-    while (await kyberPreKeyStore.containsKyberPreKey(kyberPreKeyId)) {
-      kyberPreKeyId = _randomKeyId();
+
+    // 3. 清理超过 14 天宽限期的退役私钥
+    final graceMs = retiredPreKeyGracePeriod.inMilliseconds;
+    final keptRetiredSigned = <Map<String, dynamic>>[];
+    for (final item in retiredSigned) {
+      final id = item['id'] as int?;
+      final retiredAt = item['retired_at'] as int? ?? 0;
+      if (id == null) continue;
+      if ((nowMs - retiredAt) >= graceMs) {
+        await signedPreKeyStore.removeSignedPreKey(id);
+      } else {
+        keptRetiredSigned.add(item);
+      }
+    }
+    final keptRetiredKyber = <Map<String, dynamic>>[];
+    for (final item in retiredKyber) {
+      final id = item['id'] as int?;
+      final retiredAt = item['retired_at'] as int? ?? 0;
+      if (id == null) continue;
+      if ((nowMs - retiredAt) >= graceMs) {
+        await kyberPreKeyStore.removeKyberPreKey(id);
+      } else {
+        keptRetiredKyber.add(item);
+      }
     }
 
-    final preKeyPrivate = PrivateKey.generate();
-    final preKeyPublic = preKeyPrivate.getPublicKey();
-    await preKeyStore.storePreKey(
-      preKeyId,
-      PreKeyRecord(id: preKeyId, publicKey: preKeyPublic, privateKey: preKeyPrivate),
-    );
+    // 4. 兜底单条 prekey（兼容旧版 v1.2.0 客户端/服务端）
+    var fallbackPreKeyId = existing?['prekey_id'] as int?;
+    var fallbackPreKeyPub = existing?['prekey_pub'] as String?;
+    final hasFallback =
+        fallbackPreKeyId != null &&
+        fallbackPreKeyPub != null &&
+        await preKeyStore.containsPreKey(fallbackPreKeyId);
 
-    final signedPrivate = PrivateKey.generate();
-    final signedPublic = signedPrivate.getPublicKey();
-    final signedSig = identity.sign(message: signedPublic.serialize().toList());
-    final ts = BigInt.from(DateTime.now().millisecondsSinceEpoch);
-    await signedPreKeyStore.storeSignedPreKey(
-      signedPreKeyId,
-      SignedPreKeyRecord(
-        id: signedPreKeyId,
-        publicKey: signedPublic,
-        privateKey: signedPrivate,
-        signature: signedSig.toList(),
-        timestamp: ts,
-      ),
-    );
+    final ecBatch = ecOpkCount > 0 ? await _generateEcOpkBatch(ecOpkCount) : <Map<String, dynamic>>[];
+    final kyberBatch =
+        kyberOpkCount > 0 ? await _generateKyberOpkBatch(kyberOpkCount) : <Map<String, dynamic>>[];
 
-    final kyberPair = KyberKeyPair.generate();
-    final kyberPublic = kyberPair.getPublicKey();
-    final kyberSig = identity.sign(message: kyberPublic.serialize().toList());
-    await kyberPreKeyStore.storeKyberPreKey(
-      kyberPreKeyId,
-      KyberPreKeyRecord.create(
-        id: kyberPreKeyId,
-        keyPair: kyberPair,
-        signature: kyberSig.toList(),
-        timestamp: ts,
-      ),
-    );
+    if (!hasFallback) {
+      if (ecBatch.isNotEmpty) {
+        fallbackPreKeyId = ecBatch.first['id'] as int;
+        fallbackPreKeyPub = ecBatch.first['pub'] as String;
+      } else {
+        final single = await _generateEcOpkBatch(1);
+        fallbackPreKeyId = single.first['id'] as int;
+        fallbackPreKeyPub = single.first['pub'] as String;
+      }
+    }
 
-    final bundle = {
+    final meta = <String, dynamic>{
       'registration_id': registrationId,
       'device_id': 1,
       'identity_pub': base64Encode(identity.publicKey),
       'signed_prekey_id': signedPreKeyId,
-      'signed_prekey_pub': base64Encode(signedPublic.serialize()),
-      'signed_prekey_sig': base64Encode(signedSig),
-      'prekey_id': preKeyId,
-      'prekey_pub': base64Encode(preKeyPublic.serialize()),
+      'signed_prekey_pub': signedPreKeyPub,
+      'signed_prekey_sig': signedPreKeySig,
+      'signed_prekey_created_at': signedCreatedAt,
+      'prekey_id': fallbackPreKeyId,
+      'prekey_pub': fallbackPreKeyPub,
       'kyber_prekey_id': kyberPreKeyId,
-      'kyber_prekey_pub': base64Encode(kyberPublic.serialize()),
-      'kyber_prekey_sig': base64Encode(kyberSig),
+      'kyber_prekey_pub': kyberPreKeyPub,
+      'kyber_prekey_sig': kyberPreKeySig,
+      'kyber_prekey_created_at': kyberCreatedAt,
+      'retired_signed_prekeys': keptRetiredSigned,
+      'retired_kyber_prekeys': keptRetiredKyber,
     };
-    await identityStore.saveBundleMeta(bundle);
-    return bundle;
+    await identityStore.saveBundleMeta(meta);
+
+    return <String, dynamic>{
+      'registration_id': registrationId,
+      'device_id': 1,
+      'identity_pub': base64Encode(identity.publicKey),
+      'signed_prekey_id': signedPreKeyId,
+      'signed_prekey_pub': signedPreKeyPub,
+      'signed_prekey_sig': signedPreKeySig,
+      'prekey_id': fallbackPreKeyId,
+      'prekey_pub': fallbackPreKeyPub,
+      'kyber_prekey_id': kyberPreKeyId,
+      'kyber_prekey_pub': kyberPreKeyPub,
+      'kyber_prekey_sig': kyberPreKeySig,
+      'one_time_prekeys': ecBatch,
+      'one_time_kyber_prekeys': kyberBatch,
+      'capabilities': localCapabilities,
+    };
+  }
+
+  /// 按服务端当前剩余 OPK 数量决定是否补货；若余量充足且无需轮换则返回 null。
+  Future<Map<String, dynamic>?> generateReplenishBundleIfNeeded({
+    required int serverEcCount,
+    required int serverKyberCount,
+    DateTime? now,
+  }) async {
+    final currentTime = now ?? DateTime.now();
+    final existing = await identityStore.loadBundleMeta();
+    final nowMs = currentTime.millisecondsSinceEpoch;
+    final signedCreatedAt = existing?['signed_prekey_created_at'] as int? ?? 0;
+    final kyberCreatedAt = existing?['kyber_prekey_created_at'] as int? ?? 0;
+    final needsRotation =
+        existing == null ||
+        (signedCreatedAt > 0 &&
+            (nowMs - signedCreatedAt) >= preKeyRotationInterval.inMilliseconds) ||
+        (kyberCreatedAt > 0 &&
+            (nowMs - kyberCreatedAt) >= preKeyRotationInterval.inMilliseconds);
+
+    final ecNeeded = serverEcCount < lowEcOpkThreshold
+        ? (defaultEcOpkBatchSize - serverEcCount).clamp(1, defaultEcOpkBatchSize)
+        : 0;
+    final kyberNeeded = serverKyberCount < lowKyberOpkThreshold
+        ? (defaultKyberOpkBatchSize - serverKyberCount)
+            .clamp(1, defaultKyberOpkBatchSize)
+        : 0;
+
+    if (!needsRotation && ecNeeded == 0 && kyberNeeded == 0) {
+      return null;
+    }
+    return generateBundle(
+      ecOpkCount: ecNeeded,
+      kyberOpkCount: kyberNeeded,
+      now: currentTime,
+    );
   }
 
   SessionCipher _cipherFor(String peer) {
@@ -259,11 +475,16 @@ class CryptoSession {
   }
 
   PreKeyBundle _buildBundle(Map<String, dynamic> bundle) {
+    final preKeyId = bundle['prekey_id'] as int?;
+    final preKeyPubStr = bundle['prekey_pub'] as String?;
     return PreKeyBundle(
       registrationId: bundle['registration_id'] as int,
       deviceId: bundle['device_id'] as int,
-      preKeyId: bundle['prekey_id'] as int,
-      preKeyPublic: base64Decode(bundle['prekey_pub'] as String),
+      preKeyId: preKeyId,
+      preKeyPublic:
+          (preKeyId != null && preKeyPubStr != null && preKeyPubStr.isNotEmpty)
+              ? base64Decode(preKeyPubStr)
+              : null,
       signedPreKeyId: bundle['signed_prekey_id'] as int,
       signedPreKeyPublic: base64Decode(bundle['signed_prekey_pub'] as String),
       signedPreKeySignature: base64Decode(bundle['signed_prekey_sig'] as String),

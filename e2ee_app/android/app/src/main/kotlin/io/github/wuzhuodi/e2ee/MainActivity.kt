@@ -1,4 +1,4 @@
-package com.example.e2ee_app
+package io.github.wuzhuodi.e2ee
 
 import android.os.Build
 import android.os.Bundle
@@ -44,7 +44,7 @@ class MainActivity : FlutterFragmentActivity() {
                     "wrapWithBiometric" -> {
                         val alias = call.argument<String>("alias")
                         val plaintextB64 = call.argument<String>("plaintext")
-                        val reason = call.argument<String>("reason") ?: "验证身份以启用生物解锁"
+                        val reason = call.argument<String>("reason") ?: "验证身份以启用生物解�?
                         if (alias.isNullOrEmpty() || plaintextB64.isNullOrEmpty()) {
                             result.error("INVALID_ARGS", "参数缺失", null)
                             return@setMethodCallHandler
@@ -55,7 +55,7 @@ class MainActivity : FlutterFragmentActivity() {
                         val alias = call.argument<String>("alias")
                         val ivB64 = call.argument<String>("iv")
                         val ciphertextB64 = call.argument<String>("ciphertext")
-                        val reason = call.argument<String>("reason") ?: "验证身份以解锁本地加密数据"
+                        val reason = call.argument<String>("reason") ?: "验证身份以解锁本地加密数�?
                         if (alias.isNullOrEmpty() || ivB64.isNullOrEmpty() || ciphertextB64.isNullOrEmpty()) {
                             result.error("INVALID_ARGS", "参数缺失", null)
                             return@setMethodCallHandler
@@ -215,7 +215,7 @@ class MainActivity : FlutterFragmentActivity() {
             ks.load(null)
             val key = ks.getKey(alias, null) as? SecretKey
             if (key == null) {
-                result.error("KEY_INVALIDATED", "硬件密钥不存在或已失效", null)
+                result.error("KEY_INVALIDATED", "硬件密钥不存在或已失�?, null)
                 return
             }
             Cipher.getInstance(AES_TRANSFORMATION).apply {

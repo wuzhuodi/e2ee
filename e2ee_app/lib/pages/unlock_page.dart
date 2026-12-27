@@ -7,6 +7,7 @@ import '../account_storage.dart';
 import '../db.dart';
 import '../error_utils.dart';
 import '../stores.dart';
+import '../temp_cleanup.dart';
 import '../vault.dart';
 import 'welcome_wizard.dart';
 
@@ -120,6 +121,7 @@ class _UnlockPageState extends State<UnlockPage> {
     final hwBioAvail = await vm.isBiometricAvailable();
     final bioAvail = hasBio && hwBioAvail;
     final prefs = await vm.loadPrefs(_sid);
+    await vm.loadPersistedMasterBackoffSeconds(_sid);
 
     UnlockMethod mode = UnlockMethod.password;
     if (hasVault) {
@@ -388,6 +390,7 @@ class _UnlockPageState extends State<UnlockPage> {
         _postUnlockSession = null;
       }
       SignalStoreKeyRing.clearKey();
+      await TempPreviewCleaner.purgeAll();
       await ChatDatabase.deleteDatabaseFiles(_sid);
       await VaultManager.instance.wipeVault(_sid);
       await wipeUserKeys(_sid);

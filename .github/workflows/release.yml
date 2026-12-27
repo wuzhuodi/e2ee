@@ -11,8 +11,31 @@ permissions:
   contents: write
 
 jobs:
+  test-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run server tests
+        working-directory: server
+        run: |
+          pip install -r requirements.txt -r requirements-dev.txt
+          pytest tests/ -v
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+          cache: true
+      - name: Test e2ee_app & e2ee_admin
+        run: |
+          cd e2ee_app && flutter pub get && flutter analyze --no-fatal-infos && flutter test
+          cd ../e2ee_admin && flutter pub get && flutter analyze && flutter test
+
   # 先创建 draft release，避免三个构建 job 竞争创建
   create-release:
+    needs: test-gate
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     outputs:
@@ -57,8 +80,20 @@ jobs:
         working-directory: e2ee_app
         run: flutter pub get
 
+      - name: Configure Android Release Keystore (if Secrets set)
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
       - name: Build APK
         working-directory: e2ee_app
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release
 
       - name: Publish to Release
@@ -237,3 +272,22 @@ jobs:
           name: ios-unsigned-ipa
           path: e2ee_app/e2ee_app-unsigned.ipa
           retention-days: 14
+
+  checksums:
+    needs: [android, windows, ios]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+      - name: Generate and upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p flat
+          find dist-artifacts -type f -exec cp {} flat/ \;
+          (cd flat && sha256sum * > SHA256SUMS.txt)
+          cat flat/SHA256SUMS.txt
+          gh release upload "${GITHUB_REF_NAME}" flat/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" --clobber

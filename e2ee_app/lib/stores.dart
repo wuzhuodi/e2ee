@@ -411,6 +411,7 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
   final String _user;
 
   String _key(int id) => '$_user/kyber/$id';
+  String _oneTimeFlagKey(int id) => '$_user/kyber_ot/$id';
   String _usedKey(int kyberId, int signedId, PublicKey baseKey) =>
       '$_user/kyber_used/$kyberId/$signedId/${base64Encode(baseKey.serialize())}';
 
@@ -423,8 +424,17 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
   }
 
   @override
-  Future<void> storeKyberPreKey(int kyberPreKeyId, KyberPreKeyRecord record) async {
+  Future<void> storeKyberPreKey(
+    int kyberPreKeyId,
+    KyberPreKeyRecord record, {
+    bool oneTime = false,
+  }) async {
     await _Secure.set(_key(kyberPreKeyId), base64Encode(record.serialize()));
+    if (oneTime) {
+      await _Secure.set(_oneTimeFlagKey(kyberPreKeyId), '1');
+    } else {
+      await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
+    }
   }
 
   @override
@@ -437,6 +447,14 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
     int signedPreKeyId,
     PublicKey baseKey,
   ) async {
+    final isOneTime = await _Secure.contains(_oneTimeFlagKey(kyberPreKeyId));
+    if (isOneTime) {
+      // 一次性 Kyber 预钥：消费后立即删除私钥与标记，确保不可复用
+      await _Secure.remove(_key(kyberPreKeyId));
+      await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
+      return true;
+    }
+    // Last-Resort Kyber 预钥：保留私钥，按 (kyberId, signedId, baseKey) 三元组防重放
     final key = _usedKey(kyberPreKeyId, signedPreKeyId, baseKey);
     if (await _Secure.contains(key)) return false;
     await _Secure.set(key, '1');
@@ -446,6 +464,17 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
   @override
   Future<void> removeKyberPreKey(int kyberPreKeyId) async {
     await _Secure.remove(_key(kyberPreKeyId));
+    await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
+    await removeKyberUsedRecordsFor(kyberPreKeyId);
+  }
+
+  /// 清理已退役 Last-Resort Kyber 预钥关联的防重放记录，防止存储无限增长。
+  Future<void> removeKyberUsedRecordsFor(int kyberPreKeyId) async {
+    final all = await _Secure.readAllRaw();
+    final prefix = '$_user/kyber_used/$kyberPreKeyId/';
+    for (final k in all.keys.where((k) => k.startsWith(prefix)).toList()) {
+      await _Secure.remove(k);
+    }
   }
 
   @override

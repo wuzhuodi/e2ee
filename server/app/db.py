@@ -1,4 +1,5 @@
-"""数据库连接与表结构（SQLite 单文件）。"""
+"""数据库连接、表结构迁移、多一次性预钥池与管理事务操作（SQLite 单文件）。"""
+import base64
 import json
 import sqlite3
 from contextlib import closing, contextmanager
@@ -14,7 +15,11 @@ ATTACHMENTS_DIR = DATA_DIR / "attachments"
 PENDING_RETENTION_DAYS = 7
 ATTACHMENT_RETENTION_DAYS = 7
 
-# 服务器只存：账号、会话令牌哈希、公钥包、未投递密文。
+# 单用户服务端一次性预钥池容量上限与低水位提醒阈值。
+MAX_OPK_POOL_PER_USER = 128
+LOW_PREKEY_THRESHOLD = 20
+
+# 服务器只存：账号、会话令牌哈希、公钥包与一次性预钥池、未投递密文。
 # 不存：明文、私钥、聊天历史。
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -42,17 +47,37 @@ CREATE TABLE IF NOT EXISTS key_bundles (
     prekey_pub         BLOB NOT NULL,
     kyber_prekey_id    INTEGER NOT NULL,
     kyber_prekey_pub   BLOB NOT NULL,
-    kyber_prekey_sig   BLOB NOT NULL
+    kyber_prekey_sig   BLOB NOT NULL,
+    capabilities_json  TEXT NOT NULL DEFAULT '{}',
+    updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS one_time_prekeys (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    prekey_id  INTEGER NOT NULL,
+    prekey_pub BLOB NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, prekey_id)
+);
+
+CREATE TABLE IF NOT EXISTS one_time_kyber_prekeys (
+    user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kyber_prekey_id  INTEGER NOT NULL,
+    kyber_prekey_pub BLOB NOT NULL,
+    kyber_prekey_sig BLOB NOT NULL,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, kyber_prekey_id)
 );
 
 CREATE TABLE IF NOT EXISTS pending_messages (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    msg_id       TEXT NOT NULL UNIQUE,
+    msg_id       TEXT NOT NULL,
     to_user_id   INTEGER NOT NULL,
     from_user_id INTEGER NOT NULL,
     ciphertext   BLOB NOT NULL,
     group_id     TEXT,
-    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (msg_id, to_user_id)
 );
 
 CREATE TABLE IF NOT EXISTS attachments (
@@ -96,6 +121,7 @@ CREATE TABLE IF NOT EXISTS admin_events (
 CREATE INDEX IF NOT EXISTS idx_pending_to_user ON pending_messages (to_user_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments (created_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_uploader ON attachments (uploader_id);
 CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
 """
 
@@ -104,10 +130,10 @@ CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
 def get_conn() -> sqlite3.Connection:
     """返回一个已开启外键约束、WAL 与超时设置、提交后自动关闭的连接。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5.0)
+    conn = sqlite3.connect(DB_PATH, timeout=8.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA busy_timeout = 8000")
     try:
         yield conn
         conn.commit()
@@ -119,23 +145,86 @@ SETTING_SHOW_USERS = "show_users"
 SETTING_SHOW_ONLINE = "show_online"
 
 
+def _pending_has_single_col_msg_id_unique(conn: sqlite3.Connection) -> bool:
+    """检测旧版 pending_messages 是否仍使用单列 UNIQUE(msg_id) 约束。"""
+    idx_rows = conn.execute("PRAGMA index_list(pending_messages)").fetchall()
+    for idx in idx_rows:
+        if not idx["unique"]:
+            continue
+        idx_name = idx["name"]
+        cols = [
+            r["name"]
+            for r in conn.execute(f"PRAGMA index_info('{idx_name}')").fetchall()
+        ]
+        if cols == ["msg_id"]:
+            return True
+    return False
+
+
 def init_db() -> None:
     ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
-        # 兼容既有数据库：为 pending_messages 补充可选 group_id 列，用于退群时清理该群离线密文
-        cols = {
+
+        # 1. 兼容旧库：补全 pending_messages.group_id 列并升级为 UNIQUE(msg_id, to_user_id)
+        pm_cols = {
             r["name"]
             for r in conn.execute("PRAGMA table_info(pending_messages)").fetchall()
         }
-        if "group_id" not in cols:
+        if "group_id" not in pm_cols:
             conn.execute("ALTER TABLE pending_messages ADD COLUMN group_id TEXT")
+
+        if _pending_has_single_col_msg_id_unique(conn):
+            conn.execute(
+                """
+                CREATE TABLE pending_messages_v2 (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    msg_id       TEXT NOT NULL,
+                    to_user_id   INTEGER NOT NULL,
+                    from_user_id INTEGER NOT NULL,
+                    ciphertext   BLOB NOT NULL,
+                    group_id     TEXT,
+                    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                    UNIQUE (msg_id, to_user_id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO pending_messages_v2
+                    (id, msg_id, to_user_id, from_user_id, ciphertext, group_id, created_at)
+                SELECT id, msg_id, to_user_id, from_user_id, ciphertext, group_id, created_at
+                FROM pending_messages
+                """
+            )
+            conn.execute("DROP TABLE pending_messages")
+            conn.execute("ALTER TABLE pending_messages_v2 RENAME TO pending_messages")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pending_to_user "
+                "ON pending_messages (to_user_id, id)"
+            )
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pending_to_user_group "
             "ON pending_messages (to_user_id, group_id)"
         )
-        # 初始化两项独立的服务器管理员功能开关（默认开启，已存在则保留管理员设定）
+
+        # 2. 兼容旧库：补全 key_bundles.capabilities_json 与 updated_at 列
+        kb_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(key_bundles)").fetchall()
+        }
+        if "capabilities_json" not in kb_cols:
+            conn.execute(
+                "ALTER TABLE key_bundles ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        if "updated_at" not in kb_cols:
+            conn.execute(
+                "ALTER TABLE key_bundles ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"
+            )
+
+        # 3. 初始化两项独立的服务器管理员功能开关（默认开启，已存在则保留管理员设定）
         conn.execute(
             "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
             (SETTING_SHOW_USERS,),
@@ -144,6 +233,290 @@ def init_db() -> None:
             "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
             (SETTING_SHOW_ONLINE,),
         )
+
+
+def _count_prekeys_conn(conn: sqlite3.Connection, user_id: int) -> dict[str, int]:
+    ec_cnt = conn.execute(
+        "SELECT COUNT(*) FROM one_time_prekeys WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()[0]
+    pq_cnt = conn.execute(
+        "SELECT COUNT(*) FROM one_time_kyber_prekeys WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()[0]
+    return {
+        "opk_remaining": int(ec_cnt),
+        "kyber_opk_remaining": int(pq_cnt),
+    }
+
+
+def get_prekey_counts(user_id: int) -> dict[str, int]:
+    with get_conn() as conn:
+        return _count_prekeys_conn(conn, user_id)
+
+
+def upsert_key_bundle_and_opks(
+    *,
+    user_id: int,
+    registration_id: int,
+    device_id: int,
+    identity_pub: bytes,
+    signed_prekey_id: int,
+    signed_prekey_pub: bytes,
+    signed_prekey_sig: bytes,
+    fallback_prekey_id: int,
+    fallback_prekey_pub: bytes,
+    last_resort_kyber_id: int,
+    last_resort_kyber_pub: bytes,
+    last_resort_kyber_sig: bytes,
+    one_time_prekeys: list[tuple[int, bytes]],
+    one_time_kyber_prekeys: list[tuple[int, bytes, bytes]],
+    capabilities: dict[str, bool] | None = None,
+) -> dict[str, int]:
+    """更新用户主公钥包（含 Last-Resort Kyber 与能力声明）并批量入库一次性预钥池。"""
+    cap_json = json.dumps(capabilities or {}, ensure_ascii=False)
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT identity_pub FROM key_bundles WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if existing is not None and bytes(existing["identity_pub"]) != identity_pub:
+            # 用户重置了身份钥：清空旧身份关联的一次性预钥池，防止返回签名失效的旧预钥
+            conn.execute("DELETE FROM one_time_prekeys WHERE user_id = ?", (user_id,))
+            conn.execute(
+                "DELETE FROM one_time_kyber_prekeys WHERE user_id = ?",
+                (user_id,),
+            )
+
+        conn.execute(
+            """
+            INSERT INTO key_bundles (
+                user_id, registration_id, device_id, identity_pub,
+                signed_prekey_id, signed_prekey_pub, signed_prekey_sig,
+                prekey_id, prekey_pub,
+                kyber_prekey_id, kyber_prekey_pub, kyber_prekey_sig,
+                capabilities_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(user_id) DO UPDATE SET
+                registration_id = excluded.registration_id,
+                device_id = excluded.device_id,
+                identity_pub = excluded.identity_pub,
+                signed_prekey_id = excluded.signed_prekey_id,
+                signed_prekey_pub = excluded.signed_prekey_pub,
+                signed_prekey_sig = excluded.signed_prekey_sig,
+                prekey_id = excluded.prekey_id,
+                prekey_pub = excluded.prekey_pub,
+                kyber_prekey_id = excluded.kyber_prekey_id,
+                kyber_prekey_pub = excluded.kyber_prekey_pub,
+                kyber_prekey_sig = excluded.kyber_prekey_sig,
+                capabilities_json = excluded.capabilities_json,
+                updated_at = datetime('now')
+            """,
+            (
+                user_id,
+                registration_id,
+                device_id,
+                identity_pub,
+                signed_prekey_id,
+                signed_prekey_pub,
+                signed_prekey_sig,
+                fallback_prekey_id,
+                fallback_prekey_pub,
+                last_resort_kyber_id,
+                last_resort_kyber_pub,
+                last_resort_kyber_sig,
+                cap_json,
+            ),
+        )
+
+        if one_time_prekeys:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO one_time_prekeys (user_id, prekey_id, prekey_pub)
+                VALUES (?, ?, ?)
+                """,
+                [(user_id, pid, pub) for pid, pub in one_time_prekeys],
+            )
+        elif fallback_prekey_id > 0 and fallback_prekey_pub:
+            # 兼容 v1.2.0 旧客户端仅上传单个 prekey_id 的行为
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO one_time_prekeys (user_id, prekey_id, prekey_pub)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, fallback_prekey_id, fallback_prekey_pub),
+            )
+
+        if one_time_kyber_prekeys:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO one_time_kyber_prekeys
+                    (user_id, kyber_prekey_id, kyber_prekey_pub, kyber_prekey_sig)
+                VALUES (?, ?, ?, ?)
+                """,
+                [
+                    (user_id, kid, kpub, ksig)
+                    for kid, kpub, ksig in one_time_kyber_prekeys
+                ],
+            )
+
+        # 裁剪超出池上限的最旧一次性预钥，防止恶意无限堆积
+        conn.execute(
+            """
+            DELETE FROM one_time_prekeys
+            WHERE user_id = ? AND prekey_id NOT IN (
+                SELECT prekey_id FROM one_time_prekeys
+                WHERE user_id = ?
+                ORDER BY rowid DESC
+                LIMIT ?
+            )
+            """,
+            (user_id, user_id, MAX_OPK_POOL_PER_USER),
+        )
+        conn.execute(
+            """
+            DELETE FROM one_time_kyber_prekeys
+            WHERE user_id = ? AND kyber_prekey_id NOT IN (
+                SELECT kyber_prekey_id FROM one_time_kyber_prekeys
+                WHERE user_id = ?
+                ORDER BY rowid DESC
+                LIMIT ?
+            )
+            """,
+            (user_id, user_id, MAX_OPK_POOL_PER_USER),
+        )
+        return _count_prekeys_conn(conn, user_id)
+
+
+def consume_user_key_bundle(
+    username: str,
+    *,
+    allow_null_opk: bool = False,
+) -> tuple[dict, int, dict[str, int]] | None:
+    """在 BEGIN IMMEDIATE 写事务中原子弹出一个一次性 EC 预钥与一个一次性 Kyber 预钥。
+
+    - 若一次性 Kyber 预钥池为空，自动回退使用 key_bundles 中的 Last-Resort Kyber 预钥；
+    - 若一次性 EC 预钥池为空：
+      * 新客户端（`allow_null_opk=True`，`?v=2`）返回 `prekey_id=None, prekey_pub=None`；
+      * 旧客户端（`allow_null_opk=False`，`v1.2.0`）回退返回 `key_bundles.prekey_id/pub` 避免非空类型转换崩溃。
+    """
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=8.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 8000")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT kb.*
+            FROM key_bundles kb JOIN users u ON u.id = kb.user_id
+            WHERE u.username = ?
+            """,
+            (username,),
+        ).fetchone()
+        if row is None:
+            conn.execute("ROLLBACK")
+            return None
+
+        target_uid = int(row["user_id"])
+
+        ec_row = conn.execute(
+            """
+            SELECT prekey_id, prekey_pub
+            FROM one_time_prekeys
+            WHERE user_id = ?
+            ORDER BY rowid ASC
+            LIMIT 1
+            """,
+            (target_uid,),
+        ).fetchone()
+        if ec_row is not None:
+            conn.execute(
+                "DELETE FROM one_time_prekeys WHERE user_id = ? AND prekey_id = ?",
+                (target_uid, ec_row["prekey_id"]),
+            )
+            out_prekey_id: int | None = int(ec_row["prekey_id"])
+            out_prekey_pub: str | None = base64.b64encode(ec_row["prekey_pub"]).decode()
+        elif allow_null_opk or int(row["prekey_id"]) <= 0 or len(row["prekey_pub"]) == 0:
+            out_prekey_id = None
+            out_prekey_pub = None
+        else:
+            out_prekey_id = int(row["prekey_id"])
+            out_prekey_pub = base64.b64encode(row["prekey_pub"]).decode()
+
+        pq_row = conn.execute(
+            """
+            SELECT kyber_prekey_id, kyber_prekey_pub, kyber_prekey_sig
+            FROM one_time_kyber_prekeys
+            WHERE user_id = ?
+            ORDER BY rowid ASC
+            LIMIT 1
+            """,
+            (target_uid,),
+        ).fetchone()
+        if pq_row is not None:
+            conn.execute(
+                "DELETE FROM one_time_kyber_prekeys WHERE user_id = ? AND kyber_prekey_id = ?",
+                (target_uid, pq_row["kyber_prekey_id"]),
+            )
+            out_kyber_id = int(pq_row["kyber_prekey_id"])
+            out_kyber_pub = base64.b64encode(pq_row["kyber_prekey_pub"]).decode()
+            out_kyber_sig = base64.b64encode(pq_row["kyber_prekey_sig"]).decode()
+        else:
+            out_kyber_id = int(row["kyber_prekey_id"])
+            out_kyber_pub = base64.b64encode(row["kyber_prekey_pub"]).decode()
+            out_kyber_sig = base64.b64encode(row["kyber_prekey_sig"]).decode()
+
+        counts = _count_prekeys_conn(conn, target_uid)
+        conn.execute("COMMIT")
+
+        try:
+            capabilities = json.loads(row["capabilities_json"] or "{}")
+            if not isinstance(capabilities, dict):
+                capabilities = {}
+        except Exception:
+            capabilities = {}
+
+        bundle = {
+            "username": username,
+            "registration_id": int(row["registration_id"]),
+            "device_id": int(row["device_id"]),
+            "identity_pub": base64.b64encode(row["identity_pub"]).decode(),
+            "signed_prekey_id": int(row["signed_prekey_id"]),
+            "signed_prekey_pub": base64.b64encode(row["signed_prekey_pub"]).decode(),
+            "signed_prekey_sig": base64.b64encode(row["signed_prekey_sig"]).decode(),
+            "prekey_id": out_prekey_id,
+            "prekey_pub": out_prekey_pub,
+            "kyber_prekey_id": out_kyber_id,
+            "kyber_prekey_pub": out_kyber_pub,
+            "kyber_prekey_sig": out_kyber_sig,
+            "capabilities": capabilities,
+        }
+        return bundle, target_uid, counts
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def get_user_attachment_usage_bytes(user_id: int) -> int:
+    """统计指定用户当前未过期加密附件的总占用字节数。"""
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COALESCE(SUM(size), 0) AS total
+            FROM attachments
+            WHERE uploader_id = ?
+              AND created_at >= datetime('now', ?)
+            """,
+            (user_id, f"-{ATTACHMENT_RETENTION_DAYS} days"),
+        ).fetchone()
+        return int(row["total"]) if row is not None else 0
 
 
 def _read_features_from_conn(conn: sqlite3.Connection) -> dict[str, bool]:
@@ -200,7 +573,7 @@ def cleanup_pending_messages() -> int:
             DELETE FROM pending_messages
             WHERE created_at < datetime('now', ?)
             """,
-            (f'-{PENDING_RETENTION_DAYS} days',),
+            (f"-{PENDING_RETENTION_DAYS} days",),
         )
         return cur.rowcount
 
@@ -213,7 +586,7 @@ def cleanup_expired_attachments() -> int:
             SELECT id FROM attachments
             WHERE created_at < datetime('now', ?)
             """,
-            (f'-{ATTACHMENT_RETENTION_DAYS} days',),
+            (f"-{ATTACHMENT_RETENTION_DAYS} days",),
         ).fetchall()
         if not rows:
             return 0
@@ -305,7 +678,7 @@ def pop_admin_events(limit: int = 100) -> list[dict]:
 
 
 def delete_user_cascade(username: str) -> dict:
-    """彻底删除用户账号及其会话、公钥、离线队列、上传附件与群成员关系，并投递即时下线事件。"""
+    """彻底删除用户账号及其会话、公钥、预钥池、离线队列、上传附件与群成员关系，并投递即时下线事件。"""
     target_name = username.strip()
     if not target_name:
         raise ValueError("用户名不能为空")
@@ -334,6 +707,8 @@ def delete_user_cascade(username: str) -> dict:
             (uid, uid),
         )
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM one_time_prekeys WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM one_time_kyber_prekeys WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM key_bundles WHERE user_id = ?", (uid,))
         conn.execute("DELETE FROM online_presence WHERE user_id = ?", (uid,))
 

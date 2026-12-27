@@ -1,7 +1,10 @@
-"""FastAPI 应用：登录、令牌验证、公钥包、WebSocket 消息通道。"""
+"""FastAPI 应用：认证、双维限流与防枚举、多预钥池 PQXDH、附件配额、WebSocket 通道。"""
 import asyncio
 import base64
+import binascii
 import json
+import logging
+import os
 import re
 import uuid
 from contextlib import asynccontextmanager
@@ -9,61 +12,77 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import messaging, security
 from .db import (
     ATTACHMENTS_DIR,
+    LOW_PREKEY_THRESHOLD,
     cleanup_expired_attachments,
     cleanup_expired_sessions,
     cleanup_pending_messages,
     clear_online_presence,
+    consume_user_key_bundle,
     get_conn,
+    get_prekey_counts,
     get_server_features,
+    get_user_attachment_usage_bytes,
     init_db,
     pop_admin_events,
+    upsert_key_bundle_and_opks,
 )
 
+logger = logging.getLogger("uvicorn")
+
 SESSION_DAYS = 30
-MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50 MB 加密附件上限
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 单文件 50 MB 加密附件上限
+_QUOTA_MB = max(50, int(os.environ.get("E2EE_USER_ATTACHMENT_QUOTA_MB", "500")))
+USER_ATTACHMENT_QUOTA_BYTES = _QUOTA_MB * 1024 * 1024  # 单用户默认 500 MB 暂存总配额
 _SAFE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
-# 过期会话与未投递密文的清理间隔（秒）。
-_CLEANUP_INTERVAL_SECONDS = 60 * 60  # 每小时
+# 仅在显式设置 E2EE_ENABLE_DOCS=1 时暴露 Swagger / OpenAPI 文档
+_ENABLE_DOCS = os.environ.get("E2EE_ENABLE_DOCS", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+_CLEANUP_INTERVAL_SECONDS = 60 * 60
+_CONFIG_WATCH_INTERVAL_SECONDS = 2.0
+
+
+def _run_periodic_cleanup_sync() -> tuple[int, int]:
+    cleanup_expired_sessions()
+    removed = cleanup_pending_messages()
+    removed_att = cleanup_expired_attachments()
+    return removed, removed_att
 
 
 async def _cleanup_loop() -> None:
-    """后台周期任务：清理过期会话令牌与超期未投递密文。"""
+    """后台周期任务：清理过期会话令牌、超期离线密文与超期加密附件。"""
     while True:
         await asyncio.sleep(_CLEANUP_INTERVAL_SECONDS)
         try:
-            cleanup_expired_sessions()
-            removed = cleanup_pending_messages()
-            removed_att = cleanup_expired_attachments()
+            removed, removed_att = await asyncio.to_thread(_run_periodic_cleanup_sync)
             if removed or removed_att:
-                import logging
-
-                logging.getLogger("uvicorn").info(
+                logger.info(
                     "cleaned %d expired pending messages, %d expired attachments",
                     removed,
                     removed_att,
                 )
         except Exception:
-            # 清理失败不影响主流程
-            import logging
-
-            logging.getLogger("uvicorn").exception("cleanup loop error")
+            logger.exception("cleanup loop error")
 
 
-# 管理员通过 manage.py 修改开关或创建新用户时的轮询同步间隔（秒）。
-_CONFIG_WATCH_INTERVAL_SECONDS = 2.0
-
-
-def _read_users_signature(conn) -> tuple[int, int]:
-    row = conn.execute(
-        "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM users"
-    ).fetchone()
-    return (int(row["cnt"]), int(row["max_id"]))
+def _poll_config_and_events_sync() -> tuple[dict[str, bool], tuple[int, int], list[dict]]:
+    with get_conn() as conn:
+        features = get_server_features(conn)
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM users"
+        ).fetchone()
+        users_sig = (int(row["cnt"]), int(row["max_id"]))
+    events = pop_admin_events()
+    return features, users_sig, events
 
 
 async def _config_watch_loop() -> None:
@@ -71,30 +90,30 @@ async def _config_watch_loop() -> None:
     last_features: dict[str, bool] | None = None
     last_users_sig: tuple[int, int] | None = None
     try:
-        with get_conn() as conn:
-            last_features = get_server_features(conn)
-            last_users_sig = _read_users_signature(conn)
+        f0, u0, _ = await asyncio.to_thread(_poll_config_and_events_sync)
+        last_features = f0
+        last_users_sig = u0
     except Exception:
         pass
 
     while True:
         await asyncio.sleep(_CONFIG_WATCH_INTERVAL_SECONDS)
         try:
-            with get_conn() as conn:
-                features = get_server_features(conn)
-                users_sig = _read_users_signature(conn)
+            features, users_sig, events = await asyncio.to_thread(
+                _poll_config_and_events_sync
+            )
             if last_features is not None and features != last_features:
                 last_features = features
                 await messaging.broadcast_server_config(features)
             else:
                 last_features = features
+
             if last_users_sig is not None and users_sig != last_users_sig:
                 last_users_sig = users_sig
                 await messaging.broadcast_users_updated()
             else:
                 last_users_sig = users_sig
 
-            events = pop_admin_events()
             for ev in events:
                 ev_type = ev.get("type")
                 payload = ev.get("payload") or {}
@@ -126,9 +145,7 @@ async def _config_watch_loop() -> None:
                             [int(x) for x in mids if isinstance(x, int)],
                         )
         except Exception:
-            import logging
-
-            logging.getLogger("uvicorn").exception("config watch loop error")
+            logger.exception("config watch loop error")
 
 
 @asynccontextmanager
@@ -147,13 +164,40 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="E2EE Chat Server", lifespan=lifespan)
+app = FastAPI(
+    title="E2EE Chat Server",
+    lifespan=lifespan,
+    docs_url="/docs" if _ENABLE_DOCS else None,
+    redoc_url="/redoc" if _ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if _ENABLE_DOCS else None,
+)
 
 
-# ---------- 认证 ----------
+# ---------- 认证与客户端真实 IP 提取 ----------
+
+_TRUSTED_LOCAL_PEERS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _extract_client_ip(request: Request) -> str:
+    """仅当直连对端为本机反向代理（如 Nginx 127.0.0.1）时才信任转发头中的真实客户端 IP。"""
+    peer = request.client.host if request.client else "unknown"
+    if peer in _TRUSTED_LOCAL_PEERS:
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            return cf_ip[:64]
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip[:64]
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()[:64]
+    return peer
+
 
 def _validate_token(token: str) -> dict | None:
     """验证令牌，返回 {'user_id', 'username'} 或 None。"""
+    if not token or len(token) > 256:
+        return None
     token_hash = security.hash_token(token)
     with get_conn() as conn:
         row = conn.execute(
@@ -168,7 +212,7 @@ def _validate_token(token: str) -> dict | None:
         return None
     if datetime.fromisoformat(row["expires_at"]) < datetime.now(timezone.utc):
         return None
-    return {"user_id": row["user_id"], "username": row["username"]}
+    return {"user_id": int(row["user_id"]), "username": row["username"]}
 
 
 def get_current_user(authorization: str | None = Header(default=None)) -> dict:
@@ -193,9 +237,12 @@ class LoginResponse(BaseModel):
 
 
 @app.post("/api/login", response_model=LoginResponse)
-def login(req: LoginRequest) -> LoginResponse:
+def login(req: LoginRequest, request: Request) -> LoginResponse:
     username = req.username.strip()
-    if security.is_rate_limited(username):
+    client_ip = _extract_client_ip(request)
+    if not username or len(username) > 64:
+        raise HTTPException(status_code=400, detail="用户名格式无效")
+    if security.is_rate_limited(username, client_ip):
         raise HTTPException(status_code=429, detail="尝试次数过多，请稍后再试")
 
     with get_conn() as conn:
@@ -204,15 +251,22 @@ def login(req: LoginRequest) -> LoginResponse:
             (username,),
         ).fetchone()
 
-    if row is None or not security.verify_password(row["password_hash"], req.password):
-        security.record_failure(username)
+    if row is None:
+        security.verify_dummy_password(req.password)
+        security.record_failure(username, client_ip)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
-    security.reset_attempts(username)
+    if not security.verify_password(row["password_hash"], req.password):
+        security.record_failure(username, client_ip)
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+
+    security.reset_attempts(username, client_ip)
 
     token = security.generate_token()
     token_hash = security.hash_token(token)
-    expires_at = (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)).isoformat()
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)
+    ).isoformat()
 
     with get_conn() as conn:
         conn.execute(
@@ -305,7 +359,6 @@ def query_users_presence(
     online_names = {
         r["username"] for r in rows if messaging.manager.is_online(r["id"])
     }
-    # 对离线用户与不存在用户名统一返回 False，避免关闭 show_users 时通过在线查询枚举离线账号
     return {
         "show_online": True,
         "presence": {name: (name in online_names) for name in cleaned},
@@ -322,94 +375,179 @@ def logout(authorization: str | None = Header(default=None)) -> dict:
     return {"status": "ok"}
 
 
-# ---------- 公钥包 ----------
+# ---------- 公钥包与多一次性预钥池（标准 PQXDH，向下兼容 v1.2.0） ----------
+
+class OneTimePreKeyItem(BaseModel):
+    prekey_id: int
+    prekey_pub: str
+
+
+class OneTimeKyberPreKeyItem(BaseModel):
+    kyber_prekey_id: int
+    kyber_prekey_pub: str
+    kyber_prekey_sig: str
+
 
 class KeyBundleUpload(BaseModel):
     registration_id: int
     device_id: int = 1
-    identity_pub: str          # base64
+    identity_pub: str
     signed_prekey_id: int
-    signed_prekey_pub: str     # base64
-    signed_prekey_sig: str     # base64
-    prekey_id: int
-    prekey_pub: str            # base64
+    signed_prekey_pub: str
+    signed_prekey_sig: str
+    prekey_id: int | None = None
+    prekey_pub: str | None = None
     kyber_prekey_id: int
-    kyber_prekey_pub: str      # base64
-    kyber_prekey_sig: str      # base64
+    kyber_prekey_pub: str
+    kyber_prekey_sig: str
+    one_time_prekeys: list[OneTimePreKeyItem] = Field(default_factory=list)
+    one_time_kyber_prekeys: list[OneTimeKyberPreKeyItem] = Field(default_factory=list)
+    capabilities: dict[str, bool] = Field(default_factory=dict)
 
 
-def _b64(s: str) -> bytes:
-    return base64.b64decode(s)
+def _decode_b64_checked(
+    field_name: str,
+    raw: str,
+    *,
+    min_len: int = 16,
+    max_len: int = 4096,
+) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(status_code=400, detail=f"密钥字段 {field_name} 不能为空")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail=f"密钥字段 {field_name} Base64 格式无效")
+    if len(data) < min_len or len(data) > max_len:
+        raise HTTPException(status_code=400, detail=f"密钥字段 {field_name} 长度超出合法范围")
+    return data
+
+
+def _check_key_id(field_name: str, val: int) -> int:
+    if val < 0 or val > 0x7FFFFFFF:
+        raise HTTPException(status_code=400, detail=f"密钥 ID {field_name} 超出合法范围")
+    return val
 
 
 @app.post("/api/keys")
 def upload_keys(req: KeyBundleUpload, user: dict = Depends(get_current_user)) -> dict:
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO key_bundles (
-                user_id, registration_id, device_id, identity_pub,
-                signed_prekey_id, signed_prekey_pub, signed_prekey_sig,
-                prekey_id, prekey_pub,
-                kyber_prekey_id, kyber_prekey_pub, kyber_prekey_sig
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                registration_id = excluded.registration_id,
-                device_id = excluded.device_id,
-                identity_pub = excluded.identity_pub,
-                signed_prekey_id = excluded.signed_prekey_id,
-                signed_prekey_pub = excluded.signed_prekey_pub,
-                signed_prekey_sig = excluded.signed_prekey_sig,
-                prekey_id = excluded.prekey_id,
-                prekey_pub = excluded.prekey_pub,
-                kyber_prekey_id = excluded.kyber_prekey_id,
-                kyber_prekey_pub = excluded.kyber_prekey_pub,
-                kyber_prekey_sig = excluded.kyber_prekey_sig
-            """,
-            (
-                user["user_id"], req.registration_id, req.device_id,
-                _b64(req.identity_pub),
-                req.signed_prekey_id, _b64(req.signed_prekey_pub),
-                _b64(req.signed_prekey_sig),
-                req.prekey_id, _b64(req.prekey_pub),
-                req.kyber_prekey_id, _b64(req.kyber_prekey_pub),
-                _b64(req.kyber_prekey_sig),
-            ),
+    if len(req.one_time_prekeys) > 128 or len(req.one_time_kyber_prekeys) > 128:
+        raise HTTPException(status_code=400, detail="单次上传预钥数量超出上限")
+
+    _check_key_id("registration_id", req.registration_id)
+    _check_key_id("signed_prekey_id", req.signed_prekey_id)
+    _check_key_id("kyber_prekey_id", req.kyber_prekey_id)
+
+    identity_pub = _decode_b64_checked("identity_pub", req.identity_pub, min_len=32, max_len=64)
+    signed_pub = _decode_b64_checked("signed_prekey_pub", req.signed_prekey_pub, min_len=32, max_len=64)
+    signed_sig = _decode_b64_checked("signed_prekey_sig", req.signed_prekey_sig, min_len=32, max_len=128)
+    kyber_pub = _decode_b64_checked("kyber_prekey_pub", req.kyber_prekey_pub, min_len=512, max_len=3072)
+    kyber_sig = _decode_b64_checked("kyber_prekey_sig", req.kyber_prekey_sig, min_len=32, max_len=128)
+
+    ec_opks: list[tuple[int, bytes]] = []
+    for item in req.one_time_prekeys:
+        _check_key_id("one_time_prekeys.prekey_id", item.prekey_id)
+        if item.prekey_id <= 0:
+            raise HTTPException(status_code=400, detail="一次性预钥 ID 必须为正整数")
+        pub = _decode_b64_checked("one_time_prekeys.prekey_pub", item.prekey_pub, min_len=32, max_len=64)
+        ec_opks.append((item.prekey_id, pub))
+
+    pq_opks: list[tuple[int, bytes, bytes]] = []
+    for item in req.one_time_kyber_prekeys:
+        _check_key_id("one_time_kyber_prekeys.kyber_prekey_id", item.kyber_prekey_id)
+        if item.kyber_prekey_id <= 0:
+            raise HTTPException(status_code=400, detail="一次性 Kyber 预钥 ID 必须为正整数")
+        kpub = _decode_b64_checked(
+            "one_time_kyber_prekeys.kyber_prekey_pub",
+            item.kyber_prekey_pub,
+            min_len=512,
+            max_len=3072,
         )
-    return {"status": "ok"}
+        ksig = _decode_b64_checked(
+            "one_time_kyber_prekeys.kyber_prekey_sig",
+            item.kyber_prekey_sig,
+            min_len=32,
+            max_len=128,
+        )
+        pq_opks.append((item.kyber_prekey_id, kpub, ksig))
+
+    if req.prekey_id is not None and req.prekey_pub is not None:
+        _check_key_id("prekey_id", req.prekey_id)
+        fallback_pid = req.prekey_id
+        fallback_pub = _decode_b64_checked("prekey_pub", req.prekey_pub, min_len=32, max_len=64)
+    elif ec_opks:
+        fallback_pid, fallback_pub = ec_opks[0]
+    else:
+        fallback_pid = 0
+        fallback_pub = b""
+
+    clean_caps = {
+        str(k)[:48]: bool(v)
+        for k, v in list(req.capabilities.items())[:16]
+    }
+
+    counts = upsert_key_bundle_and_opks(
+        user_id=user["user_id"],
+        registration_id=req.registration_id,
+        device_id=req.device_id,
+        identity_pub=identity_pub,
+        signed_prekey_id=req.signed_prekey_id,
+        signed_prekey_pub=signed_pub,
+        signed_prekey_sig=signed_sig,
+        fallback_prekey_id=fallback_pid,
+        fallback_prekey_pub=fallback_pub,
+        last_resort_kyber_id=req.kyber_prekey_id,
+        last_resort_kyber_pub=kyber_pub,
+        last_resort_kyber_sig=kyber_sig,
+        one_time_prekeys=ec_opks,
+        one_time_kyber_prekeys=pq_opks,
+        capabilities=clean_caps,
+    )
+    return {"status": "ok", **counts}
+
+
+@app.get("/api/keys-count")
+def get_my_keys_count(user: dict = Depends(get_current_user)) -> dict:
+    """查询当前登录用户在服务端剩余的一次性预钥数量。"""
+    return get_prekey_counts(user["user_id"])
 
 
 @app.get("/api/keys/{username}")
-def get_keys(username: str, user: dict = Depends(get_current_user)) -> dict:
-    with get_conn() as conn:
-        row = conn.execute(
-            """
-            SELECT kb.*
-            FROM key_bundles kb JOIN users u ON u.id = kb.user_id
-            WHERE u.username = ?
-            """,
-            (username,),
-        ).fetchone()
-    if row is None:
+async def get_keys(
+    username: str,
+    v: int = Query(default=1),
+    user: dict = Depends(get_current_user),
+) -> dict:
+    consumed = await asyncio.to_thread(
+        consume_user_key_bundle,
+        username,
+        allow_null_opk=(v >= 2),
+    )
+    if consumed is None:
         raise HTTPException(status_code=404, detail="未找到该用户的公钥包")
 
-    return {
-        "username": username,
-        "registration_id": row["registration_id"],
-        "device_id": row["device_id"],
-        "identity_pub": base64.b64encode(row["identity_pub"]).decode(),
-        "signed_prekey_id": row["signed_prekey_id"],
-        "signed_prekey_pub": base64.b64encode(row["signed_prekey_pub"]).decode(),
-        "signed_prekey_sig": base64.b64encode(row["signed_prekey_sig"]).decode(),
-        "prekey_id": row["prekey_id"],
-        "prekey_pub": base64.b64encode(row["prekey_pub"]).decode(),
-        "kyber_prekey_id": row["kyber_prekey_id"],
-        "kyber_prekey_pub": base64.b64encode(row["kyber_prekey_pub"]).decode(),
-        "kyber_prekey_sig": base64.b64encode(row["kyber_prekey_sig"]).decode(),
-    }
+    bundle, target_uid, counts = consumed
+    if (
+        counts["opk_remaining"] < LOW_PREKEY_THRESHOLD
+        or counts["kyber_opk_remaining"] < LOW_PREKEY_THRESHOLD
+    ):
+        await messaging.notify_prekeys_low(
+            target_uid,
+            counts["opk_remaining"],
+            counts["kyber_opk_remaining"],
+        )
+    return bundle
 
 
-# ---------- 加密附件（视频 / 文件密文暂存） ----------
+# ---------- 加密附件（视频 / 文件密文暂存，非阻塞流式写盘 + 配额控制） ----------
+
+def _record_attachment_db_sync(att_id: str, uploader_id: int, total: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO attachments (id, uploader_id, size) VALUES (?, ?, ?)",
+            (att_id, uploader_id, total),
+        )
+
 
 @app.post("/api/attachments")
 async def upload_attachment(
@@ -417,38 +555,65 @@ async def upload_attachment(
     user: dict = Depends(get_current_user),
 ) -> dict:
     """上传客户端已端到端加密的二进制密文，服务端不保存文件名与明文。"""
+    if not security.check_and_record_attachment_upload(user["user_id"]):
+        raise HTTPException(status_code=429, detail="上传附件过于频繁，请稍后再试")
+
+    used_bytes = await asyncio.to_thread(
+        get_user_attachment_usage_bytes, user["user_id"]
+    )
+    if used_bytes >= USER_ATTACHMENT_QUOTA_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
+        )
+
     ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     att_id = uuid.uuid4().hex
     target = ATTACHMENTS_DIR / f"{att_id}.bin"
     total = 0
+    buf = bytearray()
+    flush_threshold = 512 * 1024  # 512 KB 聚合下放工作线程写盘
+
+    f = await asyncio.to_thread(target.open, "wb")
     try:
-        with target.open("wb") as f:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > MAX_ATTACHMENT_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"附件过大，上限 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB",
-                    )
-                f.write(chunk)
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_ATTACHMENT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"附件过大，上限 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB",
+                )
+            if used_bytes + total > USER_ATTACHMENT_QUOTA_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
+                )
+            buf.extend(chunk)
+            if len(buf) >= flush_threshold:
+                to_write = bytes(buf)
+                buf.clear()
+                await asyncio.to_thread(f.write, to_write)
+        if buf:
+            await asyncio.to_thread(f.write, bytes(buf))
+            buf.clear()
     except HTTPException:
-        target.unlink(missing_ok=True)
+        await asyncio.to_thread(f.close)
+        await asyncio.to_thread(target.unlink, True)
         raise
     except Exception:
-        target.unlink(missing_ok=True)
+        await asyncio.to_thread(f.close)
+        await asyncio.to_thread(target.unlink, True)
         raise HTTPException(status_code=500, detail="上传附件失败")
+    else:
+        await asyncio.to_thread(f.close)
 
     if total == 0:
-        target.unlink(missing_ok=True)
+        await asyncio.to_thread(target.unlink, True)
         raise HTTPException(status_code=400, detail="附件为空")
 
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO attachments (id, uploader_id, size) VALUES (?, ?, ?)",
-            (att_id, user["user_id"], total),
-        )
+    await asyncio.to_thread(_record_attachment_db_sync, att_id, user["user_id"], total)
     return {"id": att_id, "size": total}
 
 
@@ -512,17 +677,9 @@ def _serialize_group(conn, group_id: str) -> dict | None:
     }
 
 
-@app.post("/api/groups")
-async def create_group(
-    req: CreateGroupRequest,
-    user: dict = Depends(get_current_user),
-) -> dict:
-    name = req.name.strip()
-    if not name or len(name) > 64:
-        raise HTTPException(status_code=400, detail="群名称长度需在 1~64 字符之间")
-
-    requested = {m.strip() for m in req.members if m.strip()}
-    requested.add(user["username"])
+def _create_group_sync(creator_id: int, creator_name: str, name: str, raw_members: list[str]) -> tuple[dict, list[int]]:
+    requested = {m.strip() for m in raw_members if isinstance(m, str) and m.strip()}
+    requested.add(creator_name)
     if len(requested) < 2:
         raise HTTPException(status_code=400, detail="群组至少需要 2 名成员")
 
@@ -532,7 +689,7 @@ async def create_group(
             f"SELECT id, username FROM users WHERE username IN ({placeholders})",
             tuple(requested),
         ).fetchall()
-        found = {r["username"]: r["id"] for r in rows}
+        found = {r["username"]: int(r["id"]) for r in rows}
         missing = sorted(requested - found.keys())
         if missing:
             raise HTTPException(
@@ -543,7 +700,7 @@ async def create_group(
         group_id = uuid.uuid4().hex
         conn.execute(
             "INSERT INTO groups (id, name, created_by) VALUES (?, ?, ?)",
-            (group_id, name, user["user_id"]),
+            (group_id, name, creator_id),
         )
         for uid in found.values():
             conn.execute(
@@ -551,10 +708,27 @@ async def create_group(
                 (group_id, uid),
             )
         result = _serialize_group(conn, group_id)
-        notify_ids = [uid for uid in found.values() if uid != user["user_id"]]
+        notify_ids = [uid for uid in found.values() if uid != creator_id]
+        return result, notify_ids
 
+
+@app.post("/api/groups")
+async def create_group(
+    req: CreateGroupRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    name = req.name.strip()
+    if not name or len(name) > 64:
+        raise HTTPException(status_code=400, detail="群名称长度需在 1~64 字符之间")
+    result, notify_ids = await asyncio.to_thread(
+        _create_group_sync,
+        user["user_id"],
+        user["username"],
+        name,
+        req.members,
+    )
     if notify_ids:
-        await messaging.notify_group_updated(group_id, notify_ids)
+        await messaging.notify_group_updated(result["id"], notify_ids)
     return result
 
 
@@ -596,19 +770,11 @@ def get_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
         return g
 
 
-@app.post("/api/groups/{group_id}/members")
-async def add_group_member(
-    group_id: str,
-    req: AddMemberRequest,
-    user: dict = Depends(get_current_user),
-) -> dict:
-    target_name = req.username.strip()
-    if not target_name:
-        raise HTTPException(status_code=400, detail="用户名不能为空")
+def _add_group_member_sync(actor_id: int, group_id: str, target_name: str) -> tuple[dict, list[int]]:
     with get_conn() as conn:
         is_member = conn.execute(
             "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
-            (group_id, user["user_id"]),
+            (group_id, actor_id),
         ).fetchone()
         if is_member is None:
             raise HTTPException(status_code=403, detail="非群成员无法邀请")
@@ -623,32 +789,44 @@ async def add_group_member(
             (group_id, target["id"]),
         )
         member_ids = [
-            r["user_id"]
+            int(r["user_id"])
             for r in conn.execute(
                 "SELECT user_id FROM group_members WHERE group_id = ?",
                 (group_id,),
             ).fetchall()
         ]
         result = _serialize_group(conn, group_id)
+        return result, member_ids
 
+
+@app.post("/api/groups/{group_id}/members")
+async def add_group_member(
+    group_id: str,
+    req: AddMemberRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    target_name = req.username.strip()
+    if not target_name:
+        raise HTTPException(status_code=400, detail="用户名不能为空")
+    result, member_ids = await asyncio.to_thread(
+        _add_group_member_sync, user["user_id"], group_id, target_name
+    )
     await messaging.notify_group_updated(group_id, member_ids)
     return result
 
 
-@app.delete("/api/groups/{group_id}/members/me")
-async def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
+def _leave_group_sync(user_id: int, group_id: str) -> list[int]:
     with get_conn() as conn:
         conn.execute(
             "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
-            (group_id, user["user_id"]),
+            (group_id, user_id),
         )
-        # 立即清理该用户在该群尚未投递的离线密文，确保退群后不会再收到该群任何消息
         conn.execute(
             "DELETE FROM pending_messages WHERE to_user_id = ? AND group_id = ?",
-            (user["user_id"], group_id),
+            (user_id, group_id),
         )
         remain_ids = [
-            r["user_id"]
+            int(r["user_id"])
             for r in conn.execute(
                 "SELECT user_id FROM group_members WHERE group_id = ?",
                 (group_id,),
@@ -656,31 +834,36 @@ async def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> 
         ]
         if not remain_ids:
             conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+        return remain_ids
 
+
+@app.delete("/api/groups/{group_id}/members/me")
+async def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
+    remain_ids = await asyncio.to_thread(
+        _leave_group_sync, user["user_id"], group_id
+    )
     if remain_ids:
         await messaging.notify_group_updated(group_id, remain_ids)
     return {"status": "ok"}
 
 
-@app.delete("/api/me/conversations")
-async def clear_my_conversations(user: dict = Depends(get_current_user)) -> dict:
-    """清除聊天记录时调用：退出所有已加入群聊并清空该用户服务端未投递密文队列。"""
+def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int]:
     notify_map: dict[str, list[int]] = {}
     with get_conn() as conn:
         gids = [
             r["group_id"]
             for r in conn.execute(
                 "SELECT group_id FROM group_members WHERE user_id = ?",
-                (user["user_id"],),
+                (user_id,),
             ).fetchall()
         ]
         conn.execute(
             "DELETE FROM group_members WHERE user_id = ?",
-            (user["user_id"],),
+            (user_id,),
         )
         for gid in gids:
             remain_ids = [
-                r["user_id"]
+                int(r["user_id"])
                 for r in conn.execute(
                     "SELECT user_id FROM group_members WHERE group_id = ?",
                     (gid,),
@@ -693,36 +876,47 @@ async def clear_my_conversations(user: dict = Depends(get_current_user)) -> dict
 
         cur = conn.execute(
             "DELETE FROM pending_messages WHERE to_user_id = ?",
-            (user["user_id"],),
+            (user_id,),
         )
-        cleared_pending = cur.rowcount
+        return notify_map, cur.rowcount
 
+
+@app.delete("/api/me/conversations")
+async def clear_my_conversations(user: dict = Depends(get_current_user)) -> dict:
+    """清除聊天记录时调用：退出所有已加入群聊并清空该用户服务端未投递密文队列。"""
+    notify_map, cleared_pending = await asyncio.to_thread(
+        _clear_conversations_sync, user["user_id"]
+    )
     for gid, member_ids in notify_map.items():
         await messaging.notify_group_updated(gid, member_ids)
 
     return {
         "status": "ok",
-        "left_groups": len(gids),
+        "left_groups": len(notify_map),
         "cleared_pending": cleared_pending,
     }
 
 
-# ---------- WebSocket ----------
+# ---------- WebSocket（彻底移除 ?token= 查询参数，仅允许 Header 或首帧鉴权） ----------
 
 _WS_AUTH_TIMEOUT_SECONDS = 5.0
 
 
 @app.websocket("/ws")
-async def ws_endpoint(websocket: WebSocket, token: str = Query(default="")):
-    # 1. 优先从 Authorization Header 获取令牌，其次兼容 query ?token=
-    if not token:
-        auth_header = websocket.headers.get("authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[len("Bearer "):]
+async def ws_endpoint(websocket: WebSocket):
+    # 严禁通过 URL 查询参数传递令牌，防止令牌落入 Nginx / CDN 访问日志
+    if websocket.query_params.get("token"):
+        await websocket.close(code=4401)
+        return
+
+    token = ""
+    auth_header = websocket.headers.get("authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[len("Bearer "):]
 
     accepted = False
     if not token:
-        # 2. 首帧鉴权：避免令牌出现在 URL 日志中
+        # 首帧鉴权：连接建立后 5 秒内必须发送 {"type": "auth", "token": "..."}
         await websocket.accept()
         accepted = True
         try:
@@ -739,7 +933,7 @@ async def ws_endpoint(websocket: WebSocket, token: str = Query(default="")):
             return
         token = str(data.get("token") or "")
 
-    user = _validate_token(token)
+    user = await asyncio.to_thread(_validate_token, token)
     if user is None:
         await websocket.close(code=4401)
         return

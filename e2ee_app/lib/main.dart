@@ -5,11 +5,13 @@ import 'package:libsignal/libsignal.dart';
 
 import 'app_info.dart';
 import 'pages/login_page.dart';
+import 'temp_cleanup.dart';
 import 'window_prefs.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LibSignal.init();
+  unawaited(TempPreviewCleaner.purgeAll());
   unawaited(WindowCloseBehavior.applySaved());
   runApp(const MyApp());
 }

@@ -315,11 +315,13 @@ def collect_snapshot(app_dir: Path, service_name: str) -> dict:
 
 
 def main() -> None:
-    if len(sys.argv) < 2:
+    embedded_b64 = "__E2EE_REQ_B64__"
+    raw_b64 = embedded_b64 if embedded_b64 != "__" + "E2EE_REQ_B64__" else (sys.argv[1] if len(sys.argv) >= 2 else "")
+    if not raw_b64:
         respond(False, error="缺少管理请求参数")
         return
     try:
-        req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+        req = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
     except Exception:
         respond(False, error="管理请求参数解码失败")
         return

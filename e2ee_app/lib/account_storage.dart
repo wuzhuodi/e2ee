@@ -101,6 +101,7 @@ class AccountStorageMigrator {
       await moveEnvelope('pin_wrapped_dek_$username', 'pin_wrapped_dek_$storageId');
       await moveRaw('pin_device_key_$username', 'pin_device_key_$storageId');
       await moveRaw('pin_fail_count_$username', 'pin_fail_count_$storageId');
+      await moveRaw('master_fail_state_$username', 'master_fail_state_$storageId');
       // 生物解锁元数据内已记录硬件密钥别名，可直接搬迁
       await moveRaw('bio_wrapped_dek_$username', 'bio_wrapped_dek_$storageId');
       await _storage.delete(key: 'bio_wrap_secret_$username');

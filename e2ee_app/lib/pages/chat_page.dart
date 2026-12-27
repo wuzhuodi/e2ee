@@ -7,15 +7,17 @@ import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../api.dart';
 import '../chat_client.dart';
 import '../crypto.dart';
 import '../error_utils.dart';
+import '../file_safety.dart';
 import '../image_utils.dart';
 import '../message_payload.dart';
 import '../notifications.dart';
+import '../temp_cleanup.dart';
 import 'video_player_page.dart';
 
 class _PendingAttachment {
@@ -813,29 +815,51 @@ class _ChatPageState extends State<ChatPage> {
     try {
       final bytes = await widget.client.downloadAndDecryptAttachment(m);
       if (!mounted) return;
-      final fileName = _sanitizeFileName(
+      final fileName = sanitizeAttachmentFileName(
         m.imageName,
         fallbackExt: m.isVideo ? '.mp4' : '.bin',
       );
 
-      // 桌面端：直接打开临时文件或弹出另存为
+      // 桌面端：严禁通过 cmd /c start 执行未知文件；仅安全白名单类型允许 Uri.file 预览，其余走另存为
       if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
-        if (openDirectly) {
-          final tempDir = await getTemporaryDirectory();
-          final outPath = p.join(tempDir.path, 'e2ee_${attId.substring(0, 8)}_$fileName');
-          await File(outPath).writeAsBytes(bytes, flush: true);
-          if (Platform.isWindows) {
-            await Process.run('cmd', ['/c', 'start', '', outPath]);
-          } else if (Platform.isMacOS) {
-            await Process.run('open', [outPath]);
-          } else {
-            await Process.run('xdg-open', [outPath]);
-          }
+        if (openDirectly && isSafeDirectPreviewFileName(fileName)) {
+          final tmpFile = await TempPreviewCleaner.createTempFile(
+            '${attId.substring(0, 8)}_$fileName',
+          );
+          await tmpFile.writeAsBytes(bytes, flush: true);
+          final launched = await launchUrl(Uri.file(tmpFile.path));
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已用系统默认程序打开: $fileName')),
+            SnackBar(
+              content: Text(
+                launched ? '已打开预览: $fileName' : '无法预览，请使用「另存为」保存文件',
+              ),
+            ),
           );
           return;
+        }
+        if (isDangerousExecutableFileName(fileName)) {
+          final proceed = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('安全提示'),
+              content: Text(
+                '文件「$fileName」属于可执行程序或脚本类型，可能包含恶意代码。\n'
+                '为保障设备安全，应用不会直接运行该文件。确认要将其保存到本地吗？',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('仍然另存为'),
+                ),
+              ],
+            ),
+          );
+          if (proceed != true || !mounted) return;
         }
         final ext = p.extension(fileName).replaceFirst('.', '').toLowerCase();
         final location = await getSaveLocation(
@@ -847,8 +871,23 @@ class _ChatPageState extends State<ChatPage> {
         if (location == null) return;
         await File(location.path).writeAsBytes(bytes, flush: true);
         if (!mounted) return;
+        final savedPath = location.path;
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已保存到: ${location.path}')),
+          SnackBar(
+            content: Text('已保存到: $savedPath'),
+            action: (Platform.isWindows || Platform.isMacOS)
+                ? SnackBarAction(
+                    label: '打开所在目录',
+                    onPressed: () {
+                      if (Platform.isWindows) {
+                        Process.run('explorer.exe', ['/select,$savedPath']);
+                      } else if (Platform.isMacOS) {
+                        Process.run('open', ['-R', savedPath]);
+                      }
+                    },
+                  )
+                : null,
+          ),
         );
         return;
       }
@@ -856,32 +895,33 @@ class _ChatPageState extends State<ChatPage> {
       // 移动端（Android / iOS）
       if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
         if (m.isVideo) {
-          final tempDir = await getTemporaryDirectory();
-          final tmpPath =
-              p.join(tempDir.path, 'e2ee_${attId.substring(0, 8)}_$fileName');
-          final tmpFile = File(tmpPath);
-          if (!await tmpFile.exists()) {
+          final tmpFile = await TempPreviewCleaner.createTempFile(
+            '${attId.substring(0, 8)}_$fileName',
+          );
+          try {
             await tmpFile.writeAsBytes(bytes, flush: true);
-          }
-          if (openDirectly) {
-            if (!mounted) return;
-            await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => VideoPlayerPage(
-                  file: tmpFile,
-                  title: fileName,
-                  onSave: (feedbackCtx) => _saveVideoFileToGallery(
-                    tmpPath,
-                    feedbackContext: feedbackCtx,
+            if (openDirectly) {
+              if (!mounted) return;
+              await Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => VideoPlayerPage(
+                    file: tmpFile,
+                    title: fileName,
+                    onSave: (feedbackCtx) => _saveVideoFileToGallery(
+                      tmpFile.path,
+                      feedbackContext: feedbackCtx,
+                    ),
                   ),
                 ),
-              ),
-            );
-            return;
+              );
+              return;
+            }
+            if (!mounted) return;
+            await _saveVideoFileToGallery(tmpFile.path, feedbackContext: context);
+          } finally {
+            await TempPreviewCleaner.deleteFileQuietly(tmpFile);
           }
-          if (!mounted) return;
-          await _saveVideoFileToGallery(tmpPath, feedbackContext: context);
           return;
         }
 

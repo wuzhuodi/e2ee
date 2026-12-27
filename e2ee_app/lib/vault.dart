@@ -402,8 +402,10 @@ class VaultManager {
 
   final Map<String, int> _masterFailCount = {};
   final Map<String, DateTime> _masterLockoutUntil = {};
+  final Set<String> _masterFailLoadedUsers = {};
 
   String _vaultMetaKey(String user) => 'vault_meta_$user';
+  String _masterFailStateKey(String user) => 'master_fail_state_$user';
   String _pinWrappedKey(String user) => 'pin_wrapped_dek_$user';
   String _pinDeviceKey(String user) => 'pin_device_key_$user';
   String _pinFailCountKey(String user) => 'pin_fail_count_$user';
@@ -452,6 +454,32 @@ class VaultManager {
     final diff = until.difference(_clock());
     if (diff <= Duration.zero) return 0;
     return (diff.inMilliseconds / 1000).ceil();
+  }
+
+  /// 从安全存储预热已持久化的主密码失败退避计数与截止时间，防止强杀重开绕过限流。
+  Future<int> loadPersistedMasterBackoffSeconds(String username) async {
+    await _ensureMasterFailStateLoaded(username);
+    return masterBackoffRemainingSeconds(username);
+  }
+
+  Future<void> _ensureMasterFailStateLoaded(String username) async {
+    if (_masterFailLoadedUsers.contains(username)) return;
+    _masterFailLoadedUsers.add(username);
+    try {
+      final raw = await _store.read(_masterFailStateKey(username));
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      final fails = (decoded['fails'] as num?)?.toInt() ?? 0;
+      final untilMs = (decoded['until_ms'] as num?)?.toInt() ?? 0;
+      if (fails > 0) {
+        _masterFailCount[username] = fails;
+      }
+      if (untilMs > 0) {
+        _masterLockoutUntil[username] =
+            DateTime.fromMillisecondsSinceEpoch(untilMs);
+      }
+    } catch (_) {}
   }
 
   Future<int> pinRemainingAttempts(String username) async {
@@ -530,8 +558,9 @@ class VaultManager {
     await _store.delete(_vaultMetaKey(username));
   }
 
-  /// 用本地主密码解锁保险库（内置渐进式错误退避延迟）。
+  /// 用本地主密码解锁保险库（内置跨重启持久化的渐进式错误退避延迟）。
   Future<VaultSession> unlock(String username, String password) async {
+    await _ensureMasterFailStateLoaded(username);
     final remain = masterBackoffRemainingSeconds(username);
     if (remain > 0) {
       throw VaultRateLimitedException(remain);
@@ -540,16 +569,25 @@ class VaultManager {
       final dek = await _unwrapDekWithPassword(username, password);
       _masterFailCount.remove(username);
       _masterLockoutUntil.remove(username);
+      await _store.delete(_masterFailStateKey(username));
       return await _buildSession(username, dek);
     } on VaultWrongPasswordException {
       final fails = (_masterFailCount[username] ?? 0) + 1;
       _masterFailCount[username] = fails;
       final delaySec =
           _masterBackoffSec[min(fails, _masterBackoffSec.length - 1)];
+      DateTime? until;
       if (delaySec > 0) {
-        _masterLockoutUntil[username] =
-            _clock().add(Duration(seconds: delaySec));
+        until = _clock().add(Duration(seconds: delaySec));
+        _masterLockoutUntil[username] = until;
       }
+      await _store.write(
+        _masterFailStateKey(username),
+        jsonEncode({
+          'fails': fails,
+          'until_ms': until?.millisecondsSinceEpoch ?? 0,
+        }),
+      );
       rethrow;
     }
   }
@@ -794,8 +832,10 @@ class VaultManager {
   Future<void> wipeVault(String username) async {
     _masterFailCount.remove(username);
     _masterLockoutUntil.remove(username);
+    _masterFailLoadedUsers.remove(username);
     await _deleteBioHardwareKeys(username);
     await _store.delete(_vaultMetaKey(username));
+    await _store.delete(_masterFailStateKey(username));
     await _store.delete(_pinWrappedKey(username));
     await _store.delete(_pinDeviceKey(username));
     await _store.delete(_pinFailCountKey(username));
