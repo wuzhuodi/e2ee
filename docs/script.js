@@ -82,7 +82,6 @@
   };
 
   async function hydrateLatestRelease() {
-    const versionEls = document.querySelectorAll("[data-release-version]");
     const dateEl = document.getElementById("release-date");
     try {
       const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
@@ -90,9 +89,8 @@
       });
       if (!res.ok) return;
       const data = await res.json();
-      if (!data || !data.tag_name) return;
+      if (!data) return;
 
-      versionEls.forEach((el) => (el.textContent = data.tag_name));
       if (dateEl && data.published_at) {
         const d = new Date(data.published_at);
         if (!Number.isNaN(d.getTime())) {

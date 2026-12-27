@@ -16,7 +16,6 @@
       <a class="brand" href="#">
         <img src="./favicon.svg" alt="E2EE App Logo" />
         <span>E2EE App</span>
-        <span class="brand-tag" data-release-version>v1.2.0</span>
       </a>
 
       <nav class="nav-links" aria-label="主导航">
@@ -258,10 +257,10 @@
 
         <div class="release-bar">
           <div>
-            当前最新正式版：<strong data-release-version>v1.2.0</strong>
-            <span id="release-date" style="color: var(--text-muted); margin-left: 8px;">GitHub Releases 自动同步</span>
+            自动获取最新正式版安装包
+            <span id="release-date" style="color: var(--text-muted); margin-left: 8px;">同步自 GitHub Releases</span>
           </div>
-          <a class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee/releases" target="_blank" rel="noopener">查看全部版本与更新日志 →</a>
+          <a class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee/releases" target="_blank" rel="noopener">前往 GitHub Releases →</a>
         </div>
 
         <div class="grid-4">
@@ -394,7 +393,7 @@ cd ../e2ee_admin
 flutter build windows --release
 
 # 触发 GitHub Actions 三平台自动构建发布
-git tag v1.2.0 && git push origin v1.2.0</code></pre>
+git tag vX.Y.Z && git push origin vX.Y.Z</code></pre>
           </div>
         </div>
       </div>
