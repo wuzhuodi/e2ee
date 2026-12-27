@@ -1,5 +1,7 @@
 # E2EE App
 
+> 项目主页：<https://wuzhuodi.github.io/e2ee/>
+
 基于 Signal 协议（X3DH + Double Ratchet + Kyber 后量子）的端到端加密聊天应用，支持 1 对 1 与小规模群组聊天，可收发文字、图片、视频与文件。
 
 ## 能做什么

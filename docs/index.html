@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>E2EE App — 基于 Signal 协议的开源自托管端到端加密聊天应用</title>
+  <meta name="description" content="基于 Signal 协议（X3DH + Double Ratchet + Kyber 后量子）的跨平台自托管端到端加密聊天应用，支持 Android / iOS / Windows 客户端与 Windows SSH 远程管理端。" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="bg-mesh" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#">
+        <img src="./favicon.svg" alt="E2EE App Logo" />
+        <span>E2EE App</span>
+        <span class="brand-tag" data-release-version>v1.2.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#features">核心特性</a>
+        <a href="#architecture">安全架构</a>
+        <a href="#download">客户端下载</a>
+        <a href="#deploy">快速部署</a>
+        <a href="#disclaimer">免责声明</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="切换主题"></button>
+        <a class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.16-.02-2.1-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.26 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          GitHub
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="pill">
+            <span class="pill-dot"></span>
+            Signal 协议 · X3DH + Double Ratchet + Kyber 后量子
+          </div>
+          <h1>
+            把消息控制权<br />
+            <span class="gradient-text">完全交还给终端设备</span>
+          </h1>
+          <p class="hero-lead">
+            <strong>E2EE App</strong> 是一款开源、可自托管的端到端加密聊天应用。支持 1 对 1 与小规模群聊、加密图片/视频/文件传输，覆盖 Android、iOS 与 Windows，并配套 Windows SSH 远程服务器管理端。
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#download">立即下载客户端</a>
+            <a class="btn btn-secondary" href="#deploy">5 分钟自托管部署</a>
+          </div>
+          <div class="hero-meta">
+            <span>✓ 零明文服务端</span>
+            <span>✓ GNU GPLv3 开源</span>
+            <span>✓ 支持 60 位安全码核对</span>
+          </div>
+        </div>
+
+        <!-- Interactive Preview -->
+        <div class="preview-card" aria-label="端到端加密视角切换演示">
+          <div class="preview-topbar">
+            <div class="preview-user">
+              <div class="avatar">A</div>
+              <div>
+                <strong>Alice</strong>
+                <small>● 在线 · 安全码已核对</small>
+              </div>
+            </div>
+            <div class="mode-switch" role="group" aria-label="视角切换">
+              <button type="button" class="active" data-preview-mode="plain">客户端明文</button>
+              <button type="button" data-preview-mode="cipher">服务端密文</button>
+            </div>
+          </div>
+
+          <div class="preview-body">
+            <div class="chat-badge">🔒 会话已由 Signal + Kyber 后量子密钥保护</div>
+
+            <div class="bubble in">
+              <div data-plain>晚点把测试视频和部署脚本发我一下，服务端不会留存原文件吧？</div>
+              <div data-cipher hidden class="cipher">{"v":3,"ratchet_id":"0x9f4c...a2","ct":"B3kQ9+mR7xL2pV8nF0wT4zY6cH1jK5dS8qA...=="}</div>
+              <div class="bubble-meta">21:14</div>
+            </div>
+
+            <div class="bubble out">
+              <div data-plain>放心，文件在本地用随机 AES-256-GCM-SIV 密钥加密后才上传，密钥只走 Signal 通道发给你。</div>
+              <div data-cipher hidden class="cipher">{"v":3,"ratchet_id":"0x9f4c...a3","ct":"N8vP2+wX5qM1rJ9kB4cD7tG0hL3yZ6uE1fR...=="}</div>
+              <div class="bubble-meta">21:15 · 已送达并从服务端删除</div>
+            </div>
+
+            <div class="bubble out">
+              <div data-plain>📎 deploy_demo.mp4（18.4 MB · 端到端加密附件）</div>
+              <div data-cipher hidden class="cipher">{"blob_id":"f8a1e3...","enc_key":"[sealed_in_signal_envelope]","size":19293798}</div>
+              <div class="bubble-meta">21:15</div>
+            </div>
+          </div>
+
+          <div class="preview-footer">
+            <span id="preview-footer-note">客户端视角：本地 <code>Argon2id + AES-256-GCM-SIV</code> 加密存储</span>
+            <span>点击右上角切换视角</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Core Capabilities</span>
+          <h2>为私有、安全、可控的日常通信而设计</h2>
+          <p>从密码学协议、本地数据保护到服务器运维，围绕「服务端零明文」与「低门槛自托管」完整闭环。</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <h3>Signal 端到端加密</h3>
+            <p>基于 X3DH + Double Ratchet + Kyber 后量子协议，支持单聊与小规模群聊。离线消息服务端仅暂存密文，送达 ACK 即删（最长 7 天兜底清理）。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </div>
+            <h3>加密图片、视频与文件</h3>
+            <p>图片发送前自动压缩纠偏（≤1600px / ≤750KB，小 GIF 保留动图）；视频与任意文件（≤50MB）本地随机 256 位 AES-256-GCM-SIV 加密上传，服务端不见文件名与密钥。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <h3>本地信封加密与多方式解锁</h3>
+            <p>本地记录与私钥采用 Argon2id + AES-256-GCM-SIV（HKDF 子密钥分离，按「服务器+账号」隔离），支持主密码、PIN 码、硬件生物验证、防截屏及 60 位安全码核对。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </div>
+            <h3>三端统一 Flutter 客户端</h3>
+            <p>一套代码原生编译 Android、iOS、Windows。内置首次登录欢迎向导、隐私保护本地通知、断线心跳与前台半开探活重连，以及 GitHub 正式版更新检查。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </div>
+            <h3>Windows SSH 远程管理端</h3>
+            <p>独立的 <code>e2ee_admin</code> 桌面程序，通过加密 SSH 直连 Linux 服务器（零公网管理接口），图形化完成账号管理、强制踢下线、群组/存储清理、日志查看与一键在线备份。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            </div>
+            <h3>灵活可控的成员与在线状态</h3>
+            <p>支持查看服务器成员目录与实时在线/离线状态；管理员可独立开关「显示服务器内人员」与「显示在线状态」，修改后约 2 秒即时推送到在线客户端，无需重启。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Architecture &amp; Trust Boundary</span>
+          <h2>清晰透明的系统架构与零明文边界</h2>
+          <p>服务端只负责身份认证、公钥交换与密文转发；加密、解密、密钥派生与历史记录完全留在用户自己的设备上。</p>
+        </div>
+
+        <div class="arch-box">
+          <div class="arch-flow">
+            <div class="arch-node highlight">
+              <strong>Flutter 客户端</strong>
+              <span>Android / iOS / Windows</span>
+            </div>
+            <div class="arch-arrow">
+              <span>HTTPS / WSS</span>
+              <span>────▶</span>
+            </div>
+            <div class="arch-node">
+              <strong>Cloudflare</strong>
+              <span>可选 CDN / TLS</span>
+            </div>
+            <div class="arch-arrow">
+              <span>HTTPS / WSS</span>
+              <span>────▶</span>
+            </div>
+            <div class="arch-node">
+              <strong>Nginx</strong>
+              <span>反向代理 · 证书</span>
+            </div>
+            <div class="arch-arrow">
+              <span>127.0.0.1:8000</span>
+              <span>────▶</span>
+            </div>
+            <div class="arch-node">
+              <strong>FastAPI + SQLite</strong>
+              <span>单进程 · 仅存密文</span>
+            </div>
+          </div>
+
+          <div class="arch-secondary">
+            <span>运维通道：</span>
+            <code>e2ee_admin (Windows)</code>
+            <span>── 加密 SSH 直连 ──▶</span>
+            <code>Linux 服务器 / manage.py</code>
+            <span>（无需暴露任何公网 Web 管理后台）</span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>服务端仅保存的数据</h3>
+            <p>即使服务器磁盘被完整拷贝，攻击者也无法还原历史聊天明文与附件内容：</p>
+            <ul class="list-clean">
+              <li><span class="dot"></span><span>账号密码哈希与登录令牌哈希（不存明文密码）</span></li>
+              <li><span class="dot"></span><span>Signal 身份公钥与预密钥包（不含私钥）</span></li>
+              <li><span class="dot"></span><span>未投递的离线密文与加密附件块（送达 ACK 即删，最长 7 天自动清理）</span></li>
+              <li><span class="dot"></span><span>通信元数据（收发双方、群成员列表、时间戳、密文体积）</span></li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h3>已知限制（透明说明）</h3>
+            <p>作为面向个人学习与私有小规模部署的开源项目，请提前了解以下边界：</p>
+            <ul class="list-clean">
+              <li><span class="dot warn"></span><span>暂不支持多设备同步、云端历史同步与实时音视频通话</span></li>
+              <li><span class="dot warn"></span><span>服务端仍可见通信元数据（谁在何时给谁发了多大密文）</span></li>
+              <li><span class="dot warn"></span><span>iOS 无 APNs 后台推送；免费 Apple ID 侧载证书每 7 天需重签</span></li>
+              <li><span class="dot warn"></span><span>个人开源学习项目，尚未经过第三方专业安全审计</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download -->
+    <section id="download" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Downloads</span>
+          <h2>下载各平台最新正式版</h2>
+          <p>所有安装包均由 GitHub Actions 自动构建并发布到 GitHub Releases。使用前请先部署你自己的服务端。</p>
+        </div>
+
+        <div class="release-bar">
+          <div>
+            当前最新正式版：<strong data-release-version>v1.2.0</strong>
+            <span id="release-date" style="color: var(--text-muted); margin-left: 8px;">GitHub Releases 自动同步</span>
+          </div>
+          <a class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee/releases" target="_blank" rel="noopener">查看全部版本与更新日志 →</a>
+        </div>
+
+        <div class="grid-4">
+          <article class="card dl-card" data-asset-name="app-release.apk">
+            <div>
+              <h3>Android</h3>
+              <p>支持 Android Keystore 硬件生物解锁、系统目录保存附件与内置视频播放。</p>
+              <div class="dl-meta dl-size">app-release.apk</div>
+            </div>
+            <a class="btn btn-primary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 APK</a>
+          </article>
+
+          <article class="card dl-card" data-asset-name="e2ee_app-windows.zip">
+            <div>
+              <h3>Windows 客户端</h3>
+              <p>免安装绿色压缩包，解压即用，支持托盘最小化、原生通知与桌面文件传输。</p>
+              <div class="dl-meta dl-size">e2ee_app-windows.zip</div>
+            </div>
+            <a class="btn btn-primary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 Windows 版</a>
+          </article>
+
+          <article class="card dl-card" data-asset-name="e2ee_app-unsigned.ipa">
+            <div>
+              <h3>iOS（侧载）</h3>
+              <p>未签名 IPA，需使用 Sideloadly 或 AltStore 配合免费 Apple ID 重签安装。</p>
+              <div class="dl-meta dl-size">e2ee_app-unsigned.ipa</div>
+            </div>
+            <a class="btn btn-secondary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载未签名 IPA</a>
+          </article>
+
+          <article class="card dl-card" data-asset-name="e2ee_admin-windows.zip">
+            <div>
+              <h3>Windows 管理端</h3>
+              <p>通过 SSH 图形化管理服务器账号、功能开关、群组、存储与数据库在线备份。</p>
+              <div class="dl-meta dl-size">e2ee_admin-windows.zip</div>
+            </div>
+            <a class="btn btn-secondary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载管理端</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Deploy & Guides -->
+    <section id="deploy" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">Quick Start</span>
+          <h2>快速部署与使用指南</h2>
+          <p>准备一台 Ubuntu 22.04 / 24.04 LTS 服务器与已解析的域名，几条命令即可完成自托管上线。</p>
+        </div>
+
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" type="button" data-tab-target="server">1. 服务端部署</button>
+          <button class="tab-btn" type="button" data-tab-target="admin">2. 账号与开关管理</button>
+          <button class="tab-btn" type="button" data-tab-target="ios">3. iOS 侧载</button>
+          <button class="tab-btn" type="button" data-tab-target="build">4. 从源码构建</button>
+        </div>
+
+        <div class="card tab-panel active" data-tab-panel="server">
+          <h3>Ubuntu 一键部署服务端 + Nginx HTTPS</h3>
+          <p>上传仓库中的 <code>server/</code> 目录后，依次执行部署脚本、创建首个账号并配置 Certbot 证书（完整文档见 <a href="https://github.com/wuzhuodi/e2ee/blob/main/server/deploy/README.md" target="_blank" rel="noopener" style="color: var(--accent-bright); text-decoration: underline;">server/deploy/README.md</a>）：</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button">复制</button>
+            <pre><code># 1. 上传 server/ 并运行一键部署脚本
+scp -r server/ root@你的服务器IP:/tmp/chat-server
+ssh root@你的服务器IP "cd /tmp/chat-server/server && sudo bash deploy/deploy.sh chat.example.com"
+
+# 2. 创建第一个账号并启动 systemd 服务
+cd /opt/chat
+sudo -u chat venv/bin/python manage.py create_user alice
+sudo systemctl start chat && sudo systemctl status chat
+
+# 3. 配置 Nginx + Let's Encrypt HTTPS 证书
+sudo apt-get install -y nginx certbot python3-certbot-nginx
+sudo sed 's/&lt;你的域名&gt;/chat.example.com/g' /tmp/chat-server/server/deploy/nginx-chat.conf | sudo tee /etc/nginx/sites-available/chat > /dev/null
+sudo ln -s /etc/nginx/sites-available/chat /etc/nginx/sites-enabled/chat
+sudo certbot --nginx -d chat.example.com && sudo systemctl reload nginx</code></pre>
+          </div>
+        </div>
+
+        <div class="card tab-panel" data-tab-panel="admin">
+          <h3>账号、功能开关与运维管理</h3>
+          <p>推荐直接使用 <strong>Windows 远程服务器管理端 (<code>e2ee_admin.exe</code>)</strong> 通过 SSH 图形化管理；也可以在服务器上通过 <code>manage.py</code> 操作（修改后约 2 秒热生效，无需重启服务）：</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button">复制</button>
+            <pre><code>cd /opt/chat
+
+# 账号管理：创建、列表、重置密码、强制踢下线、删除
+sudo -u chat venv/bin/python manage.py create_user bob
+sudo -u chat venv/bin/python manage.py list_users
+sudo -u chat venv/bin/python manage.py reset_password bob
+sudo -u chat venv/bin/python manage.py kick_user bob
+sudo -u chat venv/bin/python manage.py delete_user bob
+
+# 独立控制「显示服务器内人员」与「显示在线状态」开关
+sudo -u chat venv/bin/python manage.py config --show-users on
+sudo -u chat venv/bin/python manage.py config --show-online on
+
+# 群组、存储清理与一键在线备份
+sudo -u chat venv/bin/python manage.py storage
+sudo -u chat venv/bin/python manage.py cleanup
+sudo -u chat venv/bin/python manage.py backup /tmp/chat-$(date +%F).db</code></pre>
+          </div>
+        </div>
+
+        <div class="card tab-panel" data-tab-panel="ios">
+          <h3>Windows 免 Mac 侧载 iOS 客户端</h3>
+          <p>iOS 端由 GitHub Actions macOS 运行器构建未签名 IPA，在 Windows 上配合免费 Apple ID 即可侧载（详见 <a href="https://github.com/wuzhuodi/e2ee/blob/main/.github/docs/ios-side-load.md" target="_blank" rel="noopener" style="color: var(--accent-bright); text-decoration: underline;">ios-side-load.md</a>）：</p>
+          <ul class="list-clean">
+            <li><span class="dot"></span><span>从上方下载最新的 <code>e2ee_app-unsigned.ipa</code>，并安装 Windows 版 <strong>Sideloadly</strong>（或 AltStore）。</span></li>
+            <li><span class="dot"></span><span>数据线连接 iPhone 并选择「信任此电脑」，将 IPA 拖入 Sideloadly，填入免费 Apple ID 点击 <code>Start</code>。</span></li>
+            <li><span class="dot"></span><span>安装后前往 iPhone「设置 → 通用 → VPN 与设备管理」信任开发者证书即可启动。</span></li>
+            <li><span class="dot warn"></span><span>注意：免费证书 7 天过期需重新签名（Sideloadly 支持自动重签），且无后台 APNs 推送。</span></li>
+          </ul>
+        </div>
+
+        <div class="card tab-panel" data-tab-panel="build">
+          <h3>从源码本地构建或触发自动发布</h3>
+          <p>支持本地 Flutter 编译，也支持通过推送 <code>v*</code> 标签由 GitHub Actions 自动并行构建全部 4 份产物并上传到 Draft Release：</p>
+          <div class="code-block">
+            <button class="copy-btn" type="button">复制</button>
+            <pre><code># 聊天客户端（Android / Windows / iOS）
+cd e2ee_app
+flutter build apk --release
+flutter build windows --release
+flutter build ios --release --no-codesign   # 需 macOS
+
+# Windows 远程服务器管理端
+cd ../e2ee_admin
+flutter build windows --release
+
+# 触发 GitHub Actions 三平台自动构建发布
+git tag v1.2.0 && git push origin v1.2.0</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Disclaimer -->
+    <section id="disclaimer" class="section">
+      <div class="container">
+        <div class="disclaimer-box">
+          <h3>免责声明与开源许可</h3>
+          <p>
+            <strong>禁止用于非法用途：</strong>本项目仅用于技术学习、密码学研究、安全通信原型验证及合法的个人或内部私有部署。本项目为开源自托管软件，作者不面向公众运营任何公共通信服务；一切下载、编译、修改、分发或部署行为及其法律后果均由实际使用者与部署者独立承担。
+          </p>
+          <p>
+            <strong>未经安全审计与“按现状”提供：</strong>本项目为个人学习项目，未经第三方专业安全审计，按 GNU GPLv3 协议「按现状（AS IS）」开源提供，不附带任何明示或暗示的安全性或适用性担保，请勿用于涉及人身安全、重大财产或高度敏感机密的生产环境。
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>E2EE App · 基于 GNU GPLv3 协议开源</div>
+      <div class="footer-links">
+        <a href="https://github.com/wuzhuodi/e2ee" target="_blank" rel="noopener">源码仓库</a>
+        <a href="https://github.com/wuzhuodi/e2ee/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/wuzhuodi/e2ee/blob/main/server/deploy/README.md" target="_blank" rel="noopener">部署文档</a>
+        <a href="https://github.com/wuzhuodi/e2ee/blob/main/.github/docs/ios-side-load.md" target="_blank" rel="noopener">iOS 侧载</a>
+        <a href="https://github.com/wuzhuodi/e2ee/blob/main/LICENSE" target="_blank" rel="noopener">GPLv3 License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./script.js"></script>
+</body>
+</html>
