@@ -91,17 +91,29 @@ class SceneDelegate: FlutterSceneDelegate {
     updateRecordingShield()
   }
 
-  /// 在 UIScene 的 window 上挂载 UITextField secure 容器（挂在 layer.superlayer，不挡触摸与键盘/Face ID）。
+  /// 在 UIScene 的 window 已挂载到屏幕（window.layer.superlayer 非空）后，以严格无环方式插入 UITextField secure 容器。
+  /// 严禁先 window.addSubview(field) 再把 window.layer 移入 field.layer，否则在 superlayer 尚未就绪时会触发 CALayer cycle 闪退。
   private func ensureSecureLayerAttached() {
-    guard secureTextField == nil, let window = self.window else { return }
-    let field = UITextField()
+    guard secureTextField == nil,
+          let window = self.window,
+          let windowSuperlayer = window.layer.superlayer else {
+      return
+    }
+    let field = UITextField(frame: window.bounds)
     field.isUserInteractionEnabled = false
+    field.backgroundColor = .clear
     field.isSecureTextEntry = preventScreenshot
-    window.addSubview(field)
-    field.centerYAnchor.constraint(equalTo: window.centerYAnchor).isActive = true
-    field.centerXAnchor.constraint(equalTo: window.centerXAnchor).isActive = true
-    window.layer.superlayer?.addSublayer(field.layer)
-    field.layer.sublayers?.last?.addSublayer(window.layer)
+    field.layoutIfNeeded()
+
+    guard let secureLayer = field.layer.sublayers?.first,
+          secureLayer !== window.layer,
+          secureLayer !== windowSuperlayer else {
+      return
+    }
+
+    // 形成严格无环树：windowSuperlayer -> field.layer -> secureLayer -> window.layer
+    windowSuperlayer.addSublayer(field.layer)
+    secureLayer.addSublayer(window.layer)
     secureTextField = field
   }
 
