@@ -170,7 +170,7 @@ class SceneDelegate: FlutterSceneDelegate {
 
   private func showPrivacyOverlay() {
     guard privacyBlurView == nil, let window = self.window else { return }
-    let blur = UIVisualEffectView(effect: UIVisualEffect(style: .systemMaterial))
+    let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
     blur.frame = window.bounds
     blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     window.addSubview(blur)
