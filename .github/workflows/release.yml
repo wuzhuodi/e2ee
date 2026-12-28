@@ -2,6 +2,17 @@ name: Build All (Release)
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: '选择要构建的平台（仅手动触发时生效）'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - ios
+          - android
+          - windows
   push:
     tags:
       - 'v*'
@@ -88,7 +99,7 @@ jobs:
 
   android:
     needs: [test-gate, create-release]
-    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -160,7 +171,7 @@ jobs:
 
   windows:
     needs: [test-gate, create-release]
-    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows')
     runs-on: windows-latest
     defaults:
       run:
@@ -251,8 +262,8 @@ jobs:
 
   ios:
     needs: [test-gate, create-release]
-    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
-    runs-on: macos-15-intel
+    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios')
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
 
@@ -280,7 +291,18 @@ jobs:
         with:
           flutter-version: '3.50.2'
           channel: stable
+          architecture: arm64
           cache: true
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            e2ee_app/ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: pods-macos15-${{ hashFiles('e2ee_app/pubspec.lock', 'e2ee_app/ios/Podfile*') }}
+          restore-keys: |
+            pods-macos15-
 
       - name: pub get
         working-directory: e2ee_app
