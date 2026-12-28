@@ -163,9 +163,9 @@ void main() {
     await UpdateChecker.setAutoCheckEnabled(true);
     expect(await UpdateChecker.readAutoCheckEnabled(), isTrue);
 
-    expect(UpdateChecker.compareVersions('v1.3.0', kAdminAppVersion), 0);
+    expect(UpdateChecker.compareVersions('v1.3.1', kAdminAppVersion), 0);
     expect(UpdateChecker.compareVersions('v1.4.0', kAdminAppVersion), 1);
-    expect(UpdateChecker.compareVersions('v1.2.0', kAdminAppVersion), -1);
+    expect(UpdateChecker.compareVersions('v1.3.0', kAdminAppVersion), -1);
 
     final draftClient = _FakeHttpClient((_) async {
       return http.Response.bytes(
