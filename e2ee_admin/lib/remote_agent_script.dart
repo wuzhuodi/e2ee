@@ -67,6 +67,9 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     conn.execute(
         "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('show_online', '1')"
     )
+    conn.execute(
+        "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('force_screen_security', '0')"
+    )
     conn.commit()
     return conn
 
@@ -80,12 +83,13 @@ def enqueue_event(conn: sqlite3.Connection, ev_type: str, payload: dict) -> None
 
 def read_features(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
-        "SELECT key, value FROM server_settings WHERE key IN ('show_users', 'show_online')"
+        "SELECT key, value FROM server_settings WHERE key IN ('show_users', 'show_online', 'force_screen_security')"
     ).fetchall()
     m = {r["key"]: r["value"] for r in rows}
     return {
         "show_users": m.get("show_users", "1") == "1",
         "show_online": m.get("show_online", "1") == "1",
+        "force_screen_security": m.get("force_screen_security", "0") == "1",
     }
 
 
@@ -512,6 +516,7 @@ def main() -> None:
         if action == "set_features":
             show_users = req.get("show_users")
             show_online = req.get("show_online")
+            force_screen = req.get("force_screen_security")
             with closing(open_db(db_path)) as conn:
                 if isinstance(show_users, bool):
                     conn.execute(
@@ -528,6 +533,14 @@ def main() -> None:
                         ON CONFLICT(key) DO UPDATE SET value = excluded.value
                         """,
                         ("1" if show_online else "0",),
+                    )
+                if isinstance(force_screen, bool):
+                    conn.execute(
+                        """
+                        INSERT INTO server_settings (key, value) VALUES ('force_screen_security', ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        ("1" if force_screen else "0",),
                     )
                 conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))

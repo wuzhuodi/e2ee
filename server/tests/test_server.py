@@ -387,7 +387,11 @@ def test_legacy_pending_messages_migration_and_admin_json_stdin(tmp_path, monkey
     manage_mod.run_admin_json()
     parsed = json.loads(out_buf.getvalue())
     assert parsed["ok"] is True
-    assert parsed["data"] == {"show_users": False, "show_online": True}
+    assert parsed["data"] == {
+        "show_users": False,
+        "show_online": True,
+        "force_screen_security": False,
+    }
 
 
 def test_security_hardening_v130(isolated_env, monkeypatch):
@@ -493,3 +497,18 @@ def test_security_hardening_v130(isolated_env, monkeypatch):
         {"action": "cleanup_storage", "clear_all_attachments": True}
     )
     assert res_clean["removed_attachments"] >= 1
+
+    # 管理员强制开启禁止截屏与录屏开关（默认关闭 -> 开启 -> 校验 /api/server-config 与 auth_ok）
+    cfg0 = client.get("/api/server-config", headers={"Authorization": f"Bearer {tok_alice}"}).json()
+    assert cfg0["force_screen_security"] is False
+    updated = manage_mod.handle_admin_json_request(
+        {"action": "set_features", "force_screen_security": True}
+    )
+    assert updated["force_screen_security"] is True
+    cfg1 = client.get("/api/server-config", headers={"Authorization": f"Bearer {tok_alice}"}).json()
+    assert cfg1["force_screen_security"] is True
+    with client.websocket_connect("/ws") as ws_check:
+        ws_check.send_text(json.dumps({"type": "auth", "token": tok_alice}))
+        auth_ok = json.loads(ws_check.receive_text())
+        assert auth_ok["type"] == "auth_ok"
+        assert auth_ok["force_screen_security"] is True

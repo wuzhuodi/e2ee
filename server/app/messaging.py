@@ -140,6 +140,7 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
             "type": "server_config",
             "show_users": bool(features.get("show_users")),
             "show_online": bool(features.get("show_online")),
+            "force_screen_security": bool(features.get("force_screen_security")),
         }
     )
     for uid in list(manager.active.keys()):
@@ -245,6 +246,7 @@ async def handle_ws(
                         "type": "auth_ok",
                         "show_users": features["show_users"],
                         "show_online": features["show_online"],
+                        "force_screen_security": features["force_screen_security"],
                     }
                 )
             )

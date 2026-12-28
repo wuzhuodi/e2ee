@@ -153,6 +153,7 @@ def get_conn() -> sqlite3.Connection:
 
 SETTING_SHOW_USERS = "show_users"
 SETTING_SHOW_ONLINE = "show_online"
+SETTING_FORCE_SCREEN_SECURITY = "force_screen_security"
 
 
 def _pending_has_single_col_msg_id_unique(conn: sqlite3.Connection) -> bool:
@@ -255,7 +256,7 @@ def init_db() -> None:
                 "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT ''"
             )
 
-        # 3. 初始化两项独立的服务器管理员功能开关（默认开启，已存在则保留管理员设定）
+        # 3. 初始化服务器管理员独立功能开关（默认开启成员与在线，强制防截屏录屏默认关闭；已存在则保留管理员设定）
         conn.execute(
             "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
             (SETTING_SHOW_USERS,),
@@ -263,6 +264,10 @@ def init_db() -> None:
         conn.execute(
             "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
             (SETTING_SHOW_ONLINE,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '0')",
+            (SETTING_FORCE_SCREEN_SECURITY,),
         )
 
 
@@ -552,18 +557,19 @@ def get_user_attachment_usage_bytes(user_id: int) -> int:
 
 def _read_features_from_conn(conn: sqlite3.Connection) -> dict[str, bool]:
     rows = conn.execute(
-        "SELECT key, value FROM server_settings WHERE key IN (?, ?)",
-        (SETTING_SHOW_USERS, SETTING_SHOW_ONLINE),
+        "SELECT key, value FROM server_settings WHERE key IN (?, ?, ?)",
+        (SETTING_SHOW_USERS, SETTING_SHOW_ONLINE, SETTING_FORCE_SCREEN_SECURITY),
     ).fetchall()
     mapping = {r["key"]: r["value"] for r in rows}
     return {
         "show_users": mapping.get(SETTING_SHOW_USERS, "1") == "1",
         "show_online": mapping.get(SETTING_SHOW_ONLINE, "1") == "1",
+        "force_screen_security": mapping.get(SETTING_FORCE_SCREEN_SECURITY, "0") == "1",
     }
 
 
 def get_server_features(conn: sqlite3.Connection | None = None) -> dict[str, bool]:
-    """读取管理员配置的两项独立功能开关：show_users 与 show_online。"""
+    """读取管理员配置的独立功能开关：show_users、show_online 与 force_screen_security。"""
     if conn is not None:
         return _read_features_from_conn(conn)
     with get_conn() as c:
@@ -574,8 +580,9 @@ def set_server_features(
     *,
     show_users: bool | None = None,
     show_online: bool | None = None,
+    force_screen_security: bool | None = None,
 ) -> dict[str, bool]:
-    """独立更新服务器内人员显示开关与在线状态显示开关（未传入的项保持原值不变）。"""
+    """独立更新服务器功能开关（未传入的项保持原值不变）。"""
     with get_conn() as conn:
         if show_users is not None:
             conn.execute(
@@ -592,6 +599,14 @@ def set_server_features(
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
                 (SETTING_SHOW_ONLINE, "1" if show_online else "0"),
+            )
+        if force_screen_security is not None:
+            conn.execute(
+                """
+                INSERT INTO server_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (SETTING_FORCE_SCREEN_SECURITY, "1" if force_screen_security else "0"),
             )
         return _read_features_from_conn(conn)
 

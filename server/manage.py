@@ -210,22 +210,29 @@ def delete_user(username: str, *, assume_yes: bool = False) -> None:
     )
 
 
-def manage_config(show_users: bool | None, show_online: bool | None) -> None:
+def manage_config(
+    show_users: bool | None,
+    show_online: bool | None,
+    force_screen_security: bool | None = None,
+) -> None:
     init_db()
-    if show_users is None and show_online is None:
+    if show_users is None and show_online is None and force_screen_security is None:
         features = get_server_features()
         print("当前服务器功能设置：")
     else:
         features = set_server_features(
             show_users=show_users,
             show_online=show_online,
+            force_screen_security=force_screen_security,
         )
         print("服务器功能设置已更新（运行中的服务端将自动同步生效）：")
 
     users_label = "开启 (on)" if features["show_users"] else "关闭 (off)"
     online_label = "开启 (on)" if features["show_online"] else "关闭 (off)"
-    print(f"  - 显示服务器内人员 (show_users) : {users_label}")
-    print(f"  - 显示在线状态     (show_online): {online_label}")
+    force_label = "开启 (on)" if features["force_screen_security"] else "关闭 (off)"
+    print(f"  - 显示服务器内人员   (show_users)           : {users_label}")
+    print(f"  - 显示在线状态       (show_online)          : {online_label}")
+    print(f"  - 强制禁止截屏与录屏 (force_screen_security): {force_label}")
 
 
 def list_groups() -> None:
@@ -693,9 +700,11 @@ def handle_admin_json_request(req: dict) -> dict:
     if action == "set_features":
         su = req.get("show_users")
         so = req.get("show_online")
+        fs = req.get("force_screen_security")
         return set_server_features(
             show_users=bool(su) if isinstance(su, bool) else None,
             show_online=bool(so) if isinstance(so, bool) else None,
+            force_screen_security=bool(fs) if isinstance(fs, bool) else None,
         )
 
     if action == "dissolve_group":
@@ -799,6 +808,13 @@ def main() -> None:
         metavar="on|off",
         help="是否允许客户端查看成员在线状态（on 或 off）",
     )
+    p_cfg.add_argument(
+        "--force-screen-security",
+        type=_parse_toggle,
+        default=None,
+        metavar="on|off",
+        help="是否强制客户端开启禁止截屏与录屏（on 或 off，开启后用户不可手动关闭，除非更换服务器）",
+    )
 
     subparsers.add_parser("list_groups", help="列出所有群组及成员")
 
@@ -845,7 +861,7 @@ def main() -> None:
     elif args.command == "delete_user":
         delete_user(args.username, assume_yes=args.yes)
     elif args.command == "config":
-        manage_config(args.show_users, args.show_online)
+        manage_config(args.show_users, args.show_online, args.force_screen_security)
     elif args.command == "list_groups":
         list_groups()
     elif args.command == "dissolve_group":

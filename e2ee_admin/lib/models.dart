@@ -165,17 +165,20 @@ class ServerFeaturesState {
   const ServerFeaturesState({
     required this.showUsers,
     required this.showOnline,
+    this.forceScreenSecurity = false,
   });
 
   factory ServerFeaturesState.fromJson(Map<String, dynamic> j) {
     return ServerFeaturesState(
       showUsers: j['show_users'] != false,
       showOnline: j['show_online'] != false,
+      forceScreenSecurity: j['force_screen_security'] == true,
     );
   }
 
   final bool showUsers;
   final bool showOnline;
+  final bool forceScreenSecurity;
 }
 
 class AdminUserItem {

@@ -74,19 +74,49 @@ void main() {
     );
   });
 
-  test('ScreenSecurity defaults to both enabled and persists toggles', () async {
+  test('ScreenSecurity defaults to both enabled and enforces server forced policy until server changes', () async {
     final def = await ScreenSecurity.readPreferences();
     expect(def.preventScreenshot, isTrue);
     expect(def.preventScreenRecording, isTrue);
+    expect(def.serverForced, isFalse);
 
     await ScreenSecurity.update(preventScreenshot: false);
     final after1 = await ScreenSecurity.readPreferences();
     expect(after1.preventScreenshot, isFalse);
     expect(after1.preventScreenRecording, isTrue);
 
-    await ScreenSecurity.update(preventScreenRecording: false);
-    final after2 = await ScreenSecurity.readPreferences();
-    expect(after2.preventScreenshot, isFalse);
-    expect(after2.preventScreenRecording, isFalse);
+    // 服务器强制开启后，即使原用户偏好为 false，生效值强制为 true，且用户无法手动关闭
+    await ScreenSecurity.applyServerPolicy(
+      serverBase: 'https://server-a.example.com',
+      forced: true,
+    );
+    final forcedState = await ScreenSecurity.readPreferences();
+    expect(forcedState.serverForced, isTrue);
+    expect(forcedState.preventScreenshot, isTrue);
+    expect(forcedState.preventScreenRecording, isTrue);
+
+    final rejected = await ScreenSecurity.update(
+      preventScreenshot: false,
+      preventScreenRecording: false,
+    );
+    expect(rejected, isFalse);
+    final stillForced = await ScreenSecurity.readPreferences();
+    expect(stillForced.preventScreenshot, isTrue);
+    expect(stillForced.preventScreenRecording, isTrue);
+
+    // 仍在同一服务器时不会解除强制策略
+    await ScreenSecurity.clearServerPolicyIfDifferentServer(
+      'https://server-a.example.com/',
+    );
+    expect((await ScreenSecurity.readPreferences()).serverForced, isTrue);
+
+    // 更换到不同服务器后自动解除原服务器强制策略，恢复用户先前的偏好（false / true）
+    await ScreenSecurity.clearServerPolicyIfDifferentServer(
+      'https://server-b.example.com',
+    );
+    final afterSwitch = await ScreenSecurity.readPreferences();
+    expect(afterSwitch.serverForced, isFalse);
+    expect(afterSwitch.preventScreenshot, isFalse);
+    expect(afterSwitch.preventScreenRecording, isTrue);
   });
 }

@@ -456,6 +456,7 @@ class SshAdminController extends ChangeNotifier {
   Future<void> updateServerFeatures({
     bool? showUsers,
     bool? showOnline,
+    bool? forceScreenSecurity,
   }) async {
     await _runMutation(() async {
       final data = await _invokeAgent(
@@ -463,6 +464,7 @@ class SshAdminController extends ChangeNotifier {
         extra: {
           'show_users': ?showUsers,
           'show_online': ?showOnline,
+          'force_screen_security': ?forceScreenSecurity,
         },
       );
       _snapshot = DashboardSnapshot.fromJson(data);

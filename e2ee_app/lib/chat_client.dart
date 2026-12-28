@@ -17,6 +17,7 @@ import 'crypto.dart';
 import 'db.dart';
 import 'message_payload.dart';
 import 'notifications.dart';
+import 'screen_security.dart';
 import 'stores.dart';
 import 'temp_cleanup.dart';
 import 'vault.dart';
@@ -214,6 +215,7 @@ class ChatClient extends ChangeNotifier {
   bool get serverConfigLoaded => _serverConfigLoaded;
   bool get canShowServerUsers => _serverFeatures.showUsers;
   bool get canShowOnlineStatus => _serverFeatures.showOnline;
+  bool get isServerForceScreenSecurity => _serverFeatures.forceScreenSecurity;
   List<ServerUser> get serverUsers => List.unmodifiable(_serverUsers);
   List<String> get contacts => List.unmodifiable(_contacts);
 
@@ -354,6 +356,7 @@ class ChatClient extends ChangeNotifier {
     );
     client._prefs = await VaultManager.instance.loadPrefs(client.storageId);
     NotificationService.instance.enabled = client._prefs.notificationsEnabled;
+    unawaited(ScreenSecurity.clearServerPolicyIfDifferentServer(client.base));
     unawaited(NotificationService.instance.init());
     unawaited(client._connectWs());
     return client;
@@ -406,6 +409,7 @@ class ChatClient extends ChangeNotifier {
 
     _prefs = await VaultManager.instance.loadPrefs(storageId);
     NotificationService.instance.enabled = _prefs.notificationsEnabled;
+    await ScreenSecurity.clearServerPolicyIfDifferentServer(base);
     unawaited(NotificationService.instance.init());
 
     _crypto = await CryptoSession.create(username, storageId: storageId);
@@ -689,13 +693,18 @@ class ChatClient extends ChangeNotifier {
     _keysUploaded = true;
   }
 
-  /// 登出：仅吊销服务端令牌、清理登录态并锁定擦除内存密钥；保留加密后的本地记录与密钥。
+  /// 登出：仅吊销服务端令牌、清理登录态与原服务器强制策略并锁定擦除内存密钥；保留加密后的本地记录与密钥。
   Future<void> logout() async {
     final api = _api;
     if (api != null) {
       unawaited(api.logout());
     }
     await lock(disconnectWs: true);
+    try {
+      await ScreenSecurity.clearServerPolicy();
+    } catch (e) {
+      debugPrint('清理服务器防截屏策略失败: $e');
+    }
     try {
       await clearSavedSession();
     } catch (e) {
@@ -959,7 +968,9 @@ class ChatClient extends ChangeNotifier {
       _reconnectAttempt = 0;
       _error = null;
       _startHeartbeat();
-      if (msg.containsKey('show_users') || msg.containsKey('show_online')) {
+      if (msg.containsKey('show_users') ||
+          msg.containsKey('show_online') ||
+          msg.containsKey('force_screen_security')) {
         _applyServerFeatures(
           ServerFeatures.fromJson(msg),
           triggerRefresh: false,
@@ -1393,6 +1404,16 @@ class ChatClient extends ChangeNotifier {
     final prev = _serverFeatures;
     _serverConfigLoaded = true;
     _serverFeatures = next;
+    // 同步当前服务器管理员的强制防截屏/防录屏策略（并持久化绑定当前服务器）
+    unawaited(
+      ScreenSecurity.applyServerPolicy(
+        serverBase: base,
+        forced: next.forceScreenSecurity,
+      ).catchError((Object e) {
+        debugPrint('应用服务器防截屏策略失败: $e');
+        return false;
+      }),
+    );
     if (!next.showUsers) {
       _serverUsers.clear();
     }
@@ -1470,6 +1491,7 @@ class ChatClient extends ChangeNotifier {
         ServerFeatures(
           showUsers: _serverFeatures.showUsers,
           showOnline: false,
+          forceScreenSecurity: _serverFeatures.forceScreenSecurity,
         ),
         triggerRefresh: false,
       );
@@ -1493,7 +1515,14 @@ class ChatClient extends ChangeNotifier {
       try {
         final result = await _api!.fetchServerUsers();
         if (_disposed || _isLocked) return;
-        _applyServerFeatures(result.features, triggerRefresh: false);
+        _applyServerFeatures(
+          ServerFeatures(
+            showUsers: result.features.showUsers,
+            showOnline: result.features.showOnline,
+            forceScreenSecurity: config.forceScreenSecurity,
+          ),
+          triggerRefresh: false,
+        );
         _serverUsers
           ..clear()
           ..addAll(result.users);
@@ -1512,6 +1541,7 @@ class ChatClient extends ChangeNotifier {
             ServerFeatures(
               showUsers: false,
               showOnline: _serverFeatures.showOnline,
+              forceScreenSecurity: config.forceScreenSecurity,
             ),
             triggerRefresh: false,
           );

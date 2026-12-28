@@ -7,32 +7,36 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
-/// 服务器管理员配置的功能开关（两项独立控制）。
+/// 服务器管理员配置的功能开关（各项独立控制）。
 class ServerFeatures {
   const ServerFeatures({
     this.showUsers = false,
     this.showOnline = false,
+    this.forceScreenSecurity = false,
   });
 
   factory ServerFeatures.fromJson(Map<String, dynamic> j) {
     return ServerFeatures(
       showUsers: j['show_users'] == true,
       showOnline: j['show_online'] == true,
+      forceScreenSecurity: j['force_screen_security'] == true,
     );
   }
 
   final bool showUsers;
   final bool showOnline;
+  final bool forceScreenSecurity;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is ServerFeatures &&
           other.showUsers == showUsers &&
-          other.showOnline == showOnline;
+          other.showOnline == showOnline &&
+          other.forceScreenSecurity == forceScreenSecurity;
 
   @override
-  int get hashCode => Object.hash(showUsers, showOnline);
+  int get hashCode => Object.hash(showUsers, showOnline, forceScreenSecurity);
 }
 
 /// 服务器成员条目（当管理员关闭「显示在线状态」时 [online] 为 null）。
