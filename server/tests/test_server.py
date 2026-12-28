@@ -271,19 +271,33 @@ def test_attachment_quota_and_group_leave_isolation(isolated_env, monkeypatch):
     )
     assert r2.status_code == 413
 
-    dl = client.get(
+    # 陌生人（尚未通信或同群）不得下载附件 -> 403
+    dl_forbidden = client.get(
         f"/api/attachments/{att_id}",
         headers={"Authorization": f"Bearer {tok_bob}"},
     )
-    assert dl.status_code == 200 and len(dl.content) == 600
+    assert dl_forbidden.status_code == 403
 
-    # 创建群聊 -> Bob 退群后不得再收到该群离线消息
+    # 上传者本人可下载
+    dl_self = client.get(
+        f"/api/attachments/{att_id}",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+    )
+    assert dl_self.status_code == 200 and len(dl_self.content) == 600
+
+    # 创建群聊 -> 同群成员 Bob 获得下载权限
     grp = client.post(
         "/api/groups",
         headers={"Authorization": f"Bearer {tok_alice}"},
         json={"name": "测试群", "members": ["alice", "bob"]},
     ).json()
     gid = grp["id"]
+
+    dl = client.get(
+        f"/api/attachments/{att_id}",
+        headers={"Authorization": f"Bearer {tok_bob}"},
+    )
+    assert dl.status_code == 200 and len(dl.content) == 600
 
     leave = client.delete(
         f"/api/groups/{gid}/members/me",
@@ -374,3 +388,108 @@ def test_legacy_pending_messages_migration_and_admin_json_stdin(tmp_path, monkey
     parsed = json.loads(out_buf.getvalue())
     assert parsed["ok"] is True
     assert parsed["data"] == {"show_users": False, "show_online": True}
+
+
+def test_security_hardening_v130(isolated_env, monkeypatch):
+    """验证 S-01/S-04/S-06/S-09/S-13/S-18/B-03/B-08/B-09 关键修复。"""
+    client, _, _ = isolated_env
+    tok_alice = _login(client, "alice")
+    tok_bob = _login(client, "bob")
+
+    # S-06: 超长密码被 Pydantic 拦截 (422)，不触发 Argon2id CPU DoS
+    r_long = client.post(
+        "/api/login",
+        json={"username": "alice", "password": "A" * 300},
+    )
+    assert r_long.status_code == 422
+
+    # S-01 & S-04 & B-03: /api/keys/{u}/identity 不消耗 OPK，且不回填 ec_opks[0] 到 fallback
+    bundle = {
+        "registration_id": 1001,
+        "device_id": 1,
+        "identity_pub": base64.b64encode(b"I" * 33).decode(),
+        "signed_prekey_id": 10,
+        "signed_prekey_pub": base64.b64encode(b"S" * 33).decode(),
+        "signed_prekey_sig": base64.b64encode(b"G" * 64).decode(),
+        "kyber_prekey_id": 20,
+        "kyber_prekey_pub": base64.b64encode(b"K" * 1024).decode(),
+        "kyber_prekey_sig": base64.b64encode(b"Q" * 64).decode(),
+        "one_time_prekeys": [
+            {"prekey_id": 101, "prekey_pub": base64.b64encode(b"P" * 33).decode()},
+        ],
+        "one_time_kyber_prekeys": [
+            {
+                "kyber_prekey_id": 201,
+                "kyber_prekey_pub": base64.b64encode(b"L" * 1024).decode(),
+                "kyber_prekey_sig": base64.b64encode(b"R" * 64).decode(),
+            }
+        ],
+    }
+    up = client.post("/api/keys", headers={"Authorization": f"Bearer {tok_alice}"}, json=bundle)
+    assert up.status_code == 200
+    assert up.json()["opk_remaining"] == 1
+
+    # /api/keys-count 同时提供标准与兼容字段
+    cnt = client.get("/api/keys-count", headers={"Authorization": f"Bearer {tok_alice}"}).json()
+    assert cnt["opk_remaining"] == 1 and cnt["ec_prekey_count"] == 1
+
+    # 只读身份检查不消耗 OPK
+    id_only = client.get("/api/keys/alice/identity", headers={"Authorization": f"Bearer {tok_bob}"})
+    assert id_only.status_code == 200
+    assert id_only.json()["identity_pub"] == bundle["identity_pub"]
+    cnt2 = client.get("/api/keys-count", headers={"Authorization": f"Bearer {tok_alice}"}).json()
+    assert cnt2["opk_remaining"] == 1
+
+    # 消费 1 次后池空，第二次不会复用已消费的 101
+    k1 = client.get("/api/keys/alice?v=2", headers={"Authorization": f"Bearer {tok_bob}"}).json()
+    assert k1["prekey_id"] == 101
+    k2 = client.get("/api/keys/alice?v=1", headers={"Authorization": f"Bearer {tok_bob}"}).json()
+    assert k2["prekey_id"] is None
+
+    # S-09 & B-08: 仅群主可拉人 + 群主退群自动移交 created_by
+    grp = client.post(
+        "/api/groups",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        json={"name": "治理群", "members": ["alice", "bob"]},
+    ).json()
+    gid = grp["id"]
+    # 非群主 Bob 拉人被拒 403
+    r_inv = client.post(
+        f"/api/groups/{gid}/members",
+        headers={"Authorization": f"Bearer {tok_bob}"},
+        json={"username": "charlie"},
+    )
+    assert r_inv.status_code == 403
+    # 群主 Alice 退群后，Bob 自动成为新群主
+    assert client.delete(
+        f"/api/groups/{gid}/members/me",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+    ).status_code == 200
+    g_after = client.get(
+        f"/api/groups/{gid}",
+        headers={"Authorization": f"Bearer {tok_bob}"},
+    ).json()
+    assert g_after["created_by"] == "bob"
+
+    # B-08: Bob 作为最后一人调用 clear_my_conversations，left_groups 准确计为 1
+    clr = client.delete(
+        "/api/me/conversations",
+        headers={"Authorization": f"Bearer {tok_bob}"},
+    ).json()
+    assert clr["left_groups"] == 1
+
+    # S-18(3): 会话列表与单会话吊销
+    sess_list = client.get("/api/sessions", headers={"Authorization": f"Bearer {tok_alice}"}).json()
+    assert len(sess_list) >= 1 and any(s["is_current"] for s in sess_list)
+
+    # B-09: cleanup_storage 支持 clear_all_attachments
+    up_att = client.post(
+        "/api/attachments",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        content=b"hello",
+    )
+    assert up_att.status_code == 200
+    res_clean = manage_mod.handle_admin_json_request(
+        {"action": "cleanup_storage", "clear_all_attachments": True}
+    )
+    assert res_clean["removed_attachments"] >= 1

@@ -28,6 +28,27 @@ import UserNotifications
       channel.setMethodCallHandler { [weak self] call, result in
         self?.handleBiometricKeyCall(call, result: result)
       }
+      let screenChannel = FlutterMethodChannel(
+        name: "io.github.wuzhuodi.e2ee/screen_security",
+        binaryMessenger: registrar.messenger()
+      )
+      screenChannel.setMethodCallHandler { call, result in
+        guard call.method == "applyScreenSecurity" else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        let args = call.arguments as? [String: Any]
+        let ss = (args?["preventScreenshot"] as? Bool) ?? true
+        let sr = (args?["preventScreenRecording"] as? Bool) ?? true
+        DispatchQueue.main.async {
+          for scene in UIApplication.shared.connectedScenes {
+            if let sd = scene.delegate as? SceneDelegate {
+              sd.updateScreenSecurity(preventScreenshot: ss, preventScreenRecording: sr)
+            }
+          }
+          result(true)
+        }
+      }
     }
   }
 

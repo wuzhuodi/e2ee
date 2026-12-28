@@ -76,7 +76,10 @@ class _UnlockPageState extends State<UnlockPage> {
     if (!_postUnlockSessionHandedOff) {
       _postUnlockSession?.lock();
     }
+    _unlockedMasterPwd = null;
     _backoffTimer?.cancel();
+    _passwordCtrl.clear();
+    _pinCtrl.clear();
     _passwordCtrl.dispose();
     _pinCtrl.dispose();
     super.dispose();
@@ -211,8 +214,12 @@ class _UnlockPageState extends State<UnlockPage> {
   Future<void> _unlockPin() async {
     if (_busy) return;
     final pin = _pinCtrl.text.trim();
-    if (pin.length < 4) {
-      setState(() => _error = '请输入 6~8 位数字 PIN 码');
+    if (pin.length < VaultManager.minPinLength ||
+        pin.length > VaultManager.maxPinLength) {
+      setState(
+        () => _error =
+            '请输入 ${VaultManager.minPinLength}~${VaultManager.maxPinLength} 位数字 PIN 码',
+      );
       return;
     }
     setState(() {

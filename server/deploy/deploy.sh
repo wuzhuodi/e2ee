@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # E2EE Chat 服务器一键部署脚本
-# 用法：在服务器上以 root 运行： sudo bash deploy.sh
+# 用法：在服务器上以 root 运行： sudo bash server/deploy/deploy.sh [你的域名]
 # 会在 /opt/chat 部署应用，创建 chat 用户，配置 systemd 服务。
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SERVER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DIR="/opt/chat"
 VENV="$APP_DIR/venv"
 DOMAIN="${1:-}"   # 第一个参数传域名（可选，仅用于提示）
@@ -17,23 +19,21 @@ if ! id -u chat >/dev/null 2>&1; then
     useradd --system --create-home --shell /usr/sbin/nologin chat
 fi
 
-echo "==> 创建应用目录"
-mkdir -p "$APP_DIR"
-# 假设本脚本在 server/ 目录下，把 app/ manage.py requirements.txt 复制过去
-cp -r app manage.py requirements.txt "$APP_DIR/"
-chown -R chat:chat "$APP_DIR"
+echo "==> 创建应用目录并复制代码"
+mkdir -p "$APP_DIR" "$APP_DIR/data"
+cp -r "$SERVER_DIR/app" "$SERVER_DIR/manage.py" "$SERVER_DIR/requirements.txt" "$APP_DIR/"
 
 echo "==> 创建 Python 虚拟环境并安装依赖"
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install --upgrade pip
 "$VENV/bin/pip" install -r "$APP_DIR/requirements.txt"
 
-echo "==> 初始化数据库"
-mkdir -p "$APP_DIR/data"
-chown -R chat:chat "$APP_DIR/data"
+echo "==> 统一修正目录归属与权限"
+chown -R chat:chat "$APP_DIR"
+chmod 750 "$APP_DIR/data"
 
 echo "==> 安装 systemd 服务"
-cp deploy/chat.service /etc/systemd/system/chat.service
+cp "$SCRIPT_DIR/chat.service" /etc/systemd/system/chat.service
 systemctl daemon-reload
 systemctl enable chat
 

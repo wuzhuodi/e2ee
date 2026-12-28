@@ -11,8 +11,15 @@ class SignalStoreKeyRing {
 
   static Uint8List? _keyBytes;
   static Aes256GcmSiv? _cipher;
+  static bool _strictV2Only = false;
 
   static bool get isUnlocked => _cipher != null;
+  static bool get isStrictV2Only => _strictV2Only;
+
+  /// 开启严格模式后，拒绝所有无前缀明文回退与旧版空 AAD `enc1:` 密文，防止本地降级攻击。
+  static void setStrictV2Only(bool enabled) {
+    _strictV2Only = enabled;
+  }
 
   /// 安装从内存态 DEK 派生的 signal_subkey。
   static void setKey(Uint8List signalSubkey) {
@@ -75,6 +82,9 @@ class SignalStoreKeyRing {
       return utf8.decode(pt);
     }
     if (stored.startsWith(_prefixV1)) {
+      if (_strictV2Only) {
+        throw const FormatException('已启用严格加密模式，拒绝旧版 enc1 密文降级');
+      }
       // 兼容旧版 enc1:（空 AAD），由调用层就地平滑升级为 enc2:
       final raw = base64Decode(stored.substring(_prefixV1.length));
       final nonce = Uint8List.fromList(raw.sublist(0, 12));
@@ -85,6 +95,9 @@ class SignalStoreKeyRing {
         associatedData: Uint8List(0),
       );
       return utf8.decode(pt);
+    }
+    if (_strictV2Only) {
+      throw const FormatException('已启用严格加密模式，拒绝未加密明文回退');
     }
     return stored; // 旧版未加应用层密文前缀的兼容数据
   }

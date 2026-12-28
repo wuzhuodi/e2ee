@@ -73,9 +73,24 @@ class ProfileStore {
   }
 
   Future<Map<String, String>> loadKnownHosts() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_knownHostsKey);
-    if (raw == null || raw.isEmpty) return {};
+    // S-18: 优先从 Windows 凭据管理器（FlutterSecureStorage）读取 known_hosts，防低权限进程篡改
+    String? raw;
+    try {
+      raw = await _secureStorage.read(key: _knownHostsKey);
+    } catch (_) {}
+
+    if (raw == null || raw.isEmpty) {
+      // 平滑迁移旧版 SharedPreferences 中的 known_hosts
+      final prefs = await SharedPreferences.getInstance();
+      final legacy = prefs.getString(_knownHostsKey);
+      if (legacy == null || legacy.isEmpty) return {};
+      raw = legacy;
+      try {
+        await _secureStorage.write(key: _knownHostsKey, value: legacy);
+        await prefs.remove(_knownHostsKey);
+      } catch (_) {}
+    }
+
     try {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
       return decoded.map((k, v) => MapEntry(k, v.toString()));
@@ -89,9 +104,17 @@ class ProfileStore {
     required String keyType,
     required String fingerprint,
   }) async {
-    final prefs = await SharedPreferences.getInstance();
     final map = await loadKnownHosts();
     map[hostPortKey] = '$keyType|$fingerprint';
-    await prefs.setString(_knownHostsKey, jsonEncode(map));
+    final encoded = jsonEncode(map);
+    try {
+      await _secureStorage.write(key: _knownHostsKey, value: encoded);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_knownHostsKey);
+    } catch (_) {
+      // 安全存储不可用时降级持久化（仅测试或受限环境）
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_knownHostsKey, encoded);
+    }
   }
 }

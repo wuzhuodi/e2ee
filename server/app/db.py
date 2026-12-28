@@ -30,9 +30,12 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id    INTEGER NOT NULL REFERENCES users(id),
-    expires_at TEXT NOT NULL
+    token_hash   TEXT PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES users(id),
+    expires_at   TEXT NOT NULL,
+    session_id   TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS key_bundles (
@@ -116,6 +119,13 @@ CREATE TABLE IF NOT EXISTS admin_events (
     event_type TEXT NOT NULL,
     payload    TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS user_contacts (
+    user_a     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_b     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_a, user_b)
 );
 
 CREATE INDEX IF NOT EXISTS idx_pending_to_user ON pending_messages (to_user_id, id);
@@ -222,6 +232,27 @@ def init_db() -> None:
         if "updated_at" not in kb_cols:
             conn.execute(
                 "ALTER TABLE key_bundles ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"
+            )
+
+        # 2.5 兼容旧库：补全 sessions.session_id / created_at / last_seen_at 列
+        sess_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        if "session_id" not in sess_cols:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN session_id TEXT NOT NULL DEFAULT ''"
+            )
+            conn.execute(
+                "UPDATE sessions SET session_id = substr(token_hash, 1, 16) WHERE session_id = ''"
+            )
+        if "created_at" not in sess_cols:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"
+            )
+        if "last_seen_at" not in sess_cols:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT ''"
             )
 
         # 3. 初始化两项独立的服务器管理员功能开关（默认开启，已存在则保留管理员设定）
@@ -846,3 +877,158 @@ def backup_database(dest_path: Path) -> int:
         with closing(sqlite3.connect(dest_path)) as dst:
             src.backup(dst)
     return dest_path.stat().st_size
+
+
+def get_user_identity_only(username: str) -> dict | None:
+    """只读查询目标用户的身份公钥与能力声明，绝不消耗任何一次性预钥（OPK）。"""
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT kb.identity_pub, kb.capabilities_json, kb.updated_at
+            FROM key_bundles kb JOIN users u ON u.id = kb.user_id
+            WHERE u.username = ?
+            """,
+            (username,),
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        capabilities = json.loads(row["capabilities_json"] or "{}")
+        if not isinstance(capabilities, dict):
+            capabilities = {}
+    except Exception:
+        capabilities = {}
+    return {
+        "username": username,
+        "identity_pub": base64.b64encode(row["identity_pub"]).decode(),
+        "capabilities": capabilities,
+        "updated_at": row["updated_at"] or "",
+    }
+
+
+def record_user_contact(
+    user_id_1: int,
+    user_id_2: int,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    """记录两用户已存在通信关系（有序无向边，用于附件下载授权与隐私在线状态边界）。"""
+    if user_id_1 == user_id_2:
+        return
+    a, b = (user_id_1, user_id_2) if user_id_1 < user_id_2 else (user_id_2, user_id_1)
+    if conn is not None:
+        conn.execute(
+            "INSERT OR IGNORE INTO user_contacts (user_a, user_b) VALUES (?, ?)",
+            (a, b),
+        )
+        return
+    with get_conn() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO user_contacts (user_a, user_b) VALUES (?, ?)",
+            (a, b),
+        )
+
+
+def get_known_contact_ids(
+    user_id: int,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> set[int]:
+    """返回与 user_id 存在直接通信关系或共处同一群组的所有用户 ID 集合。"""
+    def _query(c: sqlite3.Connection) -> set[int]:
+        ids: set[int] = set()
+        for r in c.execute(
+            """
+            SELECT CASE WHEN user_a = ? THEN user_b ELSE user_a END AS other_id
+            FROM user_contacts
+            WHERE user_a = ? OR user_b = ?
+            """,
+            (user_id, user_id, user_id),
+        ).fetchall():
+            ids.add(int(r["other_id"]))
+        for r in c.execute(
+            """
+            SELECT DISTINCT gm2.user_id
+            FROM group_members gm1
+            JOIN group_members gm2 ON gm1.group_id = gm2.group_id
+            WHERE gm1.user_id = ? AND gm2.user_id != ?
+            """,
+            (user_id, user_id),
+        ).fetchall():
+            ids.add(int(r["user_id"]))
+        return ids
+
+    if conn is not None:
+        return _query(conn)
+    with get_conn() as c:
+        return _query(c)
+
+
+def can_user_access_attachment(user_id: int, attachment_id: str) -> tuple[bool, bool]:
+    """检查附件是否存在以及 user_id 是否有权下载。返回 (exists, allowed)。"""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT uploader_id FROM attachments WHERE id = ?",
+            (attachment_id,),
+        ).fetchone()
+        if row is None:
+            return False, False
+        uploader_id = int(row["uploader_id"])
+        if uploader_id == user_id:
+            return True, True
+        a, b = (user_id, uploader_id) if user_id < uploader_id else (uploader_id, user_id)
+        has_contact = conn.execute(
+            "SELECT 1 FROM user_contacts WHERE user_a = ? AND user_b = ?",
+            (a, b),
+        ).fetchone()
+        if has_contact is not None:
+            return True, True
+        shared_group = conn.execute(
+            """
+            SELECT 1
+            FROM group_members gm1
+            JOIN group_members gm2 ON gm1.group_id = gm2.group_id
+            WHERE gm1.user_id = ? AND gm2.user_id = ?
+            LIMIT 1
+            """,
+            (user_id, uploader_id),
+        ).fetchone()
+        return True, (shared_group is not None)
+
+
+def list_user_sessions(user_id: int, current_token_hash: str) -> list[dict]:
+    """列出当前用户未过期的会话设备列表。"""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT session_id, token_hash, created_at, last_seen_at, expires_at
+            FROM sessions
+            WHERE user_id = ? AND expires_at > ?
+            ORDER BY last_seen_at DESC, created_at DESC
+            """,
+            (user_id, now_iso),
+        ).fetchall()
+    return [
+        {
+            "session_id": r["session_id"] or r["token_hash"][:16],
+            "created_at": r["created_at"] or "",
+            "last_seen_at": r["last_seen_at"] or "",
+            "expires_at": r["expires_at"],
+            "is_current": r["token_hash"] == current_token_hash,
+        }
+        for r in rows
+    ]
+
+
+def revoke_user_session(user_id: int, session_id: str) -> bool:
+    """吊销属于 user_id 的单个会话，返回是否成功删除。"""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            DELETE FROM sessions
+            WHERE user_id = ? AND (session_id = ? OR substr(token_hash, 1, 16) = ?)
+            """,
+            (user_id, session_id, session_id),
+        )
+        return cur.rowcount > 0

@@ -10,9 +10,11 @@ void main() {
     expect(() => SshAdminController.validateSafeAppDir('/opt/chat;rm -rf /'), throwsA(isA<AdminOperationException>()));
   });
 
-  test('validateSafeServiceName rejects slashes and shell chars', () {
+  test('validateSafeServiceName rejects slashes, leading dashes, and shell chars', () {
     expect(() => SshAdminController.validateSafeServiceName('chat.service'), returnsNormally);
     expect(() => SshAdminController.validateSafeServiceName('chat@1'), returnsNormally);
+    expect(() => SshAdminController.validateSafeServiceName('-f'), throwsA(isA<AdminOperationException>()));
+    expect(() => SshAdminController.validateSafeServiceName('--root'), throwsA(isA<AdminOperationException>()));
     expect(() => SshAdminController.validateSafeServiceName('../chat'), throwsA(isA<AdminOperationException>()));
     expect(() => SshAdminController.validateSafeServiceName('chat;id'), throwsA(isA<AdminOperationException>()));
   });

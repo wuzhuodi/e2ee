@@ -121,6 +121,7 @@ class ChatDatabase {
         );
       },
       onOpen: (db) async {
+        await db.rawQuery('PRAGMA secure_delete = ON');
         await db.execute(
           'CREATE INDEX IF NOT EXISTS idx_messages_peer_ts ON messages (peer_id, timestamp, id)',
         );
@@ -479,6 +480,7 @@ class _FfiImpl implements _ChatDbImpl {
           prefix: _dbCipherV3Prefix,
         );
         String newCt = oldCt ?? '';
+        var rowFailed = false;
         if (oldCt != null && oldCt.isNotEmpty) {
           try {
             final plainText = _decryptWith(
@@ -493,9 +495,11 @@ class _FfiImpl implements _ChatDbImpl {
               prefix: _dbCipherV3Prefix,
             );
           } catch (e) {
-            debugPrint('迁移桌面库单条记录失败(id=$id): $e');
+            rowFailed = true;
+            debugPrint('迁移桌面库单条记录失败(id=$id)，保留原行不破坏密文: $e');
           }
         }
+        if (rowFailed) continue;
         await txn.update(
           'messages',
           {

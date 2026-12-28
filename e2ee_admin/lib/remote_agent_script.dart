@@ -441,6 +441,18 @@ def main() -> None:
                 )
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
                 conn.execute("DELETE FROM key_bundles WHERE user_id = ?", (uid,))
+                for extra_tbl in ("one_time_prekeys", "one_time_kyber_prekeys"):
+                    try:
+                        conn.execute(f"DELETE FROM {extra_tbl} WHERE user_id = ?", (uid,))
+                    except Exception:
+                        pass
+                try:
+                    conn.execute(
+                        "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+                        (uid, uid),
+                    )
+                except Exception:
+                    pass
                 conn.execute("DELETE FROM online_presence WHERE user_id = ?", (uid,))
 
                 gids = {

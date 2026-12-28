@@ -307,6 +307,7 @@ Future<void> decryptAttachmentFileToFile({
     await LibSignal.init();
     final inFile = File(encryptedPath).openSync(mode: FileMode.read);
     final outFile = File(outputPath).openSync(mode: FileMode.write);
+    var succeeded = false;
     try {
       final totalLen = inFile.lengthSync();
       final headerProbe = inFile.readSync(kChunkedAttachmentMagic.length + 4);
@@ -321,6 +322,7 @@ Future<void> decryptAttachmentFileToFile({
         );
         outFile.writeFromSync(pt);
         outFile.flushSync();
+        succeeded = true;
         return;
       }
 
@@ -361,9 +363,16 @@ Future<void> decryptAttachmentFileToFile({
         throw const FormatException('分块附件缺少结束块');
       }
       outFile.flushSync();
+      succeeded = true;
     } finally {
       inFile.closeSync();
       outFile.closeSync();
+      if (!succeeded) {
+        try {
+          final out = File(outputPath);
+          if (out.existsSync()) out.deleteSync();
+        } catch (_) {}
+      }
     }
   });
 }

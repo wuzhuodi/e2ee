@@ -154,7 +154,7 @@ class CryptoSession {
         id,
         PreKeyRecord(id: id, publicKey: pub, privateKey: priv),
       );
-      batch.add({'id': id, 'pub': base64Encode(pub.serialize())});
+      batch.add({'prekey_id': id, 'prekey_pub': base64Encode(pub.serialize())});
     }
     return batch;
   }
@@ -178,9 +178,9 @@ class CryptoSession {
         oneTime: true,
       );
       batch.add({
-        'id': id,
-        'pub': base64Encode(pub.serialize()),
-        'sig': base64Encode(sig),
+        'kyber_prekey_id': id,
+        'kyber_prekey_pub': base64Encode(pub.serialize()),
+        'kyber_prekey_sig': base64Encode(sig),
       });
     }
     return batch;
@@ -325,7 +325,7 @@ class CryptoSession {
       }
     }
 
-    // 4. 兜底单条 prekey（兼容旧版 v1.2.0 客户端/服务端）
+    // 4. 独立兜底单条 prekey（绝不与 one_time_prekeys[0] 复用，避免消费后兜底握手失败）
     var fallbackPreKeyId = existing?['prekey_id'] as int?;
     var fallbackPreKeyPub = existing?['prekey_pub'] as String?;
     final hasFallback =
@@ -333,20 +333,21 @@ class CryptoSession {
         fallbackPreKeyPub != null &&
         await preKeyStore.containsPreKey(fallbackPreKeyId);
 
+    if (!hasFallback) {
+      final id = await _nextUniquePreKeyId();
+      final priv = PrivateKey.generate();
+      final pub = priv.getPublicKey();
+      await preKeyStore.storePreKey(
+        id,
+        PreKeyRecord(id: id, publicKey: pub, privateKey: priv),
+      );
+      fallbackPreKeyId = id;
+      fallbackPreKeyPub = base64Encode(pub.serialize());
+    }
+
     final ecBatch = ecOpkCount > 0 ? await _generateEcOpkBatch(ecOpkCount) : <Map<String, dynamic>>[];
     final kyberBatch =
         kyberOpkCount > 0 ? await _generateKyberOpkBatch(kyberOpkCount) : <Map<String, dynamic>>[];
-
-    if (!hasFallback) {
-      if (ecBatch.isNotEmpty) {
-        fallbackPreKeyId = ecBatch.first['id'] as int;
-        fallbackPreKeyPub = ecBatch.first['pub'] as String;
-      } else {
-        final single = await _generateEcOpkBatch(1);
-        fallbackPreKeyId = single.first['id'] as int;
-        fallbackPreKeyPub = single.first['pub'] as String;
-      }
-    }
 
     final meta = <String, dynamic>{
       'registration_id': registrationId,

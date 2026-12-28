@@ -59,8 +59,23 @@ android {
         }
     }
 
+    packaging {
+        jniLibs {
+            // 排除仅桌面端 sqflite_common_ffi 带来的冗余 libsqlite3.so（移动端使用 libsqlcipher.so）
+            excludes += listOf("**/libsqlite3.so")
+            // GitHub Release 直装 APK 压缩 .so，可再减小约 50% 安装包体积
+            useLegacyPackaging = true
+        }
+    }
+
     buildTypes {
         release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             // 若配置了正式发布签名（key.properties 或 CI 环境变量）则使用正式签名，否则回退 debug 便于本地开发
             signingConfig =
                 if (hasReleaseKeystore) {

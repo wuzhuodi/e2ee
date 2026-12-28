@@ -22,13 +22,17 @@ import 'video_player_page.dart';
 
 class _PendingAttachment {
   const _PendingAttachment({
-    required this.bytes,
+    this.filePath,
+    this.bytes,
+    required this.size,
     required this.name,
     required this.mime,
     required this.isVideo,
   });
 
-  final Uint8List bytes;
+  final String? filePath;
+  final Uint8List? bytes;
+  final int size;
   final String name;
   final String mime;
   final bool isVideo;
@@ -160,17 +164,28 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<bool> _sendPendingAttachment(_PendingAttachment att) async {
     Future<void> doSend() {
+      final path = att.filePath;
+      if (path != null && path.isNotEmpty) {
+        return widget.client.sendAttachmentFile(
+          widget.peer,
+          filePath: path,
+          isVideo: att.isVideo,
+          name: att.name,
+          mime: att.mime,
+        );
+      }
+      final rawBytes = att.bytes ?? Uint8List(0);
       if (att.isVideo) {
         return widget.client.sendVideo(
           widget.peer,
-          att.bytes,
+          rawBytes,
           name: att.name,
           mime: att.mime,
         );
       }
       return widget.client.sendFile(
         widget.peer,
-        att.bytes,
+        rawBytes,
         name: att.name,
         mime: att.mime,
       );
@@ -348,21 +363,28 @@ class _ChatPageState extends State<ChatPage> {
 
     setState(() => _preparingMedia = true);
     try {
-      final bytes = await picked.readAsBytes();
-      if (bytes.isEmpty) {
+      final fileSize = await picked.length();
+      if (fileSize <= 0) {
         throw const FormatException('视频文件为空');
       }
-      if (bytes.length > MessagePayload.maxAttachmentBytes) {
+      if (fileSize > MessagePayload.maxAttachmentBytes) {
         throw const FormatException('视频超过 50 MB 上限，请选择更小的视频');
       }
       final name = picked.name.isNotEmpty
           ? picked.name
           : 'video_${DateTime.now().millisecondsSinceEpoch}.mp4';
+      final path = picked.path;
+      Uint8List? fallbackBytes;
+      if (path.isEmpty) {
+        fallbackBytes = await picked.readAsBytes();
+      }
       if (!mounted) return;
       setState(() {
         _pendingImage = null;
         _pendingAttachment = _PendingAttachment(
-          bytes: bytes,
+          filePath: path.isNotEmpty ? path : null,
+          bytes: fallbackBytes,
+          size: fileSize,
           name: name,
           mime: _guessMime(name, isVideo: true),
           isVideo: true,
@@ -400,11 +422,11 @@ class _ChatPageState extends State<ChatPage> {
 
     setState(() => _preparingMedia = true);
     try {
-      final bytes = await picked.readAsBytes();
-      if (bytes.isEmpty) {
+      final fileSize = await picked.length();
+      if (fileSize <= 0) {
         throw const FormatException('文件为空');
       }
-      if (bytes.length > MessagePayload.maxAttachmentBytes) {
+      if (fileSize > MessagePayload.maxAttachmentBytes) {
         throw const FormatException('文件超过 50 MB 上限');
       }
       final name = picked.name.isNotEmpty
@@ -413,11 +435,18 @@ class _ChatPageState extends State<ChatPage> {
       final lowerExt = p.extension(name).toLowerCase();
       final isVideo = const {'.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi'}
           .contains(lowerExt);
+      final path = picked.path;
+      Uint8List? fallbackBytes;
+      if (path.isEmpty) {
+        fallbackBytes = await picked.readAsBytes();
+      }
       if (!mounted) return;
       setState(() {
         _pendingImage = null;
         _pendingAttachment = _PendingAttachment(
-          bytes: bytes,
+          filePath: path.isNotEmpty ? path : null,
+          bytes: fallbackBytes,
+          size: fileSize,
           name: name,
           mime: _guessMime(name, isVideo: isVideo),
           isVideo: isVideo,
@@ -824,7 +853,7 @@ class _ChatPageState extends State<ChatPage> {
       if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
         if (openDirectly && isSafeDirectPreviewFileName(fileName)) {
           final tmpFile = await TempPreviewCleaner.createTempFile(
-            '${attId.substring(0, 8)}_$fileName',
+            '${Api.safeShortId(attId)}_$fileName',
           );
           await tmpFile.writeAsBytes(bytes, flush: true);
           final launched = await launchUrl(Uri.file(tmpFile.path));
@@ -896,27 +925,32 @@ class _ChatPageState extends State<ChatPage> {
       if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
         if (m.isVideo) {
           final tmpFile = await TempPreviewCleaner.createTempFile(
-            '${attId.substring(0, 8)}_$fileName',
+            '${Api.safeShortId(attId)}_$fileName',
           );
-          try {
-            await tmpFile.writeAsBytes(bytes, flush: true);
-            if (openDirectly) {
-              if (!mounted) return;
-              await Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => VideoPlayerPage(
-                    file: tmpFile,
-                    title: fileName,
-                    onSave: (feedbackCtx) => _saveVideoFileToGallery(
-                      tmpFile.path,
-                      feedbackContext: feedbackCtx,
-                    ),
-                  ),
-                ),
-              );
+          await tmpFile.writeAsBytes(bytes, flush: true);
+          if (openDirectly) {
+            if (!mounted) {
+              await TempPreviewCleaner.deleteFileQuietly(tmpFile);
               return;
             }
+            // 将临时文件删除交给 VideoPlayerPage.dispose（在 controller.dispose() 完成后删，避免竞态）
+            await Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => VideoPlayerPage(
+                  file: tmpFile,
+                  title: fileName,
+                  deleteFileOnDispose: true,
+                  onSave: (feedbackCtx) => _saveVideoFileToGallery(
+                    tmpFile.path,
+                    feedbackContext: feedbackCtx,
+                  ),
+                ),
+              ),
+            );
+            return;
+          }
+          try {
             if (!mounted) return;
             await _saveVideoFileToGallery(tmpFile.path, feedbackContext: context);
           } finally {
@@ -1013,16 +1047,7 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   String _sanitizeFileName(String? name, {required String fallbackExt}) {
-    final sanitized = (name ?? '')
-        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
-        .trim();
-    if (sanitized.isEmpty) {
-      return 'e2ee_${DateTime.now().millisecondsSinceEpoch}$fallbackExt';
-    }
-    if (p.extension(sanitized).isEmpty) {
-      return '$sanitized$fallbackExt';
-    }
-    return sanitized;
+    return sanitizeAttachmentFileName(name, fallbackExt: fallbackExt);
   }
 
   Widget _buildAttachmentBubble(BuildContext context, Message m) {
@@ -1545,7 +1570,7 @@ class _ChatPageState extends State<ChatPage> {
                                           .bodyMedium,
                                     ),
                                     Text(
-                                      '${_pendingAttachment!.isVideo ? '视频' : '文件'} · ${_formatSize(_pendingAttachment!.bytes.length)} · 点击发送按钮加密发送',
+                                      '${_pendingAttachment!.isVideo ? '视频' : '文件'} · ${_formatSize(_pendingAttachment!.size)} · 点击发送按钮加密发送',
                                       style: Theme.of(context)
                                           .textTheme
                                           .bodySmall,

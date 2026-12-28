@@ -6,7 +6,13 @@ import logging
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .db import get_conn, get_server_features, set_user_online_db
+from .db import (
+    get_conn,
+    get_known_contact_ids,
+    get_server_features,
+    record_user_contact,
+    set_user_online_db,
+)
 
 logger = logging.getLogger("uvicorn")
 
@@ -80,26 +86,26 @@ def _query_presence_targets_sync(user_id: int) -> tuple[dict[str, bool], set[int
         features = get_server_features(conn)
         if not features["show_online"] or features["show_users"]:
             return features, set()
-        shared_group_uids = {
-            int(r["user_id"])
-            for r in conn.execute(
-                """
-                SELECT DISTINCT gm2.user_id
-                FROM group_members gm1
-                JOIN group_members gm2 ON gm1.group_id = gm2.group_id
-                WHERE gm1.user_id = ? AND gm2.user_id != ?
-                """,
-                (user_id, user_id),
-            ).fetchall()
-        }
-        return features, shared_group_uids
+        known_uids = get_known_contact_ids(user_id, conn=conn)
+        return features, known_uids
+
+
+async def _safe_send(ws: WebSocket, payload: str) -> None:
+    """安全发送文本帧：失败时尝试关闭套接字，由 handle_ws 的 finally 统一执行 disconnect 与离线同步，防止幽灵在线。"""
+    try:
+        await ws.send_text(payload)
+    except Exception:
+        try:
+            await ws.close(code=1011)
+        except Exception:
+            pass
 
 
 async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
     """当管理员开启「显示在线状态」时，向有权限感知的在线客户端实时推送上下线事件。"""
     if not username:
         return
-    features, shared_group_uids = await asyncio.to_thread(
+    features, known_uids = await asyncio.to_thread(
         _query_presence_targets_sync, user_id
     )
     if not features["show_online"]:
@@ -108,15 +114,11 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
     if features["show_users"]:
         target_ids = [uid for uid in list(manager.active.keys()) if uid != user_id]
     else:
-        watcher_uids = {
-            uid
-            for uid, wset in list(manager.watched.items())
-            if uid != user_id and username in wset
-        }
+        # show_users=false 时仅向同群或已建立通信关系的联系人推送，禁止陌生账号通过 watch_presence 探测
         target_ids = [
             uid
-            for uid in (shared_group_uids | watcher_uids)
-            if uid in manager.active
+            for uid in known_uids
+            if uid != user_id and uid in manager.active
         ]
 
     if not target_ids:
@@ -128,10 +130,7 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
         ws = manager.get(uid)
         if ws is None:
             continue
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
+        await _safe_send(ws, payload)
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
@@ -147,10 +146,7 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
         ws = manager.get(uid)
         if ws is None:
             continue
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
+        await _safe_send(ws, payload)
 
 
 async def broadcast_users_updated() -> None:
@@ -163,10 +159,7 @@ async def broadcast_users_updated() -> None:
         ws = manager.get(uid)
         if ws is None:
             continue
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
+        await _safe_send(ws, payload)
 
 
 async def notify_group_updated(group_id: str, user_ids: list[int]) -> None:
@@ -176,10 +169,7 @@ async def notify_group_updated(group_id: str, user_ids: list[int]) -> None:
         ws = manager.get(uid)
         if ws is None:
             continue
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
+        await _safe_send(ws, payload)
 
 
 async def notify_prekeys_low(
@@ -198,10 +188,7 @@ async def notify_prekeys_low(
             "kyber_opk_remaining": kyber_opk_remaining,
         }
     )
-    try:
-        await ws.send_text(payload)
-    except Exception:
-        manager.disconnect(user_id, ws)
+    await _safe_send(ws, payload)
 
 
 async def kick_live_user(user_id: int, username: str = "") -> None:
@@ -324,22 +311,17 @@ def _validate_and_store_send_sync(
     to_username: str,
     ciphertext: bytes,
     group_id: str | None,
-) -> tuple[str, int | None]:
-    """在工作线程中一次性完成目标校验、群权限校验与离线队列持久化。
+) -> tuple[str, int | None, bytes | None]:
+    """在工作线程中一次性完成目标校验、群权限校验、通信关系记录与离线队列幂等持久化。
 
-    返回 `(status, to_user_id)`，status 取值：
-    - `'ok'`：校验通过且已写入 pending_messages
-    - `'no_target'`：目标用户不存在
-    - `'sender_not_in_group'`：发送方不在该群聊中
-    - `'target_left_group'`：目标接收方已退出该群聊
-    - `'queue_full'`：目标离线队列已满
+    返回 `(status, to_user_id, canonical_ciphertext)`。
     """
     with get_conn() as conn:
         to_row = conn.execute(
             "SELECT id FROM users WHERE username = ?", (to_username,)
         ).fetchone()
         if to_row is None:
-            return "no_target", None
+            return "no_target", None, None
         to_user_id = int(to_row["id"])
 
         if group_id is not None:
@@ -348,34 +330,45 @@ def _validate_and_store_send_sync(
                 (group_id, from_user_id),
             ).fetchone()
             if sender_in_group is None:
-                return "sender_not_in_group", to_user_id
+                return "sender_not_in_group", to_user_id, None
             target_in_group = conn.execute(
                 "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
                 (group_id, to_user_id),
             ).fetchone()
             if target_in_group is None:
-                return "target_left_group", to_user_id
+                return "target_left_group", to_user_id, None
 
         existing = conn.execute(
-            "SELECT 1 FROM pending_messages WHERE msg_id = ? AND to_user_id = ?",
+            """
+            SELECT from_user_id, ciphertext
+            FROM pending_messages
+            WHERE msg_id = ? AND to_user_id = ?
+            """,
             (msg_id, to_user_id),
         ).fetchone()
-        if existing is None:
-            count = conn.execute(
-                "SELECT COUNT(*) FROM pending_messages WHERE to_user_id = ?",
-                (to_user_id,),
-            ).fetchone()[0]
-            if count >= MAX_PENDING_PER_USER:
-                return "queue_full", to_user_id
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO pending_messages
-                    (msg_id, to_user_id, from_user_id, ciphertext, group_id)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (msg_id, to_user_id, from_user_id, ciphertext, group_id),
-            )
-        return "ok", to_user_id
+        if existing is not None:
+            # 同 msg_id 幂等保护：保证 DB 与实时投递密文完全一致
+            if int(existing["from_user_id"]) != from_user_id:
+                return "duplicate_conflict", to_user_id, None
+            record_user_contact(from_user_id, to_user_id, conn=conn)
+            return "ok", to_user_id, bytes(existing["ciphertext"])
+
+        count = conn.execute(
+            "SELECT COUNT(*) FROM pending_messages WHERE to_user_id = ?",
+            (to_user_id,),
+        ).fetchone()[0]
+        if count >= MAX_PENDING_PER_USER:
+            return "queue_full", to_user_id, None
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO pending_messages
+                (msg_id, to_user_id, from_user_id, ciphertext, group_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (msg_id, to_user_id, from_user_id, ciphertext, group_id),
+        )
+        record_user_contact(from_user_id, to_user_id, conn=conn)
+        return "ok", to_user_id, ciphertext
 
 
 async def _handle_send(
@@ -412,7 +405,7 @@ async def _handle_send(
     if not ciphertext or len(ciphertext) > MAX_WS_MESSAGE_BYTES:
         return
 
-    status, to_user_id = await asyncio.to_thread(
+    status, to_user_id, canonical_ct = await asyncio.to_thread(
         _validate_and_store_send_sync,
         msg_id=msg_id,
         from_user_id=from_user_id,
@@ -422,6 +415,14 @@ async def _handle_send(
     )
 
     if status == "no_target" or to_user_id is None:
+        await sender_ws.send_text(
+            json.dumps({"type": "error", "id": msg_id, "detail": "目标用户不可达或不存在"})
+        )
+        return
+    if status == "duplicate_conflict":
+        await sender_ws.send_text(
+            json.dumps({"type": "error", "id": msg_id, "detail": "消息 ID 冲突，请重试"})
+        )
         return
     if status == "sender_not_in_group":
         await sender_ws.send_text(
@@ -443,21 +444,23 @@ async def _handle_send(
         )
         return
 
+    out_ct_b64 = (
+        base64.b64encode(canonical_ct).decode()
+        if canonical_ct is not None
+        else ciphertext_b64
+    )
     target_ws = manager.get(to_user_id)
     if target_ws is not None:
         payload = {
             "type": "message",
             "from": from_username,
             "id": msg_id,
-            "ciphertext": ciphertext_b64,
+            "ciphertext": out_ct_b64,
             "offline": False,
         }
         if group_id is not None:
             payload["group_id"] = group_id
-        try:
-            await target_ws.send_text(json.dumps(payload))
-        except Exception:
-            manager.disconnect(to_user_id, target_ws)
+        await _safe_send(target_ws, json.dumps(payload))
 
     await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
 

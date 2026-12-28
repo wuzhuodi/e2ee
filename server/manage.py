@@ -321,10 +321,24 @@ def show_storage() -> None:
     )
 
 
-def _perform_cleanup_counts(*, clear_all_pending: bool = False) -> dict[str, int]:
+def _perform_cleanup_counts(
+    *,
+    clear_all_pending: bool = False,
+    clear_all_attachments: bool = False,
+) -> dict[str, int]:
     init_db()
     removed_sess = cleanup_expired_sessions()
-    removed_att = cleanup_expired_attachments()
+    if clear_all_attachments:
+        with get_conn() as conn:
+            att_rows = conn.execute("SELECT id FROM attachments").fetchall()
+            removed_att = conn.execute("DELETE FROM attachments").rowcount
+        for r in att_rows:
+            try:
+                (ATTACHMENTS_DIR / f"{r['id']}.bin").unlink(missing_ok=True)
+            except OSError:
+                pass
+    else:
+        removed_att = cleanup_expired_attachments()
     if clear_all_pending:
         with get_conn() as conn:
             removed_pm = conn.execute("DELETE FROM pending_messages").rowcount
@@ -352,12 +366,19 @@ def _perform_cleanup_counts(*, clear_all_pending: bool = False) -> dict[str, int
     }
 
 
-def run_cleanup(*, clear_all_pending: bool = False) -> None:
-    counts = _perform_cleanup_counts(clear_all_pending=clear_all_pending)
+def run_cleanup(
+    *,
+    clear_all_pending: bool = False,
+    clear_all_attachments: bool = False,
+) -> None:
+    counts = _perform_cleanup_counts(
+        clear_all_pending=clear_all_pending,
+        clear_all_attachments=clear_all_attachments,
+    )
     print(
         f"清理完成：过期会话 {counts['removed_sessions']} 条，"
         f"离线密文 {counts['removed_pending']} 条，"
-        f"过期附件 {counts['removed_attachments']} 个，"
+        f"清理附件 {counts['removed_attachments']} 个，"
         f"孤立附件文件 {counts['removed_orphan_files']} 个。"
     )
 
@@ -683,7 +704,11 @@ def handle_admin_json_request(req: dict) -> dict:
 
     if action == "cleanup_storage":
         clear_all = req.get("clear_all_pending") is True
-        return _perform_cleanup_counts(clear_all_pending=clear_all)
+        clear_all_att = req.get("clear_all_attachments") is True
+        return _perform_cleanup_counts(
+            clear_all_pending=clear_all,
+            clear_all_attachments=clear_all_att,
+        )
 
     if action == "prepare_backup":
         backup_dir = DATA_DIR / ".backups"
@@ -727,6 +752,11 @@ def main() -> None:
     p_create = subparsers.add_parser("create_user", help="创建新用户账号")
     p_create.add_argument("username", help="用户名")
     p_create.add_argument("--password", default=None, help="密码（不提供则交互输入）")
+    p_create.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="从标准输入读取密码（避免密码暴露在进程命令行参数中）",
+    )
 
     subparsers.add_parser("list_users", help="列出服务器上的所有用户与在线状态")
 
@@ -784,6 +814,11 @@ def main() -> None:
         action="store_true",
         help="同时清空所有尚未投递的离线密文（默认仅清理超过 7 天保留期的密文）",
     )
+    p_clean.add_argument(
+        "--all-attachments",
+        action="store_true",
+        help="同时清空所有加密附件暂存（默认仅清理超过 7 天保留期的附件）",
+    )
 
     p_bak = subparsers.add_parser("backup", help="在线安全备份 SQLite 数据库到指定文件")
     p_bak.add_argument("output", help="备份输出文件路径")
@@ -795,7 +830,8 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.command == "create_user":
-        create_user(args.username, args.password)
+        pwd = sys.stdin.readline().rstrip("\r\n") if args.password_stdin else args.password
+        create_user(args.username, pwd)
     elif args.command == "list_users":
         list_users()
     elif args.command == "reset_password":
@@ -817,7 +853,10 @@ def main() -> None:
     elif args.command == "storage":
         show_storage()
     elif args.command == "cleanup":
-        run_cleanup(clear_all_pending=args.all_pending)
+        run_cleanup(
+            clear_all_pending=args.all_pending,
+            clear_all_attachments=args.all_attachments,
+        )
     elif args.command == "backup":
         run_backup(args.output)
     elif args.command == "admin-json":

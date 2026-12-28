@@ -120,8 +120,8 @@ class SshAdminController extends ChangeNotifier {
   static void validateSafeServiceName(String value) {
     if (value.isEmpty ||
         value.contains('..') ||
-        !RegExp(r'^[A-Za-z0-9_.@-]+$').hasMatch(value)) {
-      throw const AdminOperationException('systemd 服务名包含不支持的特殊字符');
+        !RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$').hasMatch(value)) {
+      throw const AdminOperationException('systemd 服务名格式不合法或包含不支持的字符');
     }
   }
 
@@ -508,8 +508,8 @@ class SshAdminController extends ChangeNotifier {
 
     await _runMutation(() async {
       final cmd =
-          'if [ "\$(id -u)" = "0" ]; then systemctl $action $unit; '
-          'else sudo -n systemctl $action $unit; fi';
+          'if [ "\$(id -u)" = "0" ]; then systemctl $action -- $unit; '
+          'else sudo -n systemctl $action -- $unit; fi';
       final res = await _execRaw(cmd, timeout: const Duration(seconds: 30));
       if ((res.exitCode ?? 0) != 0) {
         final detail = res.stderr.trim();
@@ -567,7 +567,10 @@ class SshAdminController extends ChangeNotifier {
       if (profile == null) {
         throw const AdminOperationException('尚未选择服务器配置');
       }
-      final prep = await _invokeAgent('prepare_backup', asServiceOwner: true);
+      final prep = await _invokeAgent(
+        'prepare_backup',
+        asServiceOwner: profile.username == 'root',
+      );
       final remotePath = prep['remote_path'] as String?;
       final expectedPattern = RegExp(
         '^${RegExp.escape(profile.appDir)}/data/\\.backups/chat_backup_[a-f0-9]{32}\\.db\$',

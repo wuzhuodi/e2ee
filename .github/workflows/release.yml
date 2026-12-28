@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Run server tests
@@ -59,8 +59,8 @@ jobs:
           fi
 
   android:
-    needs: create-release
-    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    needs: [test-gate, create-release]
+    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -88,13 +88,19 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
-      - name: Build APK
+      - name: Build APK (split per ABI)
         working-directory: e2ee_app
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: flutter build apk --release
+        run: |
+          flutter build apk --release \
+            --split-per-abi \
+            --target-platform android-arm64,android-arm \
+            --obfuscate \
+            --split-debug-info=build/app/outputs/symbols
+          ls -lh build/app/outputs/flutter-apk/
 
       - name: Publish to Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -103,21 +109,30 @@ jobs:
         run: |
           # 幂等确保 release 存在（不依赖 create-release job）
           gh release view "${GITHUB_REF_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1 \
-            || gh release create "${GITHUB_REF_NAME}" --title "E2EE Chat ${GITHUB_REF_NAME}" \
+            || gh release create "${GITHUB_REF_NAME}" --title "E2EE App ${GITHUB_REF_NAME}" \
                  --repo "${{ github.repository }}" --draft --notes "三平台构建产物"
           gh release upload "${GITHUB_REF_NAME}" \
-            e2ee_app/build/app/outputs/flutter-apk/app-release.apk \
+            e2ee_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+            e2ee_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \
             --repo "${{ github.repository }}" --clobber
 
       - uses: actions/upload-artifact@v7
         with:
           name: android-apk
-          path: e2ee_app/build/app/outputs/flutter-apk/app-release.apk
+          path: |
+            e2ee_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            e2ee_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-symbols
+          path: e2ee_app/build/app/outputs/symbols
           retention-days: 14
 
   windows:
-    needs: create-release
-    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    needs: [test-gate, create-release]
+    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     runs-on: windows-latest
     defaults:
       run:
@@ -207,8 +222,8 @@ jobs:
           retention-days: 14
 
   ios:
-    needs: create-release
-    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    needs: [test-gate, create-release]
+    if: needs.test-gate.result == 'success' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
@@ -286,7 +301,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p flat
-          find dist-artifacts -type f -exec cp {} flat/ \;
+          find dist-artifacts -type f \( -name '*.apk' -o -name '*.ipa' -o -name '*.zip' \) -exec cp {} flat/ \;
           (cd flat && sha256sum * > SHA256SUMS.txt)
           cat flat/SHA256SUMS.txt
           gh release upload "${GITHUB_REF_NAME}" flat/SHA256SUMS.txt \

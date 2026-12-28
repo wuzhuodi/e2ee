@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../screen_security.dart';
 import '../update_checker.dart';
 import '../vault.dart';
 import '../window_prefs.dart';
@@ -30,6 +31,8 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _hasPin = false;
   bool _hasBio = false;
   bool _closeToTray = true;
+  bool _preventScreenshot = true;
+  bool _preventScreenRecording = true;
   bool _autoCheckUpdate = false;
   bool _checkingUpdate = false;
   String _updateStatusSubtitle = '仅检查 GitHub 最新正式版（Latest），排除草稿版本';
@@ -48,6 +51,38 @@ class _SettingsPageState extends State<SettingsPage> {
       WindowCloseBehavior.readCloseToTray().then((v) {
         if (mounted) setState(() => _closeToTray = v);
       });
+    }
+    if (ScreenSecurity.isSupported) {
+      ScreenSecurity.readPreferences().then((p) {
+        if (mounted) {
+          setState(() {
+            _preventScreenshot = p.preventScreenshot;
+            _preventScreenRecording = p.preventScreenRecording;
+          });
+        }
+      });
+    }
+  }
+
+  Future<void> _togglePreventScreenshot(bool enabled) async {
+    final ok = await ScreenSecurity.update(preventScreenshot: enabled);
+    if (!mounted) return;
+    setState(() => _preventScreenshot = enabled);
+    if (!ok) {
+      _snack('当前系统未能应用屏幕保护策略，请检查系统权限或版本');
+    } else {
+      _snack(enabled ? '已开启禁止截屏保护' : '已关闭禁止截屏保护');
+    }
+  }
+
+  Future<void> _togglePreventScreenRecording(bool enabled) async {
+    final ok = await ScreenSecurity.update(preventScreenRecording: enabled);
+    if (!mounted) return;
+    setState(() => _preventScreenRecording = enabled);
+    if (!ok) {
+      _snack('当前系统未能应用录屏保护策略，请检查系统权限或版本');
+    } else {
+      _snack(enabled ? '已开启禁止录屏保护' : '已关闭禁止录屏保护');
     }
   }
 
@@ -969,6 +1004,31 @@ class _SettingsPageState extends State<SettingsPage> {
         subtitle: const Text('立刻清除内存密钥与敏感缓存并关闭本地数据库'),
         onTap: _busy ? null : () => widget.client.lock(),
       ),
+      if (ScreenSecurity.isSupported) ...[
+        _groupHeader('屏幕隐私保护'),
+        SwitchListTile(
+          secondary: const Icon(Icons.screenshot_outlined),
+          title: const Text('禁止截屏'),
+          subtitle: Text(
+            ScreenSecurity.isSystemCoupled
+                ? '阻止系统截屏与任务切换器缩略图；系统层与防录屏联动，两项均关闭时才允许捕获'
+                : '启用硬件级防截屏保护（截屏将显示为空白/黑屏）',
+          ),
+          value: _preventScreenshot,
+          onChanged: _busy ? null : _togglePreventScreenshot,
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.videocam_off_outlined),
+          title: const Text('禁止录屏'),
+          subtitle: Text(
+            ScreenSecurity.isSystemCoupled
+                ? '阻止系统录屏与屏幕捕获（在支持的系统上同时启用实时录屏遮罩）'
+                : '检测到系统录屏或 AirPlay 投屏时自动全屏遮蔽聊天内容',
+          ),
+          value: _preventScreenRecording,
+          onChanged: _busy ? null : _togglePreventScreenRecording,
+        ),
+      ],
       _groupHeader('解锁方式'),
       ListTile(
         leading: const Icon(Icons.vpn_key_outlined),
