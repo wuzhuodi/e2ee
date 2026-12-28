@@ -9,9 +9,15 @@ Group=chat
 WorkingDirectory=/opt/chat
 # 生产建议用多 worker，但 WebSocket 连接状态在单进程内（ConnectionManager 是内存的），
 # 所以这里必须单 worker，否则在线状态/离线转发会失效。
-ExecStart=/opt/chat/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+ExecStart=/opt/chat/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --ws-max-size 2621440
 Restart=always
 RestartSec=3
+# systemd 沙箱安全加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/chat/data
 # 日志不记录消息内容；uvicorn 本身不打印 body，这里稳妥配置。
 StandardOutput=journal
 StandardError=journal

@@ -126,7 +126,7 @@ class NotificationService {
         title: '新消息通知',
         body: '您收到一条新加密消息，请进入应用查看',
         notificationDetails: details,
-        payload: conversationId,
+        payload: null,
       );
     } catch (e) {
       debugPrint('发送本地通知失败: $e');

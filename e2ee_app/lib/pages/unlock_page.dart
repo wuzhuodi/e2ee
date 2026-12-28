@@ -7,6 +7,7 @@ import '../account_storage.dart';
 import '../db.dart';
 import '../error_utils.dart';
 import '../stores.dart';
+import '../temp_cleanup.dart';
 import '../vault.dart';
 import 'welcome_wizard.dart';
 
@@ -75,7 +76,10 @@ class _UnlockPageState extends State<UnlockPage> {
     if (!_postUnlockSessionHandedOff) {
       _postUnlockSession?.lock();
     }
+    _unlockedMasterPwd = null;
     _backoffTimer?.cancel();
+    _passwordCtrl.clear();
+    _pinCtrl.clear();
     _passwordCtrl.dispose();
     _pinCtrl.dispose();
     super.dispose();
@@ -120,6 +124,7 @@ class _UnlockPageState extends State<UnlockPage> {
     final hwBioAvail = await vm.isBiometricAvailable();
     final bioAvail = hasBio && hwBioAvail;
     final prefs = await vm.loadPrefs(_sid);
+    await vm.loadPersistedMasterBackoffSeconds(_sid);
 
     UnlockMethod mode = UnlockMethod.password;
     if (hasVault) {
@@ -209,8 +214,12 @@ class _UnlockPageState extends State<UnlockPage> {
   Future<void> _unlockPin() async {
     if (_busy) return;
     final pin = _pinCtrl.text.trim();
-    if (pin.length < 4) {
-      setState(() => _error = '请输入 6~8 位数字 PIN 码');
+    if (pin.length < VaultManager.minPinLength ||
+        pin.length > VaultManager.maxPinLength) {
+      setState(
+        () => _error =
+            '请输入 ${VaultManager.minPinLength}~${VaultManager.maxPinLength} 位数字 PIN 码',
+      );
       return;
     }
     setState(() {
@@ -388,6 +397,7 @@ class _UnlockPageState extends State<UnlockPage> {
         _postUnlockSession = null;
       }
       SignalStoreKeyRing.clearKey();
+      await TempPreviewCleaner.purgeAll();
       await ChatDatabase.deleteDatabaseFiles(_sid);
       await VaultManager.instance.wipeVault(_sid);
       await wipeUserKeys(_sid);

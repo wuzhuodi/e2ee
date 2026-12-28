@@ -1,28 +1,55 @@
-#!/bin/bash
-# 重置用户：清空现有用户，创建 Wu 和 Shao，随机密码
-set -e
-cd /opt/chat
+#!/usr/bin/env bash
+# 重置用户（测试/初始化专用）：按外键顺序清空旧数据并重建账号。
+# 用法：sudo bash reset_users.sh [域名] [用户名1 用户名2 ...]
+set -euo pipefail
 
-venv/bin/python - <<'PYEOF'
-import sqlite3, secrets, string, sys
+DOMAIN="${1:-chat.example.com}"
+shift || true
+USERS=("$@")
+if [ ${#USERS[@]} -eq 0 ]; then
+    USERS=("alice" "bob")
+fi
+
+umask 077
+TMP_DIR="$(mktemp -d /root/e2ee_reset.XXXXXX)"
+OUT_FILE="$TMP_DIR/accounts.txt"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+cd /opt/chat
+E2EE_RESET_DOMAIN="$DOMAIN" E2EE_RESET_OUT="$OUT_FILE" E2EE_RESET_USERS="${USERS[*]}" \
+sudo -u chat env E2EE_RESET_DOMAIN="$DOMAIN" E2EE_RESET_USERS="${USERS[*]}" venv/bin/python - <<'PYEOF' > "$OUT_FILE"
+import os, secrets, sqlite3, string, sys
 sys.path.insert(0, '/opt/chat')
+from app.db import DB_PATH, init_db
 from app.security import hash_password
 
-DB = '/opt/chat/data/chat.db'
+init_db()
 ALPHABET = string.ascii_letters + string.digits
-USERS = ['Wu', 'Shao']
+USERS = [u for u in os.environ.get('E2EE_RESET_USERS', '').split() if u]
+DOMAIN = os.environ.get('E2EE_RESET_DOMAIN', 'chat.example.com')
 
 def gen_password(n=16):
     return ''.join(secrets.choice(ALPHABET) for _ in range(n))
 
-conn = sqlite3.connect(DB)
+conn = sqlite3.connect(DB_PATH)
 conn.execute('PRAGMA foreign_keys = ON')
 
-# 清空相关表（依赖顺序：先子表）
-conn.execute('DELETE FROM pending_messages')
-conn.execute('DELETE FROM key_bundles')
-conn.execute('DELETE FROM sessions')
-conn.execute('DELETE FROM users')
+# 严格按子表到父表顺序清空，避免外键约束冲突
+for tbl in (
+    'one_time_prekeys',
+    'one_time_kyber_prekeys',
+    'online_presence',
+    'admin_events',
+    'user_contacts',
+    'group_members',
+    'groups',
+    'attachments',
+    'pending_messages',
+    'key_bundles',
+    'sessions',
+    'users',
+):
+    conn.execute(f'DELETE FROM {tbl}')
 conn.commit()
 
 results = []
@@ -34,19 +61,12 @@ for name in USERS:
     )
     results.append((name, pwd))
 conn.commit()
-
-print('=== 用户已重建 ===')
-for name, pwd in results:
-    print(f'{name}\t{pwd}')
-
-# 写入文件供下载
-with open('/tmp/accounts.txt', 'w', encoding='utf-8') as f:
-    f.write('E2EE Chat 账号信息\n')
-    f.write('=' * 40 + '\n')
-    f.write('服务器: https://wuzhuodi.dpdns.org\n\n')
-    for name, pwd in results:
-        f.write(f'用户名: {name}\n密码: {pwd}\n\n')
-print('\n已写入 /tmp/accounts.txt')
-print('当前用户：', conn.execute('SELECT id, username FROM users').fetchall())
 conn.close()
+
+print(f'服务器: https://{DOMAIN}')
+for name, pwd in results:
+    print(f'用户名: {name}\t密码: {pwd}')
 PYEOF
+
+echo "=== 用户已重建（以下信息退出后自动销毁，请立即妥善保存）==="
+cat "$OUT_FILE"

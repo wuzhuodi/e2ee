@@ -10,11 +10,13 @@ class VideoPlayerPage extends StatefulWidget {
     required this.file,
     required this.title,
     this.onSave,
+    this.deleteFileOnDispose = false,
   });
 
   final File file;
   final String title;
   final Future<void> Function(BuildContext feedbackContext)? onSave;
+  final bool deleteFileOnDispose;
 
   @override
   State<VideoPlayerPage> createState() => _VideoPlayerPageState();
@@ -54,7 +56,16 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   @override
   void dispose() {
     _controller.removeListener(_onTick);
-    _controller.dispose();
+    final fileToDelete = widget.deleteFileOnDispose ? widget.file : null;
+    _controller.dispose().whenComplete(() async {
+      if (fileToDelete != null) {
+        try {
+          if (await fileToDelete.exists()) {
+            await fileToDelete.delete();
+          }
+        } catch (_) {}
+      }
+    });
     super.dispose();
   }
 

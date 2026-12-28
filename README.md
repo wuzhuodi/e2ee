@@ -30,7 +30,7 @@
 - `e2ee_admin/`：Windows 远程服务器管理端（SSH 直连图形化管理）
 - `server/`：FastAPI 服务端（登录/登出、公钥包、WebSocket 转发、离线暂存与清理）
 - `server/deploy/`：Nginx、systemd 与部署脚本
-- `e2ee_client/`：命令行客户端与端到端测试
+- `e2ee_client/`：（已废弃）早期命令行客户端原型，不再维护，请使用 `e2ee_app/`
 - `e2ee_prototype/`：早期加密验证原型
 - `.github/workflows/release.yml`：GitHub Actions 三平台自动构建与发布
 
@@ -50,7 +50,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-产物包含 `app-release.apk`（Android）、`e2ee_app-unsigned.ipa`（iOS 未签名）、`e2ee_app-windows.zip`（Windows 聊天客户端）与 `e2ee_admin-windows.zip`（Windows 远程服务器管理端）。
+产物包含 `app-arm64-v8a-release.apk` / `app-armeabi-v7a-release.apk`（Android 分架构安装包）、`e2ee_app-unsigned.ipa`（iOS 未签名）、`e2ee_app-windows.zip`（Windows 聊天客户端）、`e2ee_admin-windows.zip`（Windows 远程服务器管理端）与 `SHA256SUMS.txt`（校验值）。
 
 **本地构建**：
 

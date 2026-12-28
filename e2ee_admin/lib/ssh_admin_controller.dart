@@ -107,10 +107,35 @@ class SshAdminController extends ChangeNotifier {
         .join(':');
   }
 
-  static void _validateSafeUnixToken(String value, String fieldLabel) {
-    if (!RegExp(r'^[A-Za-z0-9_./-]+$').hasMatch(value)) {
-      throw AdminOperationException('$fieldLabel 包含不支持的特殊字符');
+  @visibleForTesting
+  static void validateSafeAppDir(String value) {
+    if (!value.startsWith('/') ||
+        value.contains('..') ||
+        !RegExp(r'^/[A-Za-z0-9_./-]+$').hasMatch(value)) {
+      throw const AdminOperationException('服务端部署目录必须为合法绝对路径且不能包含 ..');
     }
+  }
+
+  @visibleForTesting
+  static void validateSafeServiceName(String value) {
+    if (value.isEmpty ||
+        value.contains('..') ||
+        !RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$').hasMatch(value)) {
+      throw const AdminOperationException('systemd 服务名格式不合法或包含不支持的字符');
+    }
+  }
+
+  @visibleForTesting
+  static bool isHostKeyMatched({
+    required String? savedEntry,
+    required String keyType,
+    required String fingerprint,
+  }) {
+    if (savedEntry == null || !savedEntry.contains('|')) return false;
+    final idx = savedEntry.indexOf('|');
+    final savedType = savedEntry.substring(0, idx);
+    final savedFp = savedEntry.substring(idx + 1);
+    return savedType == keyType && savedFp == fingerprint;
   }
 
   /// 建立 SSH 连接并拉取首帧服务器全量状态快照。
@@ -120,8 +145,8 @@ class SshAdminController extends ChangeNotifier {
     required HostKeyVerifyCallback onVerifyHostKey,
   }) async {
     if (_connecting) return;
-    _validateSafeUnixToken(profile.appDir, '服务端部署目录');
-    _validateSafeUnixToken(profile.serviceName, 'systemd 服务名');
+    validateSafeAppDir(profile.appDir);
+    validateSafeServiceName(profile.serviceName);
 
     await disconnect();
     _connecting = true;
@@ -173,7 +198,11 @@ class SshAdminController extends ChangeNotifier {
             profile.authMode == SshAuthMode.password ? () => secret : null,
         onVerifyHostKey: (type, fingerprintBytes) async {
           final fp = _formatFingerprint(fingerprintBytes);
-          if (savedFingerprint != null && savedFingerprint == fp) {
+          if (isHostKeyMatched(
+            savedEntry: savedEntry,
+            keyType: type,
+            fingerprint: fp,
+          )) {
             return true;
           }
           final approved = await onVerifyHostKey(
@@ -287,6 +316,8 @@ class SshAdminController extends ChangeNotifier {
       throw const AdminOperationException('尚未选择服务器配置');
     }
     final appDir = profile.appDir;
+    validateSafeAppDir(appDir);
+    validateSafeServiceName(profile.serviceName);
     final reqPayload = <String, dynamic>{
       'action': action,
       'app_dir': appDir,
@@ -294,6 +325,9 @@ class SshAdminController extends ChangeNotifier {
       ...extra,
     };
     final b64Req = base64Encode(utf8.encode(jsonEncode(reqPayload)));
+    // 将请求负载嵌入 SSH stdin 管道而非命令行参数，杜绝密码等敏感参数暴露在 ps/proc 进程列表中
+    final scriptWithPayload =
+        kRemotePythonAgent.replaceFirst('__E2EE_REQ_B64__', b64Req);
 
     final shellCmd = asServiceOwner
         ? "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
@@ -304,16 +338,16 @@ class SshAdminController extends ChangeNotifier {
             "  if [ -z \"\$OWNER\" ] && id -u chat >/dev/null 2>&1; then OWNER='chat'; fi; "
             "fi; "
             "if [ -n \"\$OWNER\" ] && [ \"\$OWNER\" != 'root' ]; then "
-            "  if command -v runuser >/dev/null 2>&1; then exec runuser -u \"\$OWNER\" -- \"\$PY\" - '$b64Req'; "
-            "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" - \"\$1\"' \"\$PY\" '$b64Req'; fi; "
-            "else exec \"\$PY\" - '$b64Req'; fi"
+            "  if command -v runuser >/dev/null 2>&1; then exec runuser -u \"\$OWNER\" -- \"\$PY\" -; "
+            "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" -' \"\$PY\"; fi; "
+            "else exec \"\$PY\" -; fi"
         : "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
             "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"未找到服务端 Python 虚拟环境，请确认部署路径是否正确\"}'; exit 0; fi; "
-            "exec \"\$PY\" - '$b64Req'";
+            "exec \"\$PY\" -";
 
     final res = await _execRaw(
       shellCmd,
-      stdinBytes: Uint8List.fromList(utf8.encode(kRemotePythonAgent)),
+      stdinBytes: Uint8List.fromList(utf8.encode(scriptWithPayload)),
     );
 
     final trimmed = res.stdout.trim();
@@ -470,12 +504,12 @@ class SshAdminController extends ChangeNotifier {
       throw const AdminOperationException('不支持的服务控制动作');
     }
     final unit = unitOverride ?? profile.serviceName;
-    _validateSafeUnixToken(unit, '服务名称');
+    validateSafeServiceName(unit);
 
     await _runMutation(() async {
       final cmd =
-          'if [ "\$(id -u)" = "0" ]; then systemctl $action $unit; '
-          'else sudo -n systemctl $action $unit; fi';
+          'if [ "\$(id -u)" = "0" ]; then systemctl $action -- $unit; '
+          'else sudo -n systemctl $action -- $unit; fi';
       final res = await _execRaw(cmd, timeout: const Duration(seconds: 30));
       if ((res.exitCode ?? 0) != 0) {
         final detail = res.stderr.trim();
@@ -500,7 +534,7 @@ class SshAdminController extends ChangeNotifier {
     final profile = _activeProfile;
     if (profile == null || !isConnected) return;
     final unit = profile.serviceName;
-    _validateSafeUnixToken(unit, '服务名称');
+    validateSafeServiceName(unit);
     _loadingLogs = true;
     notifyListeners();
     try {
@@ -529,40 +563,47 @@ class SshAdminController extends ChangeNotifier {
       throw const AdminOperationException('当前未连接到服务器');
     }
     return _runMutation(() async {
-      final prep = await _invokeAgent('prepare_backup', asServiceOwner: true);
+      final profile = _activeProfile;
+      if (profile == null) {
+        throw const AdminOperationException('尚未选择服务器配置');
+      }
+      final prep = await _invokeAgent(
+        'prepare_backup',
+        asServiceOwner: profile.username == 'root',
+      );
       final remotePath = prep['remote_path'] as String?;
-      if (remotePath == null || !remotePath.contains('/.backups/chat_backup_')) {
-        throw const AdminOperationException('生成远程数据库快照失败');
+      final expectedPattern = RegExp(
+        '^${RegExp.escape(profile.appDir)}/data/\\.backups/chat_backup_[a-f0-9]{32}\\.db\$',
+      );
+      if (remotePath == null || !expectedPattern.hasMatch(remotePath)) {
+        throw const AdminOperationException('生成远程数据库快照失败（路径校验未通过）');
       }
       var downloadedBytes = 0;
+      final sftp = await client.sftp();
       try {
-        final sftp = await client.sftp();
+        final remoteFile = await sftp.open(
+          remotePath,
+          mode: SftpFileOpenMode.read,
+        );
         try {
-          final remoteFile = await sftp.open(
-            remotePath,
-            mode: SftpFileOpenMode.read,
-          );
+          final sink = File(localSavePath).openWrite();
           try {
-            final sink = File(localSavePath).openWrite();
-            try {
-              await for (final chunk in remoteFile.read()) {
-                sink.add(chunk);
-                downloadedBytes += chunk.length;
-              }
-              await sink.flush();
-            } finally {
-              await sink.close();
+            await for (final chunk in remoteFile.read()) {
+              sink.add(chunk);
+              downloadedBytes += chunk.length;
             }
+            await sink.flush();
           } finally {
-            await remoteFile.close();
+            await sink.close();
           }
         } finally {
-          sftp.close();
+          await remoteFile.close();
         }
       } finally {
         try {
-          await _execRaw("rm -f '$remotePath'");
+          await sftp.remove(remotePath);
         } catch (_) {}
+        sftp.close();
       }
       return downloadedBytes;
     });

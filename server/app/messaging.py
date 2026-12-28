@@ -1,11 +1,18 @@
-"""WebSocket 消息通道：在线管理、消息转发、离线暂存与 ACK 删除。"""
+"""WebSocket 消息通道：在线管理、非阻塞数据库访问、消息转发、离线暂存与 ACK 删除。"""
+import asyncio
 import base64
 import json
 import logging
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .db import get_conn, get_server_features, set_user_online_db
+from .db import (
+    get_conn,
+    get_known_contact_ids,
+    get_server_features,
+    record_user_contact,
+    set_user_online_db,
+)
 
 logger = logging.getLogger("uvicorn")
 
@@ -74,40 +81,44 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
+def _query_presence_targets_sync(user_id: int) -> tuple[dict[str, bool], set[int]]:
+    with get_conn() as conn:
+        features = get_server_features(conn)
+        if not features["show_online"] or features["show_users"]:
+            return features, set()
+        known_uids = get_known_contact_ids(user_id, conn=conn)
+        return features, known_uids
+
+
+async def _safe_send(ws: WebSocket, payload: str) -> None:
+    """安全发送文本帧：失败时尝试关闭套接字，由 handle_ws 的 finally 统一执行 disconnect 与离线同步，防止幽灵在线。"""
+    try:
+        await ws.send_text(payload)
+    except Exception:
+        try:
+            await ws.close(code=1011)
+        except Exception:
+            pass
+
+
 async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
     """当管理员开启「显示在线状态」时，向有权限感知的在线客户端实时推送上下线事件。"""
     if not username:
         return
-    features = get_server_features()
+    features, known_uids = await asyncio.to_thread(
+        _query_presence_targets_sync, user_id
+    )
     if not features["show_online"]:
         return
 
     if features["show_users"]:
         target_ids = [uid for uid in list(manager.active.keys()) if uid != user_id]
     else:
-        # 未开启「显示服务器内人员」时，仅向同群成员或已添加该联系人的会话推送，绝不泄露未知用户名
-        with get_conn() as conn:
-            shared_group_uids = {
-                r["user_id"]
-                for r in conn.execute(
-                    """
-                    SELECT DISTINCT gm2.user_id
-                    FROM group_members gm1
-                    JOIN group_members gm2 ON gm1.group_id = gm2.group_id
-                    WHERE gm1.user_id = ? AND gm2.user_id != ?
-                    """,
-                    (user_id, user_id),
-                ).fetchall()
-            }
-        watcher_uids = {
-            uid
-            for uid, wset in list(manager.watched.items())
-            if uid != user_id and username in wset
-        }
+        # show_users=false 时仅向同群或已建立通信关系的联系人推送，禁止陌生账号通过 watch_presence 探测
         target_ids = [
             uid
-            for uid in (shared_group_uids | watcher_uids)
-            if uid in manager.active
+            for uid in known_uids
+            if uid != user_id and uid in manager.active
         ]
 
     if not target_ids:
@@ -119,67 +130,81 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
         ws = manager.get(uid)
         if ws is None:
             continue
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
+        await _safe_send(ws, payload)
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
-    """管理员修改服务器功能开关后，实时推送给所有在线客户端即时生效。"""
+    """向全部在线客户端广播最新的服务器管理员功能开关。"""
     payload = json.dumps(
         {
             "type": "server_config",
-            "show_users": features["show_users"],
-            "show_online": features["show_online"],
+            "show_users": bool(features.get("show_users")),
+            "show_online": bool(features.get("show_online")),
         }
     )
-    for uid, ws in list(manager.active.items()):
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
-
-
-async def broadcast_users_updated() -> None:
-    """当开启成员列表且服务器新增/变更账号时，通知在线客户端刷新成员目录。"""
-    features = get_server_features()
-    if not features["show_users"]:
-        return
-    payload = json.dumps({"type": "users_updated"})
-    for uid, ws in list(manager.active.items()):
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
-
-
-async def notify_group_updated(group_id: str, member_user_ids: list[int]) -> None:
-    """向在线群成员推送群成员变更通知，促使客户端立即刷新成员列表。"""
-    payload = json.dumps({"type": "group_updated", "group_id": group_id})
-    for uid in member_user_ids:
+    for uid in list(manager.active.keys()):
         ws = manager.get(uid)
         if ws is None:
             continue
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            manager.disconnect(uid, ws)
+        await _safe_send(ws, payload)
 
 
-async def kick_live_user(user_id: int, username: str) -> None:
-    """管理员强制下线或删除用户时，立即断开其活跃 WebSocket 连接并广播离线状态。"""
+async def broadcast_users_updated() -> None:
+    """当管理员创建新用户且开启了成员列表时，通知在线客户端刷新成员目录。"""
+    features = await asyncio.to_thread(get_server_features)
+    if not features["show_users"]:
+        return
+    payload = json.dumps({"type": "users_updated"})
+    for uid in list(manager.active.keys()):
+        ws = manager.get(uid)
+        if ws is None:
+            continue
+        await _safe_send(ws, payload)
+
+
+async def notify_group_updated(group_id: str, user_ids: list[int]) -> None:
+    """向在线的群成员推送群变更通知，触发客户端拉取最新群信息。"""
+    payload = json.dumps({"type": "group_updated", "group_id": group_id})
+    for uid in user_ids:
+        ws = manager.get(uid)
+        if ws is None:
+            continue
+        await _safe_send(ws, payload)
+
+
+async def notify_prekeys_low(
+    user_id: int,
+    opk_remaining: int,
+    kyber_opk_remaining: int,
+) -> None:
+    """当目标用户在线且服务端一次性预钥池低于水位时，通知客户端立即后台补充。"""
     ws = manager.get(user_id)
     if ws is None:
+        return
+    payload = json.dumps(
+        {
+            "type": "prekeys_low",
+            "opk_remaining": opk_remaining,
+            "kyber_opk_remaining": kyber_opk_remaining,
+        }
+    )
+    await _safe_send(ws, payload)
+
+
+async def kick_live_user(user_id: int, username: str = "") -> None:
+    """强制断开指定用户的活跃 WebSocket 连接，并同步离线状态。"""
+    ws = manager.get(user_id)
+    uname = username or manager.usernames.get(user_id, "")
+    if ws is None:
         try:
-            set_user_online_db(user_id, False)
+            await asyncio.to_thread(set_user_online_db, user_id, False)
         except Exception:
             pass
         return
     went_offline = manager.disconnect(user_id, ws)
     if went_offline:
         try:
-            set_user_online_db(user_id, False)
+            await asyncio.to_thread(set_user_online_db, user_id, False)
         except Exception:
             pass
     try:
@@ -188,7 +213,7 @@ async def kick_live_user(user_id: int, username: str) -> None:
         pass
     if went_offline:
         try:
-            await broadcast_presence(user_id, username, False)
+            await broadcast_presence(user_id, uname, False)
         except Exception:
             pass
 
@@ -208,12 +233,11 @@ async def handle_ws(
         already_accepted=already_accepted,
     )
     try:
-        set_user_online_db(user_id, True)
+        await asyncio.to_thread(set_user_online_db, user_id, True)
     except Exception:
         pass
-    went_offline = False
     try:
-        features = get_server_features()
+        features = await asyncio.to_thread(get_server_features)
         if already_accepted:
             await ws.send_text(
                 json.dumps(
@@ -247,7 +271,7 @@ async def handle_ws(
         went_offline = manager.disconnect(user_id, ws)
         if went_offline:
             try:
-                set_user_online_db(user_id, False)
+                await asyncio.to_thread(set_user_online_db, user_id, False)
             except Exception:
                 pass
             try:
@@ -269,6 +293,8 @@ async def _handle_client_message(
         await _handle_send(ws, user_id, username, data)
     elif msg_type == "ack":
         await _handle_ack(user_id, data)
+    elif msg_type == "sync_pending":
+        await _deliver_pending(user_id, ws)
     elif msg_type == "watch_presence":
         names = data.get("usernames")
         if isinstance(names, list):
@@ -278,21 +304,61 @@ async def _handle_client_message(
             )
 
 
-def _store_pending(
+def _validate_and_store_send_sync(
+    *,
     msg_id: str,
-    to_user_id: int,
     from_user_id: int,
+    to_username: str,
     ciphertext: bytes,
-    group_id: str | None = None,
-) -> bool:
-    """将密文写入 pending_messages；超限时返回 False。"""
+    group_id: str | None,
+) -> tuple[str, int | None, bytes | None]:
+    """在工作线程中一次性完成目标校验、群权限校验、通信关系记录与离线队列幂等持久化。
+
+    返回 `(status, to_user_id, canonical_ciphertext)`。
+    """
     with get_conn() as conn:
+        to_row = conn.execute(
+            "SELECT id FROM users WHERE username = ?", (to_username,)
+        ).fetchone()
+        if to_row is None:
+            return "no_target", None, None
+        to_user_id = int(to_row["id"])
+
+        if group_id is not None:
+            sender_in_group = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, from_user_id),
+            ).fetchone()
+            if sender_in_group is None:
+                return "sender_not_in_group", to_user_id, None
+            target_in_group = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (group_id, to_user_id),
+            ).fetchone()
+            if target_in_group is None:
+                return "target_left_group", to_user_id, None
+
+        existing = conn.execute(
+            """
+            SELECT from_user_id, ciphertext
+            FROM pending_messages
+            WHERE msg_id = ? AND to_user_id = ?
+            """,
+            (msg_id, to_user_id),
+        ).fetchone()
+        if existing is not None:
+            # 同 msg_id 幂等保护：保证 DB 与实时投递密文完全一致
+            if int(existing["from_user_id"]) != from_user_id:
+                return "duplicate_conflict", to_user_id, None
+            record_user_contact(from_user_id, to_user_id, conn=conn)
+            return "ok", to_user_id, bytes(existing["ciphertext"])
+
         count = conn.execute(
             "SELECT COUNT(*) FROM pending_messages WHERE to_user_id = ?",
             (to_user_id,),
         ).fetchone()[0]
         if count >= MAX_PENDING_PER_USER:
-            return False
+            return "queue_full", to_user_id, None
         conn.execute(
             """
             INSERT OR IGNORE INTO pending_messages
@@ -301,7 +367,8 @@ def _store_pending(
             """,
             (msg_id, to_user_id, from_user_id, ciphertext, group_id),
         )
-    return True
+        record_user_contact(from_user_id, to_user_id, conn=conn)
+        return "ok", to_user_id, ciphertext
 
 
 async def _handle_send(
@@ -315,11 +382,16 @@ async def _handle_send(
     msg_id = data.get("id")
     ciphertext_b64 = data.get("ciphertext")
     raw_group_id = data.get("group_id")
-    group_id = raw_group_id.strip() if isinstance(raw_group_id, str) and raw_group_id.strip() else None
+    group_id = (
+        raw_group_id.strip()
+        if isinstance(raw_group_id, str) and raw_group_id.strip()
+        else None
+    )
     if (
         not isinstance(to_username, str)
         or not to_username
         or not isinstance(msg_id, str)
+        or len(msg_id) > 128
         or not msg_id
         or not isinstance(ciphertext_b64, str)
         or not ciphertext_b64
@@ -333,70 +405,68 @@ async def _handle_send(
     if not ciphertext or len(ciphertext) > MAX_WS_MESSAGE_BYTES:
         return
 
-    with get_conn() as conn:
-        to_row = conn.execute(
-            "SELECT id FROM users WHERE username = ?", (to_username,)
-        ).fetchone()
-        if to_row is None:
-            return
-        to_user_id = to_row["id"]
+    status, to_user_id, canonical_ct = await asyncio.to_thread(
+        _validate_and_store_send_sync,
+        msg_id=msg_id,
+        from_user_id=from_user_id,
+        to_username=to_username,
+        ciphertext=ciphertext,
+        group_id=group_id,
+    )
 
-        if group_id is not None:
-            sender_in_group = conn.execute(
-                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
-                (group_id, from_user_id),
-            ).fetchone()
-            if sender_in_group is None:
-                await sender_ws.send_text(
-                    json.dumps({"type": "error", "id": msg_id, "detail": "你已不在该群聊中"})
-                )
-                return
-            target_in_group = conn.execute(
-                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
-                (group_id, to_user_id),
-            ).fetchone()
-            if target_in_group is None:
-                # 接收方已退出群聊：不落盘、不转发、不弹通知，同时通知发送方刷新群成员列表
-                await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
-                try:
-                    await sender_ws.send_text(
-                        json.dumps({"type": "group_updated", "group_id": group_id})
-                    )
-                except Exception:
-                    pass
-                return
-
-    # 先持久化，确保即使目标连接半开或发送异常也不丢消息；客户端收到后统一发 ACK 删除。
-    if not _store_pending(msg_id, to_user_id, from_user_id, ciphertext, group_id=group_id):
+    if status == "no_target" or to_user_id is None:
+        await sender_ws.send_text(
+            json.dumps({"type": "error", "id": msg_id, "detail": "目标用户不可达或不存在"})
+        )
+        return
+    if status == "duplicate_conflict":
+        await sender_ws.send_text(
+            json.dumps({"type": "error", "id": msg_id, "detail": "消息 ID 冲突，请重试"})
+        )
+        return
+    if status == "sender_not_in_group":
+        await sender_ws.send_text(
+            json.dumps({"type": "error", "id": msg_id, "detail": "你已不在该群聊中"})
+        )
+        return
+    if status == "target_left_group":
+        await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
+        try:
+            await sender_ws.send_text(
+                json.dumps({"type": "group_updated", "group_id": group_id})
+            )
+        except Exception:
+            pass
+        return
+    if status == "queue_full":
         await sender_ws.send_text(
             json.dumps({"type": "error", "id": msg_id, "detail": "对方离线消息队列已满"})
         )
         return
 
+    out_ct_b64 = (
+        base64.b64encode(canonical_ct).decode()
+        if canonical_ct is not None
+        else ciphertext_b64
+    )
     target_ws = manager.get(to_user_id)
     if target_ws is not None:
         payload = {
             "type": "message",
             "from": from_username,
             "id": msg_id,
-            "ciphertext": ciphertext_b64,
+            "ciphertext": out_ct_b64,
             "offline": False,
         }
         if group_id is not None:
             payload["group_id"] = group_id
-        try:
-            await target_ws.send_text(json.dumps(payload))
-        except Exception:
-            # 目标连接实际已断开：清理死连接，消息已落盘，等对方重连投递。
-            manager.disconnect(to_user_id, target_ws)
+        await _safe_send(target_ws, json.dumps(payload))
 
     await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
 
 
-async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
-    """上线时推送所有未投递密文（推送后不删，等 ACK）；跳过已退出群聊的残留密文。"""
+def _fetch_pending_sync(user_id: int) -> list[dict]:
     with get_conn() as conn:
-        # 清理任何该用户已不在群成员表中的群离线密文
         conn.execute(
             """
             DELETE FROM pending_messages
@@ -419,9 +489,9 @@ async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
             """,
             (user_id,),
         ).fetchall()
-
+    out: list[dict] = []
     for row in rows:
-        payload = {
+        item = {
             "type": "message",
             "from": row["from_username"],
             "id": row["msg_id"],
@@ -429,8 +499,24 @@ async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
             "offline": True,
         }
         if row["group_id"]:
-            payload["group_id"] = row["group_id"]
+            item["group_id"] = row["group_id"]
+        out.append(item)
+    return out
+
+
+async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
+    """推送该用户所有未投递密文（推送后不删，等客户端 ACK）。"""
+    items = await asyncio.to_thread(_fetch_pending_sync, user_id)
+    for payload in items:
         await ws.send_text(json.dumps(payload))
+
+
+def _delete_acked_sync(user_id: int, valid_ids: list[str]) -> None:
+    with get_conn() as conn:
+        conn.executemany(
+            "DELETE FROM pending_messages WHERE msg_id = ? AND to_user_id = ?",
+            [(mid, user_id) for mid in valid_ids],
+        )
 
 
 async def _handle_ack(user_id: int, data: dict) -> None:
@@ -440,12 +526,7 @@ async def _handle_ack(user_id: int, data: dict) -> None:
         ids = [ids]
     if not isinstance(ids, list):
         return
-    valid_ids = [mid for mid in ids if isinstance(mid, str) and mid]
+    valid_ids = [mid for mid in ids if isinstance(mid, str) and mid][:500]
     if not valid_ids:
         return
-    with get_conn() as conn:
-        for mid in valid_ids:
-            conn.execute(
-                "DELETE FROM pending_messages WHERE msg_id = ? AND to_user_id = ?",
-                (mid, user_id),
-            )
+    await asyncio.to_thread(_delete_acked_sync, user_id, valid_ids)

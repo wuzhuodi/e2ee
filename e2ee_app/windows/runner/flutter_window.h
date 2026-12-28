@@ -38,6 +38,7 @@ class FlutterWindow : public Win32Window {
   void RemoveTrayIcon();
   void ShowTrayMenu(HWND hwnd);
   void RestoreFromTray(HWND hwnd);
+  bool ApplyScreenCaptureProtection(HWND hwnd, bool block);
 
   // The project to run.
   flutter::DartProject project_;
@@ -48,6 +49,8 @@ class FlutterWindow : public Win32Window {
   // Channel allowing Dart (e.g. notification click) to restore the hidden window.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      screen_security_channel_;
 
   NOTIFYICONDATAW tray_icon_{};
   bool tray_icon_added_ = false;
@@ -55,6 +58,8 @@ class FlutterWindow : public Win32Window {
   // true: close button hides to tray (keeps receiving notifications);
   // false: close button exits the application.
   bool close_to_tray_ = true;
+  // true: prevent screenshots & screen recording via SetWindowDisplayAffinity.
+  bool block_screen_capture_ = true;
   UINT taskbar_created_msg_ = 0;
   UINT show_existing_msg_ = 0;
 };

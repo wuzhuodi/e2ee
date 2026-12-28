@@ -1,5 +1,6 @@
-package com.example.e2ee_app
+package io.github.wuzhuodi.e2ee
 
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
@@ -15,6 +16,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.Consumer
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -23,18 +25,115 @@ import javax.crypto.spec.GCMParameterSpec
 class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val BIO_CHANNEL = "com.example.e2ee_app/biometric_key"
+        private const val SCREEN_SECURITY_CHANNEL = "io.github.wuzhuodi.e2ee/screen_security"
+        private const val FLUTTER_PREFS_NAME = "FlutterSharedPreferences"
+        private const val KEY_PREVENT_SCREENSHOT = "flutter.prevent_screenshot"
+        private const val KEY_PREVENT_RECORDING = "flutter.prevent_screen_recording"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val AES_TRANSFORMATION = "AES/GCM/NoPadding"
     }
 
+    @Volatile
+    private var preventScreenshot: Boolean = true
+    @Volatile
+    private var preventScreenRecording: Boolean = true
+    private var screenSecurityChannel: MethodChannel? = null
+    private var recordingCallback: Consumer<Int>? = null
+
+    private fun shouldBlockCapture(): Boolean = preventScreenshot || preventScreenRecording
+
+    private fun loadSavedScreenSecurityPrefs() {
+        val prefs = getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
+        preventScreenshot = prefs.getBoolean(KEY_PREVENT_SCREENSHOT, true)
+        preventScreenRecording = prefs.getBoolean(KEY_PREVENT_RECORDING, true)
+    }
+
+    private fun applyFlagSecure() {
+        runOnUiThread {
+            if (shouldBlockCapture()) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 防截屏与后台任务切换器缩略图隐私保护
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // 冷启动第一时间读取持久化偏好并应用防截屏/防录屏，避免首帧闪漏
+        loadSavedScreenSecurityPrefs()
+        applyFlagSecure()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        registerScreenRecordingCallbackIfSupported()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 切回前台或分屏恢复后重申 FLAG_SECURE，防止部分 ROM 重置窗口标志
+        applyFlagSecure()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyFlagSecure()
+        }
+    }
+
+    override fun onStop() {
+        unregisterScreenRecordingCallbackIfSupported()
+        super.onStop()
+    }
+
+    private fun registerScreenRecordingCallbackIfSupported() {
+        if (Build.VERSION.SDK_INT < 35) return
+        if (recordingCallback != null) return
+        try {
+            val cb = Consumer<Int> { state ->
+                val isVisible = state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+                runOnUiThread {
+                    screenSecurityChannel?.invokeMethod("onScreenRecordingChanged", isVisible)
+                }
+            }
+            val initialState = windowManager.addScreenRecordingCallback(mainExecutor, cb)
+            recordingCallback = cb
+            val isVisible = initialState == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+            screenSecurityChannel?.invokeMethod("onScreenRecordingChanged", isVisible)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterScreenRecordingCallbackIfSupported() {
+        if (Build.VERSION.SDK_INT < 35) return
+        val cb = recordingCallback ?: return
+        recordingCallback = null
+        try {
+            windowManager.removeScreenRecordingCallback(cb)
+        } catch (_: Throwable) {
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val screenChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            SCREEN_SECURITY_CHANNEL
+        )
+        screenSecurityChannel = screenChannel
+        screenChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "applyScreenSecurity" -> {
+                    preventScreenshot = call.argument<Boolean>("preventScreenshot") ?: true
+                    preventScreenRecording = call.argument<Boolean>("preventScreenRecording") ?: true
+                    applyFlagSecure()
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BIO_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {

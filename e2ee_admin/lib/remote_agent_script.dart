@@ -315,11 +315,13 @@ def collect_snapshot(app_dir: Path, service_name: str) -> dict:
 
 
 def main() -> None:
-    if len(sys.argv) < 2:
+    embedded_b64 = "__E2EE_REQ_B64__"
+    raw_b64 = embedded_b64 if embedded_b64 != "__" + "E2EE_REQ_B64__" else (sys.argv[1] if len(sys.argv) >= 2 else "")
+    if not raw_b64:
         respond(False, error="缺少管理请求参数")
         return
     try:
-        req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+        req = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
     except Exception:
         respond(False, error="管理请求参数解码失败")
         return
@@ -439,6 +441,18 @@ def main() -> None:
                 )
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
                 conn.execute("DELETE FROM key_bundles WHERE user_id = ?", (uid,))
+                for extra_tbl in ("one_time_prekeys", "one_time_kyber_prekeys"):
+                    try:
+                        conn.execute(f"DELETE FROM {extra_tbl} WHERE user_id = ?", (uid,))
+                    except Exception:
+                        pass
+                try:
+                    conn.execute(
+                        "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+                        (uid, uid),
+                    )
+                except Exception:
+                    pass
                 conn.execute("DELETE FROM online_presence WHERE user_id = ?", (uid,))
 
                 gids = {

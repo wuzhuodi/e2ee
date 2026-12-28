@@ -1,4 +1,4 @@
-"""管理员脚本：账号管理、功能开关、群组与存储维护、在线数据库备份。
+"""管理员脚本：账号管理、功能开关、群组与存储维护、在线数据库备份及管理端 stdin JSON 接口。
 
 用法:
     # 1. 账号管理
@@ -21,16 +21,26 @@
 
     # 4. 在线安全备份数据库
     python manage.py backup <输出文件路径>
+
+    # 5. 管理端程序化 JSON 接口（从 stdin 读取单行 JSON，杜绝命令行泄露敏感参数）
+    python manage.py admin-json
 """
 import argparse
 import getpass
+import json
+import os
+import platform
+import shutil
 import sqlite3
+import subprocess
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.db import (
     ATTACHMENTS_DIR,
+    DATA_DIR,
     DB_PATH,
     backup_database,
     cleanup_expired_attachments,
@@ -311,17 +321,30 @@ def show_storage() -> None:
     )
 
 
-def run_cleanup(*, clear_all_pending: bool = False) -> None:
+def _perform_cleanup_counts(
+    *,
+    clear_all_pending: bool = False,
+    clear_all_attachments: bool = False,
+) -> dict[str, int]:
     init_db()
     removed_sess = cleanup_expired_sessions()
-    removed_att = cleanup_expired_attachments()
+    if clear_all_attachments:
+        with get_conn() as conn:
+            att_rows = conn.execute("SELECT id FROM attachments").fetchall()
+            removed_att = conn.execute("DELETE FROM attachments").rowcount
+        for r in att_rows:
+            try:
+                (ATTACHMENTS_DIR / f"{r['id']}.bin").unlink(missing_ok=True)
+            except OSError:
+                pass
+    else:
+        removed_att = cleanup_expired_attachments()
     if clear_all_pending:
         with get_conn() as conn:
             removed_pm = conn.execute("DELETE FROM pending_messages").rowcount
     else:
         removed_pm = cleanup_pending_messages()
 
-    # 同时清理磁盘上无数据库记录对应的孤立附件文件
     orphan_files = 0
     if ATTACHMENTS_DIR.is_dir():
         with get_conn() as conn:
@@ -335,10 +358,28 @@ def run_cleanup(*, clear_all_pending: bool = False) -> None:
                     orphan_files += 1
                 except OSError:
                     pass
+    return {
+        "removed_sessions": int(removed_sess),
+        "removed_pending": int(removed_pm),
+        "removed_attachments": int(removed_att),
+        "removed_orphan_files": int(orphan_files),
+    }
 
+
+def run_cleanup(
+    *,
+    clear_all_pending: bool = False,
+    clear_all_attachments: bool = False,
+) -> None:
+    counts = _perform_cleanup_counts(
+        clear_all_pending=clear_all_pending,
+        clear_all_attachments=clear_all_attachments,
+    )
     print(
-        f"清理完成：过期会话 {removed_sess} 条，离线密文 {removed_pm} 条，"
-        f"过期附件 {removed_att} 个，孤立附件文件 {orphan_files} 个。"
+        f"清理完成：过期会话 {counts['removed_sessions']} 条，"
+        f"离线密文 {counts['removed_pending']} 条，"
+        f"清理附件 {counts['removed_attachments']} 个，"
+        f"孤立附件文件 {counts['removed_orphan_files']} 个。"
     )
 
 
@@ -349,6 +390,361 @@ def run_backup(output_path: str) -> None:
     print(f"数据库备份成功：{dest} ({_format_bytes(size)})")
 
 
+# ---------- Windows SSH 管理端统一的 stdin JSON 接口（与 db.py 零漂移共享逻辑） ----------
+
+def _read_os_pretty_name() -> str:
+    os_rel = Path("/etc/os-release")
+    if os_rel.is_file():
+        for line in os_rel.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    return platform.platform()
+
+
+def _read_uptime_and_mem() -> tuple[str, str, int, int]:
+    uptime_text = "-"
+    try:
+        secs = float(Path("/proc/uptime").read_text().split()[0])
+        days = int(secs // 86400)
+        hours = int((secs % 86400) // 3600)
+        mins = int((secs % 3600) // 60)
+        if days > 0:
+            uptime_text = f"{days} 天 {hours} 小时 {mins} 分钟"
+        elif hours > 0:
+            uptime_text = f"{hours} 小时 {mins} 分钟"
+        else:
+            uptime_text = f"{mins} 分钟"
+    except Exception:
+        pass
+
+    load_avg = "-"
+    try:
+        parts = Path("/proc/loadavg").read_text().split()[:3]
+        load_avg = " / ".join(parts)
+    except Exception:
+        pass
+
+    mem_total = 0
+    mem_avail = 0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total = int(line.split()[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                mem_avail = int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    mem_used = max(0, mem_total - mem_avail) if mem_total else 0
+    return uptime_text, load_avg, mem_used, mem_total
+
+
+def _check_systemd_unit(unit: str) -> tuple[bool, str, str]:
+    try:
+        p = subprocess.run(
+            [
+                "systemctl",
+                "show",
+                unit,
+                "--property=ActiveState,SubState,ActiveEnterTimestamp",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        props: dict[str, str] = {}
+        for line in p.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        state = props.get("ActiveState", "unknown")
+        sub = props.get("SubState", "")
+        since = props.get("ActiveEnterTimestamp", "")
+        return state == "active", (f"{state} ({sub})" if sub else state), since
+    except Exception:
+        return False, "unknown", ""
+
+
+def _collect_admin_snapshot(service_name: str) -> dict:
+    init_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        features = get_server_features(conn)
+        user_rows = conn.execute(
+            """
+            SELECT
+                u.id,
+                u.username,
+                u.created_at,
+                op.connected_at AS online_since,
+                (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at >= ?) AS active_sessions,
+                (SELECT COUNT(*) FROM pending_messages pm WHERE pm.to_user_id = u.id) AS pending_count,
+                EXISTS(SELECT 1 FROM key_bundles kb WHERE kb.user_id = u.id) AS has_keys
+            FROM users u
+            LEFT JOIN online_presence op ON op.user_id = u.id
+            ORDER BY u.id
+            """,
+            (now_iso,),
+        ).fetchall()
+        users = [
+            {
+                "id": int(r["id"]),
+                "username": r["username"],
+                "created_at": r["created_at"],
+                "online": bool(r["online_since"]),
+                "online_since": r["online_since"],
+                "active_sessions": int(r["active_sessions"]),
+                "pending_count": int(r["pending_count"]),
+                "has_keys": bool(r["has_keys"]),
+            }
+            for r in user_rows
+        ]
+
+        grp_rows = conn.execute(
+            """
+            SELECT g.id, g.name, g.created_at, u.username AS created_by
+            FROM groups g
+            JOIN users u ON u.id = g.created_by
+            ORDER BY g.created_at DESC
+            """
+        ).fetchall()
+        groups = []
+        for g in grp_rows:
+            members = [
+                m["username"]
+                for m in conn.execute(
+                    """
+                    SELECT u.username
+                    FROM group_members gm JOIN users u ON u.id = gm.user_id
+                    WHERE gm.group_id = ?
+                    ORDER BY gm.joined_at, u.username
+                    """,
+                    (g["id"],),
+                ).fetchall()
+            ]
+            pm_cnt = conn.execute(
+                "SELECT COUNT(*) FROM pending_messages WHERE group_id = ?",
+                (g["id"],),
+            ).fetchone()[0]
+            groups.append(
+                {
+                    "id": g["id"],
+                    "name": g["name"],
+                    "created_by": g["created_by"],
+                    "created_at": g["created_at"],
+                    "members": members,
+                    "pending_count": int(pm_cnt),
+                }
+            )
+
+        pm_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(ciphertext)), 0) AS bytes FROM pending_messages"
+        ).fetchone()
+        att_stat = conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS bytes FROM attachments"
+        ).fetchone()
+        sess_total = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        sess_expired = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE expires_at < ?",
+            (now_iso,),
+        ).fetchone()[0]
+
+    db_bytes = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{DB_PATH}{suffix}")
+        if p.is_file():
+            db_bytes += p.stat().st_size
+
+    disk_files = 0
+    disk_bytes = 0
+    if ATTACHMENTS_DIR.is_dir():
+        for f in ATTACHMENTS_DIR.glob("*.bin"):
+            if f.is_file():
+                disk_files += 1
+                disk_bytes += f.stat().st_size
+
+    disk_used, disk_total = 0, 0
+    try:
+        du = shutil.disk_usage(str(DATA_DIR if DATA_DIR.exists() else Path("/")))
+        disk_total = int(du.total)
+        disk_used = int(du.used)
+    except Exception:
+        pass
+
+    uptime_text, load_avg, mem_used, mem_total = _read_uptime_and_mem()
+    unit_name = service_name if service_name.endswith(".service") else f"{service_name}.service"
+    chat_active, chat_status, chat_since = _check_systemd_unit(unit_name)
+    nginx_active, nginx_status, _ = _check_systemd_unit("nginx.service")
+
+    return {
+        "overview": {
+            "hostname": platform.node() or "-",
+            "os_pretty_name": _read_os_pretty_name(),
+            "uptime_text": uptime_text,
+            "load_avg": load_avg,
+            "mem_used": mem_used,
+            "mem_total": mem_total,
+            "disk_used": disk_used,
+            "disk_total": disk_total,
+            "chat_active": chat_active,
+            "chat_status": chat_status,
+            "chat_since": chat_since,
+            "nginx_active": nginx_active,
+            "nginx_status": nginx_status,
+            "live_features_supported": True,
+        },
+        "features": features,
+        "users": users,
+        "groups": groups,
+        "storage": {
+            "db_path": str(DB_PATH),
+            "db_bytes": db_bytes,
+            "session_count": int(sess_total),
+            "expired_session_count": int(sess_expired),
+            "pending_count": int(pm_stat["cnt"]),
+            "pending_bytes": int(pm_stat["bytes"]),
+            "attachment_count": int(att_stat["cnt"]),
+            "attachment_db_bytes": int(att_stat["bytes"]),
+            "attachment_disk_files": disk_files,
+            "attachment_disk_bytes": disk_bytes,
+        },
+    }
+
+
+def _json_respond(ok: bool, data=None, error: str | None = None) -> None:
+    out: dict = {"ok": ok}
+    if data is not None:
+        out["data"] = data
+    if error is not None:
+        out["error"] = error
+    sys.stdout.write(json.dumps(out, ensure_ascii=False))
+    sys.stdout.flush()
+
+
+def handle_admin_json_request(req: dict) -> dict:
+    """处理一条来自 stdin 的管理 JSON 请求并返回 data 字典（失败抛 ValueError）。"""
+    init_db()
+    action = str(req.get("action") or "").strip()
+    service_name = str(req.get("service_name") or "chat").strip() or "chat"
+
+    if action == "snapshot":
+        return _collect_admin_snapshot(service_name)
+
+    if action == "create_user":
+        uname = str(req.get("username") or "").strip()
+        pwd = str(req.get("password") or "")
+        if not uname:
+            raise ValueError("用户名不能为空")
+        if len(uname) > 64 or any(c.isspace() for c in uname):
+            raise ValueError("用户名不能包含空格且长度不超过 64 字符")
+        if len(pwd) < MIN_PASSWORD_LEN:
+            raise ValueError(f"密码长度至少 {MIN_PASSWORD_LEN} 位")
+        with get_conn() as conn:
+            try:
+                conn.execute(
+                    "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                    (uname, hash_password(pwd)),
+                )
+            except sqlite3.IntegrityError:
+                raise ValueError(f"用户 {uname} 已存在")
+        return {"username": uname}
+
+    if action == "reset_password":
+        uname = str(req.get("username") or "").strip()
+        pwd = str(req.get("password") or "")
+        revoke = req.get("revoke_sessions") is not False
+        if not uname:
+            raise ValueError("用户名不能为空")
+        if len(pwd) < MIN_PASSWORD_LEN:
+            raise ValueError(f"新密码长度至少 {MIN_PASSWORD_LEN} 位")
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE username = ?",
+                (uname,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"用户 {uname} 不存在")
+            uid = int(row["id"])
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (hash_password(pwd), uid),
+            )
+            revoked = 0
+            if revoke:
+                revoked = conn.execute(
+                    "DELETE FROM sessions WHERE user_id = ?",
+                    (uid,),
+                ).rowcount
+                enqueue_admin_event(
+                    "kick_user",
+                    {"user_id": uid, "username": uname},
+                    conn=conn,
+                )
+        return {"username": uname, "revoked_sessions": int(revoked)}
+
+    if action == "kick_user":
+        uname = str(req.get("username") or "").strip()
+        revoke = req.get("revoke_tokens") is not False
+        return kick_user_sessions(uname, revoke_tokens=revoke)
+
+    if action == "delete_user":
+        uname = str(req.get("username") or "").strip()
+        return delete_user_cascade(uname)
+
+    if action == "set_features":
+        su = req.get("show_users")
+        so = req.get("show_online")
+        return set_server_features(
+            show_users=bool(su) if isinstance(su, bool) else None,
+            show_online=bool(so) if isinstance(so, bool) else None,
+        )
+
+    if action == "dissolve_group":
+        gid = str(req.get("group_id") or "").strip()
+        return dissolve_group_by_id(gid)
+
+    if action == "cleanup_storage":
+        clear_all = req.get("clear_all_pending") is True
+        clear_all_att = req.get("clear_all_attachments") is True
+        return _perform_cleanup_counts(
+            clear_all_pending=clear_all,
+            clear_all_attachments=clear_all_att,
+        )
+
+    if action == "prepare_backup":
+        backup_dir = DATA_DIR / ".backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(backup_dir, 0o750)
+        except OSError:
+            pass
+        out_file = backup_dir / f"chat_backup_{uuid.uuid4().hex}.db"
+        size = backup_database(out_file)
+        try:
+            os.chmod(out_file, 0o640)
+        except OSError:
+            pass
+        return {"remote_path": out_file.as_posix(), "size": int(size)}
+
+    raise ValueError(f"未知管理指令: {action}")
+
+
+def run_admin_json() -> None:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        _json_respond(False, error="未从标准输入收到 JSON 请求")
+        return
+    try:
+        req = json.loads(raw)
+        if not isinstance(req, dict):
+            raise ValueError("请求格式必须为 JSON 对象")
+        data = handle_admin_json_request(req)
+        _json_respond(True, data=data)
+    except ValueError as e:
+        _json_respond(False, error=str(e))
+    except Exception as e:
+        _json_respond(False, error=f"服务端执行管理指令失败: {e}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="E2EE App 服务端管理员工具")
     subparsers = parser.add_subparsers(dest="command")
@@ -356,6 +752,11 @@ def main() -> None:
     p_create = subparsers.add_parser("create_user", help="创建新用户账号")
     p_create.add_argument("username", help="用户名")
     p_create.add_argument("--password", default=None, help="密码（不提供则交互输入）")
+    p_create.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="从标准输入读取密码（避免密码暴露在进程命令行参数中）",
+    )
 
     subparsers.add_parser("list_users", help="列出服务器上的所有用户与在线状态")
 
@@ -413,13 +814,24 @@ def main() -> None:
         action="store_true",
         help="同时清空所有尚未投递的离线密文（默认仅清理超过 7 天保留期的密文）",
     )
+    p_clean.add_argument(
+        "--all-attachments",
+        action="store_true",
+        help="同时清空所有加密附件暂存（默认仅清理超过 7 天保留期的附件）",
+    )
 
     p_bak = subparsers.add_parser("backup", help="在线安全备份 SQLite 数据库到指定文件")
     p_bak.add_argument("output", help="备份输出文件路径")
 
+    subparsers.add_parser(
+        "admin-json",
+        help="从 stdin 读取单条管理 JSON 指令并输出 JSON 结果（供 SSH 管理端调用）",
+    )
+
     args = parser.parse_args()
     if args.command == "create_user":
-        create_user(args.username, args.password)
+        pwd = sys.stdin.readline().rstrip("\r\n") if args.password_stdin else args.password
+        create_user(args.username, pwd)
     elif args.command == "list_users":
         list_users()
     elif args.command == "reset_password":
@@ -441,9 +853,14 @@ def main() -> None:
     elif args.command == "storage":
         show_storage()
     elif args.command == "cleanup":
-        run_cleanup(clear_all_pending=args.all_pending)
+        run_cleanup(
+            clear_all_pending=args.all_pending,
+            clear_all_attachments=args.all_attachments,
+        )
     elif args.command == "backup":
         run_backup(args.output)
+    elif args.command == "admin-json":
+        run_admin_json()
     else:
         parser.print_help()
         sys.exit(1)

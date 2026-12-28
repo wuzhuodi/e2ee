@@ -1,23 +1,82 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:libsignal/libsignal.dart';
 
-/// 附件端到端加密结果：服务端仅收到 ciphertext，不知晓密钥、文件名与明文。
+/// 分块流式附件加密（v2）魔数头："E2EECHK1"。
+final Uint8List kChunkedAttachmentMagic =
+    Uint8List.fromList(utf8.encode('E2EECHK1'));
+
+/// 默认单块明文大小：512 KiB。
+const int kDefaultAttachmentChunkSize = 512 * 1024;
+
+/// 附件端到端加密结果（内存态 v1，或流式 v2 仅返回元数据）。
 class EncryptedAttachment {
   const EncryptedAttachment({
     required this.ciphertext,
     required this.keyBase64,
     required this.nonceBase64,
+    this.encVersion = 1,
   });
 
   final Uint8List ciphertext;
   final String keyBase64;
   final String nonceBase64;
+  final int encVersion;
 }
 
-/// 使用 AES-256-GCM-SIV 加密视频/文件字节，生成随机 32 字节密钥与 12 字节 nonce。
+/// 流式文件加密结果（v2：密文已直接写入 [encryptedFile]）。
+class EncryptedAttachmentFile {
+  const EncryptedAttachmentFile({
+    required this.encryptedFile,
+    required this.keyBase64,
+    required this.nonceBase64,
+    required this.encVersion,
+    required this.ciphertextSize,
+  });
+
+  final File encryptedFile;
+  final String keyBase64;
+  final String nonceBase64;
+  final int encVersion;
+  final int ciphertextSize;
+}
+
+/// 判断字节头是否为 v2 分块格式。
+bool isChunkedAttachmentHeader(Uint8List bytes) {
+  if (bytes.length < kChunkedAttachmentMagic.length + 4) return false;
+  for (var i = 0; i < kChunkedAttachmentMagic.length; i++) {
+    if (bytes[i] != kChunkedAttachmentMagic[i]) return false;
+  }
+  return true;
+}
+
+Uint8List _deriveChunkNonce(Uint8List baseNonce, int chunkIndex) {
+  final out = Uint8List.fromList(baseNonce);
+  // 将 64 位 chunkIndex 以大端序 XOR 到 12 字节 nonce 的后 8 字节
+  var idx = chunkIndex;
+  for (var i = 11; i >= 4; i--) {
+    out[i] ^= (idx & 0xFF);
+    idx >>= 8;
+  }
+  return out;
+}
+
+Uint8List _chunkAad(int chunkIndex, bool isFinal) {
+  final prefix = utf8.encode('e2ee/att/v2/');
+  final bd = ByteData(prefix.length + 5);
+  for (var i = 0; i < prefix.length; i++) {
+    bd.setUint8(i, prefix[i]);
+  }
+  bd.setUint32(prefix.length, chunkIndex, Endian.big);
+  bd.setUint8(prefix.length + 4, isFinal ? 1 : 0);
+  return bd.buffer.asUint8List();
+}
+
+/// 使用 AES-256-GCM-SIV 加密视频/文件字节（v1 整块模式，兼容 v1.2.0 客户端）。
 EncryptedAttachment encryptAttachmentBytes(Uint8List plaintext) {
   final r = Random.secure();
   final key = Uint8List.fromList(List.generate(32, (_) => r.nextInt(256)));
@@ -32,10 +91,19 @@ EncryptedAttachment encryptAttachmentBytes(Uint8List plaintext) {
     ciphertext: ct,
     keyBase64: base64Encode(key),
     nonceBase64: base64Encode(nonce),
+    encVersion: 1,
   );
 }
 
-/// 使用 Signal 通道传来的密钥与 nonce 解密下载回来的附件密文。
+/// 在后台 Isolate 中执行 v1 整块加密，避免大附件阻塞 UI 线程。
+Future<EncryptedAttachment> encryptAttachmentBytesAsync(Uint8List plaintext) {
+  return Isolate.run(() async {
+    await LibSignal.init();
+    return encryptAttachmentBytes(plaintext);
+  });
+}
+
+/// 使用 Signal 通道传来的密钥与 nonce 解密下载回来的 v1 附件密文。
 Uint8List decryptAttachmentBytes({
   required Uint8List ciphertext,
   required String keyBase64,
@@ -49,4 +117,262 @@ Uint8List decryptAttachmentBytes({
     nonce: nonce,
     associatedData: Uint8List(0),
   );
+}
+
+/// v2 流式分块加密（内存态字节版本，供测试与中小附件使用）。
+EncryptedAttachment encryptAttachmentChunkedBytes(
+  Uint8List plaintext, {
+  int chunkSize = kDefaultAttachmentChunkSize,
+}) {
+  final r = Random.secure();
+  final key = Uint8List.fromList(List.generate(32, (_) => r.nextInt(256)));
+  final baseNonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
+  final cipher = Aes256GcmSiv(key: key);
+
+  final out = BytesBuilder(copy: false);
+  out.add(kChunkedAttachmentMagic);
+  final headerMeta = ByteData(4)..setUint32(0, chunkSize, Endian.big);
+  out.add(headerMeta.buffer.asUint8List());
+
+  var offset = 0;
+  var chunkIndex = 0;
+  while (true) {
+    final end = (offset + chunkSize) > plaintext.length
+        ? plaintext.length
+        : (offset + chunkSize);
+    final isFinal = end >= plaintext.length;
+    final slice = Uint8List.sublistView(plaintext, offset, end);
+    final ct = cipher.encrypt(
+      plaintext: slice,
+      nonce: _deriveChunkNonce(baseNonce, chunkIndex),
+      associatedData: _chunkAad(chunkIndex, isFinal),
+    );
+    final lenBytes = ByteData(4)..setUint32(0, ct.length, Endian.big);
+    out.add(lenBytes.buffer.asUint8List());
+    out.add(ct);
+
+    if (isFinal) break;
+    offset = end;
+    chunkIndex++;
+  }
+
+  return EncryptedAttachment(
+    ciphertext: out.takeBytes(),
+    keyBase64: base64Encode(key),
+    nonceBase64: base64Encode(baseNonce),
+    encVersion: 2,
+  );
+}
+
+/// 自动识别 v2（E2EECHK1）或 v1 整块密文并解密（内存态）。
+Uint8List decryptAttachmentBytesAuto({
+  required Uint8List ciphertext,
+  required String keyBase64,
+  required String nonceBase64,
+}) {
+  if (!isChunkedAttachmentHeader(ciphertext)) {
+    return decryptAttachmentBytes(
+      ciphertext: ciphertext,
+      keyBase64: keyBase64,
+      nonceBase64: nonceBase64,
+    );
+  }
+  final key = Uint8List.fromList(base64Decode(keyBase64));
+  final baseNonce = Uint8List.fromList(base64Decode(nonceBase64));
+  final cipher = Aes256GcmSiv(key: key);
+
+  final out = BytesBuilder(copy: false);
+  var offset = kChunkedAttachmentMagic.length + 4;
+  var chunkIndex = 0;
+  var sawFinal = false;
+
+  while (offset < ciphertext.length) {
+    if (offset + 4 > ciphertext.length) {
+      throw const FormatException('分块附件长度字段截断');
+    }
+    final ctLen = ByteData.sublistView(ciphertext, offset, offset + 4)
+        .getUint32(0, Endian.big);
+    offset += 4;
+    if (ctLen < 16 || offset + ctLen > ciphertext.length) {
+      throw const FormatException('分块附件密文长度非法或截断');
+    }
+    final ctSlice = Uint8List.sublistView(ciphertext, offset, offset + ctLen);
+    offset += ctLen;
+    final isFinal = offset >= ciphertext.length;
+    final pt = cipher.decrypt(
+      ciphertext: ctSlice,
+      nonce: _deriveChunkNonce(baseNonce, chunkIndex),
+      associatedData: _chunkAad(chunkIndex, isFinal),
+    );
+    out.add(pt);
+    if (isFinal) {
+      sawFinal = true;
+      break;
+    }
+    chunkIndex++;
+  }
+  if (!sawFinal) {
+    throw const FormatException('分块附件缺少结束块');
+  }
+  return out.takeBytes();
+}
+
+/// 在后台 Isolate 中执行自动识别版本的内存态解密。
+Future<Uint8List> decryptAttachmentBytesAutoAsync({
+  required Uint8List ciphertext,
+  required String keyBase64,
+  required String nonceBase64,
+}) {
+  return Isolate.run(() async {
+    await LibSignal.init();
+    return decryptAttachmentBytesAuto(
+      ciphertext: ciphertext,
+      keyBase64: keyBase64,
+      nonceBase64: nonceBase64,
+    );
+  });
+}
+
+/// 流式将磁盘明文文件按 512 KiB 分块加密到 [outputPath]（在后台 Isolate 中执行，内存占用 O(chunkSize)）。
+Future<EncryptedAttachmentFile> encryptAttachmentFileToTemp({
+  required String inputPath,
+  required String outputPath,
+  int chunkSize = kDefaultAttachmentChunkSize,
+}) async {
+  final res = await Isolate.run(() async {
+    await LibSignal.init();
+    final r = Random.secure();
+    final key = Uint8List.fromList(List.generate(32, (_) => r.nextInt(256)));
+    final baseNonce =
+        Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
+    final cipher = Aes256GcmSiv(key: key);
+
+    final inFile = File(inputPath).openSync(mode: FileMode.read);
+    final outFile = File(outputPath).openSync(mode: FileMode.write);
+    var totalWritten = 0;
+    try {
+      final totalLen = inFile.lengthSync();
+      outFile.writeFromSync(kChunkedAttachmentMagic);
+      final headerMeta = ByteData(4)..setUint32(0, chunkSize, Endian.big);
+      outFile.writeFromSync(headerMeta.buffer.asUint8List());
+      totalWritten += kChunkedAttachmentMagic.length + 4;
+
+      var readTotal = 0;
+      var chunkIndex = 0;
+      while (true) {
+        final buf = inFile.readSync(chunkSize);
+        readTotal += buf.length;
+        final isFinal = readTotal >= totalLen || buf.isEmpty;
+        final ct = cipher.encrypt(
+          plaintext: buf,
+          nonce: _deriveChunkNonce(baseNonce, chunkIndex),
+          associatedData: _chunkAad(chunkIndex, isFinal),
+        );
+        final lenBytes = ByteData(4)..setUint32(0, ct.length, Endian.big);
+        outFile.writeFromSync(lenBytes.buffer.asUint8List());
+        outFile.writeFromSync(ct);
+        totalWritten += 4 + ct.length;
+        if (isFinal) break;
+        chunkIndex++;
+      }
+      outFile.flushSync();
+    } finally {
+      inFile.closeSync();
+      outFile.closeSync();
+    }
+    return (
+      keyBase64: base64Encode(key),
+      nonceBase64: base64Encode(baseNonce),
+      size: totalWritten,
+    );
+  });
+
+  return EncryptedAttachmentFile(
+    encryptedFile: File(outputPath),
+    keyBase64: res.keyBase64,
+    nonceBase64: res.nonceBase64,
+    encVersion: 2,
+    ciphertextSize: res.size,
+  );
+}
+
+/// 流式解密磁盘密文文件到 [outputPath]（自动兼容 v2 分块与 v1 整块，在后台 Isolate 中执行）。
+Future<void> decryptAttachmentFileToFile({
+  required String encryptedPath,
+  required String outputPath,
+  required String keyBase64,
+  required String nonceBase64,
+}) async {
+  await Isolate.run(() async {
+    await LibSignal.init();
+    final inFile = File(encryptedPath).openSync(mode: FileMode.read);
+    final outFile = File(outputPath).openSync(mode: FileMode.write);
+    var succeeded = false;
+    try {
+      final totalLen = inFile.lengthSync();
+      final headerProbe = inFile.readSync(kChunkedAttachmentMagic.length + 4);
+      if (!isChunkedAttachmentHeader(headerProbe)) {
+        // v1 整块兼容
+        inFile.setPositionSync(0);
+        final allCt = inFile.readSync(totalLen);
+        final pt = decryptAttachmentBytes(
+          ciphertext: allCt,
+          keyBase64: keyBase64,
+          nonceBase64: nonceBase64,
+        );
+        outFile.writeFromSync(pt);
+        outFile.flushSync();
+        succeeded = true;
+        return;
+      }
+
+      final key = Uint8List.fromList(base64Decode(keyBase64));
+      final baseNonce = Uint8List.fromList(base64Decode(nonceBase64));
+      final cipher = Aes256GcmSiv(key: key);
+
+      var offset = headerProbe.length;
+      var chunkIndex = 0;
+      var sawFinal = false;
+
+      while (offset < totalLen) {
+        final lenBuf = inFile.readSync(4);
+        if (lenBuf.length < 4) {
+          throw const FormatException('分块附件长度字段截断');
+        }
+        offset += 4;
+        final ctLen = ByteData.sublistView(lenBuf).getUint32(0, Endian.big);
+        if (ctLen < 16 || offset + ctLen > totalLen) {
+          throw const FormatException('分块附件密文长度非法或截断');
+        }
+        final ct = inFile.readSync(ctLen);
+        offset += ct.length;
+        final isFinal = offset >= totalLen;
+        final pt = cipher.decrypt(
+          ciphertext: ct,
+          nonce: _deriveChunkNonce(baseNonce, chunkIndex),
+          associatedData: _chunkAad(chunkIndex, isFinal),
+        );
+        outFile.writeFromSync(pt);
+        if (isFinal) {
+          sawFinal = true;
+          break;
+        }
+        chunkIndex++;
+      }
+      if (!sawFinal) {
+        throw const FormatException('分块附件缺少结束块');
+      }
+      outFile.flushSync();
+      succeeded = true;
+    } finally {
+      inFile.closeSync();
+      outFile.closeSync();
+      if (!succeeded) {
+        try {
+          final out = File(outputPath);
+          if (out.existsSync()) out.deleteSync();
+        } catch (_) {}
+      }
+    }
+  });
 }

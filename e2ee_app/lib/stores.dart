@@ -11,8 +11,15 @@ class SignalStoreKeyRing {
 
   static Uint8List? _keyBytes;
   static Aes256GcmSiv? _cipher;
+  static bool _strictV2Only = false;
 
   static bool get isUnlocked => _cipher != null;
+  static bool get isStrictV2Only => _strictV2Only;
+
+  /// 开启严格模式后，拒绝所有无前缀明文回退与旧版空 AAD `enc1:` 密文，防止本地降级攻击。
+  static void setStrictV2Only(bool enabled) {
+    _strictV2Only = enabled;
+  }
 
   /// 安装从内存态 DEK 派生的 signal_subkey。
   static void setKey(Uint8List signalSubkey) {
@@ -75,6 +82,9 @@ class SignalStoreKeyRing {
       return utf8.decode(pt);
     }
     if (stored.startsWith(_prefixV1)) {
+      if (_strictV2Only) {
+        throw const FormatException('已启用严格加密模式，拒绝旧版 enc1 密文降级');
+      }
       // 兼容旧版 enc1:（空 AAD），由调用层就地平滑升级为 enc2:
       final raw = base64Decode(stored.substring(_prefixV1.length));
       final nonce = Uint8List.fromList(raw.sublist(0, 12));
@@ -85,6 +95,9 @@ class SignalStoreKeyRing {
         associatedData: Uint8List(0),
       );
       return utf8.decode(pt);
+    }
+    if (_strictV2Only) {
+      throw const FormatException('已启用严格加密模式，拒绝未加密明文回退');
     }
     return stored; // 旧版未加应用层密文前缀的兼容数据
   }
@@ -411,6 +424,7 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
   final String _user;
 
   String _key(int id) => '$_user/kyber/$id';
+  String _oneTimeFlagKey(int id) => '$_user/kyber_ot/$id';
   String _usedKey(int kyberId, int signedId, PublicKey baseKey) =>
       '$_user/kyber_used/$kyberId/$signedId/${base64Encode(baseKey.serialize())}';
 
@@ -423,8 +437,17 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
   }
 
   @override
-  Future<void> storeKyberPreKey(int kyberPreKeyId, KyberPreKeyRecord record) async {
+  Future<void> storeKyberPreKey(
+    int kyberPreKeyId,
+    KyberPreKeyRecord record, {
+    bool oneTime = false,
+  }) async {
     await _Secure.set(_key(kyberPreKeyId), base64Encode(record.serialize()));
+    if (oneTime) {
+      await _Secure.set(_oneTimeFlagKey(kyberPreKeyId), '1');
+    } else {
+      await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
+    }
   }
 
   @override
@@ -437,6 +460,14 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
     int signedPreKeyId,
     PublicKey baseKey,
   ) async {
+    final isOneTime = await _Secure.contains(_oneTimeFlagKey(kyberPreKeyId));
+    if (isOneTime) {
+      // 一次性 Kyber 预钥：消费后立即删除私钥与标记，确保不可复用
+      await _Secure.remove(_key(kyberPreKeyId));
+      await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
+      return true;
+    }
+    // Last-Resort Kyber 预钥：保留私钥，按 (kyberId, signedId, baseKey) 三元组防重放
     final key = _usedKey(kyberPreKeyId, signedPreKeyId, baseKey);
     if (await _Secure.contains(key)) return false;
     await _Secure.set(key, '1');
@@ -446,6 +477,17 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
   @override
   Future<void> removeKyberPreKey(int kyberPreKeyId) async {
     await _Secure.remove(_key(kyberPreKeyId));
+    await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
+    await removeKyberUsedRecordsFor(kyberPreKeyId);
+  }
+
+  /// 清理已退役 Last-Resort Kyber 预钥关联的防重放记录，防止存储无限增长。
+  Future<void> removeKyberUsedRecordsFor(int kyberPreKeyId) async {
+    final all = await _Secure.readAllRaw();
+    final prefix = '$_user/kyber_used/$kyberPreKeyId/';
+    for (final k in all.keys.where((k) => k.startsWith(prefix)).toList()) {
+      await _Secure.remove(k);
+    }
   }
 
   @override

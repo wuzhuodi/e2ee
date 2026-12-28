@@ -402,8 +402,10 @@ class VaultManager {
 
   final Map<String, int> _masterFailCount = {};
   final Map<String, DateTime> _masterLockoutUntil = {};
+  final Set<String> _masterFailLoadedUsers = {};
 
   String _vaultMetaKey(String user) => 'vault_meta_$user';
+  String _masterFailStateKey(String user) => 'master_fail_state_$user';
   String _pinWrappedKey(String user) => 'pin_wrapped_dek_$user';
   String _pinDeviceKey(String user) => 'pin_device_key_$user';
   String _pinFailCountKey(String user) => 'pin_fail_count_$user';
@@ -452,6 +454,32 @@ class VaultManager {
     final diff = until.difference(_clock());
     if (diff <= Duration.zero) return 0;
     return (diff.inMilliseconds / 1000).ceil();
+  }
+
+  /// 从安全存储预热已持久化的主密码失败退避计数与截止时间，防止强杀重开绕过限流。
+  Future<int> loadPersistedMasterBackoffSeconds(String username) async {
+    await _ensureMasterFailStateLoaded(username);
+    return masterBackoffRemainingSeconds(username);
+  }
+
+  Future<void> _ensureMasterFailStateLoaded(String username) async {
+    if (_masterFailLoadedUsers.contains(username)) return;
+    _masterFailLoadedUsers.add(username);
+    try {
+      final raw = await _store.read(_masterFailStateKey(username));
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      final fails = (decoded['fails'] as num?)?.toInt() ?? 0;
+      final untilMs = (decoded['until_ms'] as num?)?.toInt() ?? 0;
+      if (fails > 0) {
+        _masterFailCount[username] = fails;
+      }
+      if (untilMs > 0) {
+        _masterLockoutUntil[username] =
+            DateTime.fromMillisecondsSinceEpoch(untilMs);
+      }
+    } catch (_) {}
   }
 
   Future<int> pinRemainingAttempts(String username) async {
@@ -530,8 +558,12 @@ class VaultManager {
     await _store.delete(_vaultMetaKey(username));
   }
 
-  /// 用本地主密码解锁保险库（内置渐进式错误退避延迟）。
-  Future<VaultSession> unlock(String username, String password) async {
+  /// 统一带持久化失败计数与渐进退避的主密码解封入口，防止经由改密/开PIN/开生物等路径绕过退避锁定。
+  Future<Uint8List> _unwrapDekWithPasswordGuarded(
+    String username,
+    String password,
+  ) async {
+    await _ensureMasterFailStateLoaded(username);
     final remain = masterBackoffRemainingSeconds(username);
     if (remain > 0) {
       throw VaultRateLimitedException(remain);
@@ -540,21 +572,36 @@ class VaultManager {
       final dek = await _unwrapDekWithPassword(username, password);
       _masterFailCount.remove(username);
       _masterLockoutUntil.remove(username);
-      return await _buildSession(username, dek);
+      await _store.delete(_masterFailStateKey(username));
+      return dek;
     } on VaultWrongPasswordException {
       final fails = (_masterFailCount[username] ?? 0) + 1;
       _masterFailCount[username] = fails;
       final delaySec =
           _masterBackoffSec[min(fails, _masterBackoffSec.length - 1)];
+      DateTime? until;
       if (delaySec > 0) {
-        _masterLockoutUntil[username] =
-            _clock().add(Duration(seconds: delaySec));
+        until = _clock().add(Duration(seconds: delaySec));
+        _masterLockoutUntil[username] = until;
       }
+      await _store.write(
+        _masterFailStateKey(username),
+        jsonEncode({
+          'fails': fails,
+          'until_ms': until?.millisecondsSinceEpoch ?? 0,
+        }),
+      );
       rethrow;
     }
   }
 
-  /// 仅重新包裹同一个 DEK，无需重写聊天数据库与 Signal 密钥。
+  /// 用本地主密码解锁保险库（内置跨重启持久化的渐进式错误退避延迟）。
+  Future<VaultSession> unlock(String username, String password) async {
+    final dek = await _unwrapDekWithPasswordGuarded(username, password);
+    return await _buildSession(username, dek);
+  }
+
+  /// 重新包裹 DEK 并自动失效旧的 PIN / 生物快捷解锁槽位，防止旧快捷槽位绕过改密。
   Future<void> changePassword(
     String username,
     String oldPassword,
@@ -563,9 +610,12 @@ class VaultManager {
     if (newPassword.length < minMasterPasswordLength) {
       throw ArgumentError('新密码长度至少 $minMasterPasswordLength 位');
     }
-    final dek = await _unwrapDekWithPassword(username, oldPassword);
+    final dek = await _unwrapDekWithPasswordGuarded(username, oldPassword);
     try {
       await _writeVaultMeta(username, dek, newPassword);
+      // 改密后强制失效旧的 PIN 与生物识别快捷解锁槽位，要求用户按需重新绑定
+      await disablePinUnlock(username);
+      await disableBiometricUnlock(username);
     } finally {
       dek.fillRange(0, dek.length, 0);
     }
@@ -580,7 +630,7 @@ class VaultManager {
     if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
       throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
     }
-    final dek = await _unwrapDekWithPassword(username, masterPassword);
+    final dek = await _unwrapDekWithPasswordGuarded(username, masterPassword);
     final deviceSecret = _randomBytes(32);
     final salt = _randomBytes(16);
     final nonce = _randomBytes(12);
@@ -705,7 +755,7 @@ class VaultManager {
         '当前设备不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码',
       );
     }
-    final dek = await _unwrapDekWithPassword(username, masterPassword);
+    final dek = await _unwrapDekWithPasswordGuarded(username, masterPassword);
     try {
       final alias = _bioKeyAlias(username);
       final hwMeta = await _biometrics.wrapDek(
@@ -790,12 +840,18 @@ class VaultManager {
     }
   }
 
-  /// 彻底清除该用户的保险库元数据、硬件生物密钥、快捷解锁槽、偏好与旧版明文密钥。
-  Future<void> wipeVault(String username) async {
+  /// 彻底清除该用户的保险库元数据、硬件生物密钥、快捷解锁槽、偏好与该账号旧版明文密钥。
+  /// [deleteLegacyGlobalKey] 默认 false，避免多账号场景下误删同设备其他未迁移账号共用的旧版全局 db_key。
+  Future<void> wipeVault(
+    String username, {
+    bool deleteLegacyGlobalKey = false,
+  }) async {
     _masterFailCount.remove(username);
     _masterLockoutUntil.remove(username);
+    _masterFailLoadedUsers.remove(username);
     await _deleteBioHardwareKeys(username);
     await _store.delete(_vaultMetaKey(username));
+    await _store.delete(_masterFailStateKey(username));
     await _store.delete(_pinWrappedKey(username));
     await _store.delete(_pinDeviceKey(username));
     await _store.delete(_pinFailCountKey(username));
@@ -804,7 +860,9 @@ class VaultManager {
     await _store.delete(_prefsKey(username));
     await _store.delete(_onboardingDoneKey(username));
     await _store.delete(_legacyUserDbKey(username));
-    await _store.delete(_legacyGlobalDbKey);
+    if (deleteLegacyGlobalKey) {
+      await _store.delete(_legacyGlobalDbKey);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -879,8 +937,13 @@ class VaultManager {
 
     final kek = await _deriveArgon2id(password, salt, kdf);
     try {
-      // 迁移自旧版（仅以用户名为命名空间）的信封仍按原用户名绑定 AAD
-      final aadName = (meta['aad_name'] as String?) ?? username;
+      // 仅允许同一账号的合法旧版迁移 aad_name（格式：<plainUser> 对应当前 <serverHash>_<plainUser>），拒绝任意跨命名空间覆盖
+      final rawAadName = meta['aad_name'] as String?;
+      final aadName = (rawAadName != null &&
+              rawAadName.isNotEmpty &&
+              (rawAadName == username || username.endsWith('_$rawAadName')))
+          ? rawAadName
+          : username;
       final aad = _aadFor(aadName, 'vault', version);
       return _aesUnwrap(kek, nonce, wrapped, aad: aad);
     } on LibSignalException {

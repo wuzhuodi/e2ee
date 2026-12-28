@@ -49,6 +49,21 @@ void FlutterWindow::RestoreFromTray(HWND hwnd) {
   }
   ShowWindow(hwnd, SW_SHOW);
   SetForegroundWindow(hwnd);
+  // Re-assert display affinity after restoring from tray to prevent capture leak.
+  ApplyScreenCaptureProtection(hwnd, block_screen_capture_);
+}
+
+bool FlutterWindow::ApplyScreenCaptureProtection(HWND hwnd, bool block) {
+  if (!hwnd) return false;
+  if (!block) {
+    return SetWindowDisplayAffinity(hwnd, WDA_NONE) == TRUE;
+  }
+  // WDA_EXCLUDEFROMCAPTURE (0x00000011) requires Windows 10 2004+; fall back to WDA_MONITOR.
+  constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
+  if (SetWindowDisplayAffinity(hwnd, kWdaExcludeFromCapture) == TRUE) {
+    return true;
+  }
+  return SetWindowDisplayAffinity(hwnd, WDA_MONITOR) == TRUE;
 }
 
 void FlutterWindow::ShowTrayMenu(HWND hwnd) {
@@ -121,6 +136,46 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
+  screen_security_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "io.github.wuzhuodi.e2ee/screen_security",
+          &flutter::StandardMethodCodec::GetInstance());
+  screen_security_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "applyScreenSecurity") {
+          bool prevent_ss = true;
+          bool prevent_sr = true;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_ss = map->find(flutter::EncodableValue("preventScreenshot"));
+            if (it_ss != map->end()) {
+              if (const auto* v = std::get_if<bool>(&it_ss->second)) {
+                prevent_ss = *v;
+              }
+            }
+            auto it_sr =
+                map->find(flutter::EncodableValue("preventScreenRecording"));
+            if (it_sr != map->end()) {
+              if (const auto* v = std::get_if<bool>(&it_sr->second)) {
+                prevent_sr = *v;
+              }
+            }
+          }
+          block_screen_capture_ = prevent_ss || prevent_sr;
+          bool ok = ApplyScreenCaptureProtection(GetHandle(),
+                                                 block_screen_capture_);
+          result->Success(flutter::EncodableValue(ok));
+        } else {
+          result->NotImplemented();
+        }
+      });
+
+  // Apply default capture protection immediately on window creation.
+  ApplyScreenCaptureProtection(GetHandle(), block_screen_capture_);
+
   taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
   show_existing_msg_ = RegisterWindowMessageW(kShowExistingInstanceMsgName);
   InitTrayIcon();
@@ -140,6 +195,7 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   RemoveTrayIcon();
   window_channel_ = nullptr;
+  screen_security_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -207,6 +263,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
+      break;
+    case WM_DISPLAYCHANGE:
+    case WM_DWMCOMPOSITIONCHANGED:
+      ApplyScreenCaptureProtection(hwnd, block_screen_capture_);
       break;
   }
 
