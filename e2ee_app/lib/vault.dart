@@ -344,10 +344,13 @@ class KdfParams {
   });
 
   factory KdfParams.fromJson(Map<String, dynamic> j) {
+    final mem = (j['memory_kib'] as int? ?? 32768).clamp(1024, 262144);
+    final iter = (j['iterations'] as int? ?? 3).clamp(1, 16);
+    final par = (j['parallelism'] as int? ?? 1).clamp(1, 8);
     return KdfParams(
-      memoryKib: j['memory_kib'] as int? ?? 32768,
-      iterations: j['iterations'] as int? ?? 3,
-      parallelism: j['parallelism'] as int? ?? 1,
+      memoryKib: mem,
+      iterations: iter,
+      parallelism: par,
     );
   }
 
@@ -717,7 +720,7 @@ class VaultManager {
     try {
       pinKdfKey = await _deriveArgon2id(pin, salt, kdf);
       wrapKey = await _hkdfCombine(pinKdfKey, deviceSecret, _pinCombineInfo);
-      final aadName = (meta['aad_name'] as String?) ?? username;
+      final aadName = _resolveSafeAadName(username, meta);
       final aad = _aadFor(aadName, 'pin', version);
 
       final Uint8List dek;
@@ -764,15 +767,20 @@ class VaultManager {
         reason: '验证生物特征以启用硬件级快捷解锁',
       );
       await _store.delete(_legacyBioWrapSecretKey(username));
-      await _store.write(
-        _bioWrappedKey(username),
-        jsonEncode({
-          'version': _currentEnvelopeVersion,
-          'hardware_bound': true,
-          'alias': alias,
-          'meta': hwMeta,
-        }),
-      );
+      try {
+        await _store.write(
+          _bioWrappedKey(username),
+          jsonEncode({
+            'version': _currentEnvelopeVersion,
+            'hardware_bound': true,
+            'alias': alias,
+            'meta': hwMeta,
+          }),
+        );
+      } catch (_) {
+        await _biometrics.deleteKey(alias);
+        rethrow;
+      }
     } finally {
       dek.fillRange(0, dek.length, 0);
     }
@@ -885,6 +893,20 @@ class VaultManager {
     }
   }
 
+  /// 仅允许同一账号的合法旧版迁移 aad_name（格式：`plainUser` 对应当前 `serverHash_plainUser`），拒绝任意跨命名空间覆盖。
+  static String _resolveSafeAadName(
+    String username,
+    Map<String, dynamic> meta,
+  ) {
+    final rawAadName = meta['aad_name'] as String?;
+    if (rawAadName != null &&
+        rawAadName.isNotEmpty &&
+        (rawAadName == username || username.endsWith('_$rawAadName'))) {
+      return rawAadName;
+    }
+    return username;
+  }
+
   static Uint8List _aadFor(String username, String slot, int version) {
     if (version < 2) return Uint8List(0);
     return Uint8List.fromList(utf8.encode('e2ee/vault/v$version/$username/$slot'));
@@ -937,13 +959,7 @@ class VaultManager {
 
     final kek = await _deriveArgon2id(password, salt, kdf);
     try {
-      // 仅允许同一账号的合法旧版迁移 aad_name（格式：<plainUser> 对应当前 <serverHash>_<plainUser>），拒绝任意跨命名空间覆盖
-      final rawAadName = meta['aad_name'] as String?;
-      final aadName = (rawAadName != null &&
-              rawAadName.isNotEmpty &&
-              (rawAadName == username || username.endsWith('_$rawAadName')))
-          ? rawAadName
-          : username;
+      final aadName = _resolveSafeAadName(username, meta);
       final aad = _aadFor(aadName, 'vault', version);
       return _aesUnwrap(kek, nonce, wrapped, aad: aad);
     } on LibSignalException {

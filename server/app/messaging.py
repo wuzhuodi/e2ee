@@ -28,6 +28,7 @@ class ConnectionManager:
     def __init__(self) -> None:
         self.active: dict[int, WebSocket] = {}
         self.usernames: dict[int, str] = {}
+        self.token_hashes: dict[int, str] = {}
         self.watched: dict[int, set[str]] = {}
 
     async def connect(
@@ -36,6 +37,7 @@ class ConnectionManager:
         ws: WebSocket,
         *,
         username: str = "",
+        token_hash: str = "",
         already_accepted: bool = False,
     ) -> None:
         if not already_accepted:
@@ -44,6 +46,7 @@ class ConnectionManager:
         self.active[user_id] = ws
         if username:
             self.usernames[user_id] = username
+        self.token_hashes[user_id] = token_hash
         self.watched.setdefault(user_id, set())
         if old is not None and old is not ws:
             try:
@@ -56,6 +59,7 @@ class ConnectionManager:
         if self.active.get(user_id) is ws:
             self.active.pop(user_id, None)
             self.usernames.pop(user_id, None)
+            self.token_hashes.pop(user_id, None)
             self.watched.pop(user_id, None)
             return True
         return False
@@ -140,6 +144,10 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
             "type": "server_config",
             "show_users": bool(features.get("show_users")),
             "show_online": bool(features.get("show_online")),
+            "force_prevent_screenshot": bool(features.get("force_prevent_screenshot")),
+            "force_prevent_screen_recording": bool(
+                features.get("force_prevent_screen_recording")
+            ),
             "force_screen_security": bool(features.get("force_screen_security")),
         }
     )
@@ -219,11 +227,19 @@ async def kick_live_user(user_id: int, username: str = "") -> None:
             pass
 
 
+async def kick_live_session(user_id: int, token_hash: str) -> None:
+    """仅当该用户当前活跃 WS 使用的正是被吊销的 token_hash 时才断开该连接。"""
+    if not token_hash or manager.token_hashes.get(user_id) != token_hash:
+        return
+    await kick_live_user(user_id)
+
+
 async def handle_ws(
     ws: WebSocket,
     user_id: int,
     username: str,
     *,
+    token_hash: str = "",
     already_accepted: bool = False,
 ) -> None:
     """单个 WebSocket 连接的生命周期。"""
@@ -231,6 +247,7 @@ async def handle_ws(
         user_id,
         ws,
         username=username,
+        token_hash=token_hash,
         already_accepted=already_accepted,
     )
     try:
@@ -240,15 +257,20 @@ async def handle_ws(
     try:
         features = await asyncio.to_thread(get_server_features)
         if already_accepted:
-            await ws.send_text(
+            await _safe_send(
+                ws,
                 json.dumps(
                     {
                         "type": "auth_ok",
                         "show_users": features["show_users"],
                         "show_online": features["show_online"],
+                        "force_prevent_screenshot": features["force_prevent_screenshot"],
+                        "force_prevent_screen_recording": features[
+                            "force_prevent_screen_recording"
+                        ],
                         "force_screen_security": features["force_screen_security"],
                     }
-                )
+                ),
             )
         await broadcast_presence(user_id, username, True)
         # 上线先推送离线密文
@@ -256,7 +278,7 @@ async def handle_ws(
         while True:
             raw = await ws.receive_text()
             if len(raw.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
-                await ws.send_text(json.dumps({"type": "error", "detail": "消息过大"}))
+                await _safe_send(ws, json.dumps({"type": "error", "detail": "消息过大"}))
                 continue
             try:
                 data = json.loads(raw)
@@ -290,7 +312,7 @@ async def _handle_client_message(
 ) -> None:
     msg_type = data.get("type")
     if msg_type == "ping":
-        await ws.send_text(json.dumps({"type": "pong"}))
+        await _safe_send(ws, json.dumps({"type": "pong"}))
     elif msg_type == "message":
         await _handle_send(ws, user_id, username, data)
     elif msg_type == "ack":
@@ -417,32 +439,34 @@ async def _handle_send(
     )
 
     if status == "no_target" or to_user_id is None:
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "目标用户不可达或不存在"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "目标用户不可达或不存在"}),
         )
         return
     if status == "duplicate_conflict":
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "消息 ID 冲突，请重试"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "消息 ID 冲突，请重试"}),
         )
         return
     if status == "sender_not_in_group":
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "你已不在该群聊中"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "你已不在该群聊中"}),
         )
         return
     if status == "target_left_group":
-        await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
-        try:
-            await sender_ws.send_text(
-                json.dumps({"type": "group_updated", "group_id": group_id})
-            )
-        except Exception:
-            pass
+        await _safe_send(sender_ws, json.dumps({"type": "sent", "id": msg_id}))
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "group_updated", "group_id": group_id}),
+        )
         return
     if status == "queue_full":
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "对方离线消息队列已满"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "对方离线消息队列已满"}),
         )
         return
 
@@ -464,7 +488,7 @@ async def _handle_send(
             payload["group_id"] = group_id
         await _safe_send(target_ws, json.dumps(payload))
 
-    await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
+    await _safe_send(sender_ws, json.dumps({"type": "sent", "id": msg_id}))
 
 
 def _fetch_pending_sync(user_id: int) -> list[dict]:
@@ -507,10 +531,14 @@ def _fetch_pending_sync(user_id: int) -> list[dict]:
 
 
 async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
-    """推送该用户所有未投递密文（推送后不删，等客户端 ACK）。"""
+    """分批推送该用户未投递密文（统一走 _safe_send，每 50 条让出事件循环防尖峰阻塞）。"""
     items = await asyncio.to_thread(_fetch_pending_sync, user_id)
-    for payload in items:
-        await ws.send_text(json.dumps(payload))
+    for idx, payload in enumerate(items):
+        if manager.get(user_id) is not ws:
+            break
+        await _safe_send(ws, json.dumps(payload))
+        if (idx + 1) % 50 == 0:
+            await asyncio.sleep(0)
 
 
 def _delete_acked_sync(user_id: int, valid_ids: list[str]) -> None:

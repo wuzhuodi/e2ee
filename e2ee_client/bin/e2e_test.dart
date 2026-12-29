@@ -22,13 +22,25 @@ Future<void> main() async {
   await bobApi.uploadKeys(await bob.generateBundle());
   print('1. alice/bob 各自登录、生成密钥并上传公钥包');
 
-  // 2. 双方连接 WebSocket
-  final aliceWs = await WebSocket.connect('$wsBase/ws?token=${aliceApi.token}');
-  final bobWs = await WebSocket.connect('$wsBase/ws?token=${bobApi.token}');
+  // 2. 双方连接 WebSocket（通过 Authorization 头鉴权，仅收集 type == 'message' 帧）
+  final aliceWs = await WebSocket.connect(
+    '$wsBase/ws',
+    headers: {'Authorization': 'Bearer ${aliceApi.token}'},
+  );
+  final bobWs = await WebSocket.connect(
+    '$wsBase/ws',
+    headers: {'Authorization': 'Bearer ${bobApi.token}'},
+  );
   final bobInbox = <Map<String, dynamic>>[];
   final aliceInbox = <Map<String, dynamic>>[];
-  bobWs.listen((d) => bobInbox.add(jsonDecode(d as String)));
-  aliceWs.listen((d) => aliceInbox.add(jsonDecode(d as String)));
+  bobWs.listen((d) {
+    final m = jsonDecode(d as String) as Map<String, dynamic>;
+    if (m['type'] == 'message') bobInbox.add(m);
+  });
+  aliceWs.listen((d) {
+    final m = jsonDecode(d as String) as Map<String, dynamic>;
+    if (m['type'] == 'message') aliceInbox.add(m);
+  });
   await Future.delayed(const Duration(milliseconds: 300));
   print('2. 双方 WebSocket 已连接');
 

@@ -37,6 +37,7 @@ class SignalStoreKeyRing {
     }
     _keyBytes = null;
     _cipher = null;
+    _strictV2Only = false;
   }
 
   static Aes256GcmSiv _requireCipher() {
@@ -72,6 +73,9 @@ class SignalStoreKeyRing {
     final cipher = _requireCipher();
     if (stored.startsWith(_prefixV2)) {
       final raw = base64Decode(stored.substring(_prefixV2.length));
+      if (raw.length < 28) {
+        throw const FormatException('Signal 密文长度无效或已损坏');
+      }
       final nonce = Uint8List.fromList(raw.sublist(0, 12));
       final ct = Uint8List.fromList(raw.sublist(12));
       final pt = cipher.decrypt(
@@ -87,6 +91,9 @@ class SignalStoreKeyRing {
       }
       // 兼容旧版 enc1:（空 AAD），由调用层就地平滑升级为 enc2:
       final raw = base64Decode(stored.substring(_prefixV1.length));
+      if (raw.length < 28) {
+        throw const FormatException('Signal 密文长度无效或已损坏');
+      }
       final nonce = Uint8List.fromList(raw.sublist(0, 12));
       final ct = Uint8List.fromList(raw.sublist(12));
       final pt = cipher.decrypt(
@@ -156,6 +163,8 @@ Future<void> migrateUserSignalKeys(String username) async {
       await _Secure.set(entry.key, plain);
     }
   }
+  // 迁移完成后激活严格 v2 模式，拒绝后续任何明文或旧版 enc1: 降级攻击
+  SignalStoreKeyRing.setStrictV2Only(true);
 }
 
 /// 物理删除指定用户在 FlutterSecureStorage 中的全部 Signal 密钥材料。

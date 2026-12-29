@@ -215,6 +215,10 @@ class ChatClient extends ChangeNotifier {
   bool get serverConfigLoaded => _serverConfigLoaded;
   bool get canShowServerUsers => _serverFeatures.showUsers;
   bool get canShowOnlineStatus => _serverFeatures.showOnline;
+  bool get isServerForcePreventScreenshot =>
+      _serverFeatures.forcePreventScreenshot;
+  bool get isServerForcePreventScreenRecording =>
+      _serverFeatures.forcePreventScreenRecording;
   bool get isServerForceScreenSecurity => _serverFeatures.forceScreenSecurity;
   List<ServerUser> get serverUsers => List.unmodifiable(_serverUsers);
   List<String> get contacts => List.unmodifiable(_contacts);
@@ -356,7 +360,7 @@ class ChatClient extends ChangeNotifier {
     );
     client._prefs = await VaultManager.instance.loadPrefs(client.storageId);
     NotificationService.instance.enabled = client._prefs.notificationsEnabled;
-    unawaited(ScreenSecurity.clearServerPolicyIfDifferentServer(client.base));
+    await ScreenSecurity.clearServerPolicyIfDifferentServer(client.base);
     unawaited(NotificationService.instance.init());
     unawaited(client._connectWs());
     return client;
@@ -697,7 +701,7 @@ class ChatClient extends ChangeNotifier {
   Future<void> logout() async {
     final api = _api;
     if (api != null) {
-      unawaited(api.logout());
+      await api.logout();
     }
     await lock(disconnectWs: true);
     try {
@@ -748,7 +752,7 @@ class ChatClient extends ChangeNotifier {
         debugPrint('清理服务端群聊与待投递消息失败: $e');
         errors.add('同步清理服务端群聊记录失败（若当前离线，重连后可能需要手动退群）');
       }
-      unawaited(api.logout());
+      await api.logout();
     }
     _leftGroupIds.clear();
     try {
@@ -756,6 +760,11 @@ class ChatClient extends ChangeNotifier {
     } catch (e) {
       debugPrint('清除数据前锁定失败: $e');
       errors.add('锁定本地会话失败');
+    }
+    try {
+      await ScreenSecurity.clearServerPolicy();
+    } catch (e) {
+      debugPrint('清理服务器防截屏策略失败: $e');
     }
     try {
       await ChatDatabase.deleteDatabaseFiles(storageId);
@@ -970,7 +979,9 @@ class ChatClient extends ChangeNotifier {
       _startHeartbeat();
       if (msg.containsKey('show_users') ||
           msg.containsKey('show_online') ||
-          msg.containsKey('force_screen_security')) {
+          msg.containsKey('force_screen_security') ||
+          msg.containsKey('force_prevent_screenshot') ||
+          msg.containsKey('force_prevent_screen_recording')) {
         _applyServerFeatures(
           ServerFeatures.fromJson(msg),
           triggerRefresh: false,
@@ -1097,8 +1108,14 @@ class ChatClient extends ChangeNotifier {
         }
         return;
       }
-      final fromUser = msg['from'] as String;
-      final ctStr = msg['ciphertext'] as String;
+      final fromUser = msg['from'];
+      final ctStr = msg['ciphertext'];
+      if (fromUser is! String ||
+          ctStr is! String ||
+          fromUser.isEmpty ||
+          ctStr.isEmpty) {
+        return;
+      }
       final queueKey = (msg['group_id'] is String && (msg['group_id'] as String).isNotEmpty)
           ? 'group:${msg['group_id']}'
           : fromUser;
@@ -1264,6 +1281,7 @@ class ChatClient extends ChangeNotifier {
         // S-11: 严禁在用户核对安全码确认前自动 resetSession 或覆盖已信任身份公钥；
         // 仅拉取最新公钥包待核对并提示用户，不发 ACK 保留密文。
         final hasNewServerKey = await _preparePendingIdentityChange(from);
+        if (!isStillActive()) return;
         if (hasNewServerKey) {
           _addSystemNotice(from, '对方安全码已变更，请先核对安全码确认后再继续聊天。');
         } else {
@@ -1274,14 +1292,21 @@ class ChatClient extends ChangeNotifier {
         }
       } else if (e.code == LibSignalErrorCode.invalidSession ||
           e.code == LibSignalErrorCode.sessionNotFound) {
-        await _crypto!.resetSession(from);
+        final crypto = _crypto;
+        if (!isStillActive() || crypto == null) return;
+        await crypto.resetSession(from);
+        if (!isStillActive()) return;
         _addSystemNotice(from, '收到一条暂时无法解密的消息，正在重新同步加密会话。');
       } else {
-        _addSystemNotice(from, '收到一条暂时无法解密的消息，稍后可重试。');
+        if (isStillActive()) {
+          _addSystemNotice(from, '收到一条暂时无法解密的消息，稍后可重试。');
+        }
       }
     } catch (e) {
       debugPrint('解密异常: $e');
-      _addSystemNotice(from, '消息解密遇到临时异常，稍后可重试。');
+      if (isStillActive()) {
+        _addSystemNotice(from, '消息解密遇到临时异常，稍后可重试。');
+      }
     }
   }
 
@@ -1312,12 +1337,20 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  /// 拉取对方公钥包；若服务端公钥确实与本地已存的不同，则记录待核对状态并返回 true；
-  /// 若服务端仍是旧公钥（对方新设备未同步公钥），返回 false 避免无限核对旧钥。
+  /// 检查对方身份公钥是否确实变更：先调用只读身份接口避免浪费对方 OPK，确认变更后再拉取完整公钥包。
   Future<bool> _preparePendingIdentityChange(String peer) async {
     try {
-      final bundle = await _api!.fetchKeys(peer);
-      if (await _crypto!.verifyIdentity(peer, bundle)) {
+      final api = _api;
+      final crypto = _crypto;
+      if (api == null || crypto == null || _isLocked) return false;
+      final idInfo = await api.fetchIdentityOnly(peer);
+      if (_isLocked || _crypto == null) return false;
+      if (idInfo != null && await crypto.verifyIdentity(peer, idInfo)) {
+        return false;
+      }
+      final bundle = await api.fetchKeys(peer);
+      if (_isLocked || _crypto == null) return false;
+      if (await crypto.verifyIdentity(peer, bundle)) {
         return false;
       }
       final peerIdentity = PublicKey.deserialize(
@@ -1325,7 +1358,7 @@ class ChatClient extends ChangeNotifier {
       );
       _pendingIdentityBundles[peer] = bundle;
       _pendingIdentityChange[peer] =
-          await _crypto!.safetyNumberWithKey(peer, peerIdentity);
+          await crypto.safetyNumberWithKey(peer, peerIdentity);
       notifyListeners();
       return true;
     } catch (e) {
@@ -1404,11 +1437,12 @@ class ChatClient extends ChangeNotifier {
     final prev = _serverFeatures;
     _serverConfigLoaded = true;
     _serverFeatures = next;
-    // 同步当前服务器管理员的强制防截屏/防录屏策略（并持久化绑定当前服务器）
+    // 同步当前服务器管理员的独立强制防截屏/防录屏策略（并持久化绑定当前服务器）
     unawaited(
       ScreenSecurity.applyServerPolicy(
         serverBase: base,
-        forced: next.forceScreenSecurity,
+        forceScreenshot: next.forcePreventScreenshot,
+        forceScreenRecording: next.forcePreventScreenRecording,
       ).catchError((Object e) {
         debugPrint('应用服务器防截屏策略失败: $e');
         return false;
@@ -1491,7 +1525,9 @@ class ChatClient extends ChangeNotifier {
         ServerFeatures(
           showUsers: _serverFeatures.showUsers,
           showOnline: false,
-          forceScreenSecurity: _serverFeatures.forceScreenSecurity,
+          forcePreventScreenshot: _serverFeatures.forcePreventScreenshot,
+          forcePreventScreenRecording:
+              _serverFeatures.forcePreventScreenRecording,
         ),
         triggerRefresh: false,
       );
@@ -1519,7 +1555,11 @@ class ChatClient extends ChangeNotifier {
           ServerFeatures(
             showUsers: result.features.showUsers,
             showOnline: result.features.showOnline,
-            forceScreenSecurity: config.forceScreenSecurity,
+            forcePreventScreenshot: result.features.forcePreventScreenshot ||
+                config.forcePreventScreenshot,
+            forcePreventScreenRecording:
+                result.features.forcePreventScreenRecording ||
+                    config.forcePreventScreenRecording,
           ),
           triggerRefresh: false,
         );
@@ -1541,7 +1581,8 @@ class ChatClient extends ChangeNotifier {
             ServerFeatures(
               showUsers: false,
               showOnline: _serverFeatures.showOnline,
-              forceScreenSecurity: config.forceScreenSecurity,
+              forcePreventScreenshot: config.forcePreventScreenshot,
+              forcePreventScreenRecording: config.forcePreventScreenRecording,
             ),
             triggerRefresh: false,
           );
@@ -1748,7 +1789,9 @@ class ChatClient extends ChangeNotifier {
       throw Exception('文件超过 50 MB 限制');
     }
 
-    final cacheKey = '$target|file|$filePath|$fileSize';
+    final mtimeUs = (await srcFile.lastModified()).microsecondsSinceEpoch;
+    final cacheKey = '$target|file|$filePath|$fileSize|$mtimeUs';
+    final group = groupOf(target);
     var cached = _pendingGroupDeliveries[cacheKey];
     if (cached == null) {
       final encTmp = await TempPreviewCleaner.createTempFile(
@@ -1759,7 +1802,11 @@ class ChatClient extends ChangeNotifier {
           inputPath: filePath,
           outputPath: encTmp.path,
         );
-        final attId = await _api!.uploadAttachmentFile(encTmp);
+        final attId = await _api!.uploadAttachmentFile(
+          encTmp,
+          targetUsername: group == null ? target : null,
+          targetGroupId: group?.id,
+        );
         cached = (
           attId: attId,
           key: enc.keyBase64,
@@ -1773,7 +1820,6 @@ class ChatClient extends ChangeNotifier {
       }
     }
 
-    final group = groupOf(target);
     final wire = MessagePayload.encodeAttachment(
       isVideo: isVideo,
       attachmentId: cached.attId,
@@ -1802,14 +1848,21 @@ class ChatClient extends ChangeNotifier {
       attachmentNonce: cached.nonce,
       fileSize: cached.size,
     );
-    await _encryptAndSend(
-      target,
-      wire,
-      localRaw,
-      msg,
-      deliveredMembers: cached.delivered,
-    );
-    _pendingGroupDeliveries.remove(cacheKey);
+    try {
+      await _encryptAndSend(
+        target,
+        wire,
+        localRaw,
+        msg,
+        deliveredMembers: cached.delivered,
+      );
+      _pendingGroupDeliveries.remove(cacheKey);
+    } on IdentityChangedException {
+      rethrow;
+    } catch (_) {
+      _pendingGroupDeliveries.remove(cacheKey);
+      rethrow;
+    }
   }
 
   Future<void> _sendEncryptedAttachment({
@@ -1949,7 +2002,14 @@ class ChatClient extends ChangeNotifier {
     String wirePayload, {
     String? groupId,
   }) async {
-    final hasSess = await _crypto!.hasSession(to);
+    final startGen = _sessionGeneration;
+    final crypto = _crypto;
+    final api = _api;
+    if (_disposed || _isLocked || crypto == null || api == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+
+    final hasSess = await crypto.hasSession(to);
     final lastChecked = _lastKeyChecked[to];
     final needKeyCheck = !hasSess ||
         lastChecked == null ||
@@ -1957,18 +2017,24 @@ class ChatClient extends ChangeNotifier {
 
     if (needKeyCheck) {
       if (!hasSess) {
-        final bundle = await _api!.fetchKeys(to);
-        if (!await _crypto!.verifyIdentity(to, bundle)) {
+        final bundle = await api.fetchKeys(to);
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw Exception('应用已锁定，请先解锁');
+        }
+        if (!await crypto.verifyIdentity(to, bundle)) {
           throw IdentityChangedException(to, bundle);
         }
-        await _crypto!.establishSession(to, bundle);
+        await crypto.establishSession(to, bundle);
       } else {
         // S-04: 已有会话时仅调用只读身份接口核验指纹，绝不消耗对方 OPK 池；
         // 若旧版服务端返回 null 或身份公钥变化，再拉取完整预钥包。
-        final idInfo = await _api!.fetchIdentityOnly(to);
+        final idInfo = await api.fetchIdentityOnly(to);
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw Exception('应用已锁定，请先解锁');
+        }
         if (idInfo != null) {
-          if (!await _crypto!.verifyIdentity(to, idInfo)) {
-            final fullBundle = await _api!.fetchKeys(to);
+          if (!await crypto.verifyIdentity(to, idInfo)) {
+            final fullBundle = await api.fetchKeys(to);
             throw IdentityChangedException(to, fullBundle);
           }
         }
@@ -1976,7 +2042,18 @@ class ChatClient extends ChangeNotifier {
       _lastKeyChecked[to] = DateTime.now();
     }
 
-    final b64 = await _crypto!.encrypt(to, wirePayload);
+    if (_disposed || _isLocked || startGen != _sessionGeneration) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    final b64 = await crypto.encrypt(to, wirePayload);
+    final channel = _channel;
+    if (_disposed ||
+        _isLocked ||
+        startGen != _sessionGeneration ||
+        channel == null) {
+      throw Exception('连接已断开或应用已锁定，请重试');
+    }
+
     final msgId = _genId();
     final sentCompleter = Completer<void>();
     _pendingSends[msgId] = sentCompleter;
@@ -1991,7 +2068,7 @@ class ChatClient extends ChangeNotifier {
       if (groupId != null) {
         frame['group_id'] = groupId;
       }
-      _channel!.sink.add(jsonEncode(frame));
+      channel.sink.add(jsonEncode(frame));
       await sentCompleter.future.timeout(
         _sendAckTimeout,
         onTimeout: () {
@@ -2005,13 +2082,18 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  /// 用户核对安全码后接受新身份钥并重建会话。
+  /// 用户核对安全码后接受新身份钥并重建会话，同时通知服务端补发因未信任而暂留的离线密文。
   Future<void> acceptIdentityChange(String peer) async {
     final bundle = _pendingIdentityBundles[peer] ?? await _api!.fetchKeys(peer);
     await _crypto!.acceptIdentityChange(peer, bundle);
     _pendingIdentityBundles.remove(peer);
     _pendingIdentityChange.remove(peer);
     _lastKeyChecked[peer] = DateTime.now();
+    if (_connected && _channel != null) {
+      try {
+        _channel!.sink.add(jsonEncode({'type': 'sync_pending'}));
+      } catch (_) {}
+    }
     notifyListeners();
   }
 

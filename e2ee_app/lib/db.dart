@@ -465,6 +465,7 @@ class _FfiImpl implements _ChatDbImpl {
     );
     if (legacyRows.isEmpty) return;
 
+    var migratedCount = 0;
     await _db.transaction((txn) async {
       for (final r in legacyRows) {
         final id = r['id'] as int;
@@ -511,9 +512,12 @@ class _FfiImpl implements _ChatDbImpl {
           where: 'id = ?',
           whereArgs: [id],
         );
+        migratedCount++;
       }
     });
-    await _db.execute('VACUUM');
+    if (migratedCount > 0) {
+      await _db.execute('VACUUM');
+    }
   }
 
   @override
@@ -770,6 +774,9 @@ String _decryptWith(
     bindAad = false;
   }
   final raw = base64Decode(payloadB64);
+  if (raw.length < 28) {
+    throw const FormatException('数据库密文长度无效或已损坏');
+  }
   final nonce = Uint8List.fromList(raw.sublist(0, 12));
   final ct = Uint8List.fromList(raw.sublist(12));
   final pt = cipher.decrypt(

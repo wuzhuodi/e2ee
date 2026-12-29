@@ -422,13 +422,15 @@ class _DashboardPageState extends State<DashboardPage> {
   Future<void> _toggleFeature({
     bool? showUsers,
     bool? showOnline,
-    bool? forceScreenSecurity,
+    bool? forcePreventScreenshot,
+    bool? forcePreventScreenRecording,
   }) async {
     try {
       await widget.controller.updateServerFeatures(
         showUsers: showUsers,
         showOnline: showOnline,
-        forceScreenSecurity: forceScreenSecurity,
+        forcePreventScreenshot: forcePreventScreenshot,
+        forcePreventScreenRecording: forcePreventScreenRecording,
       );
       _snack('服务器功能开关已更新，在线客户端将在约 2 秒内自动同步生效');
     } catch (e) {
@@ -950,7 +952,8 @@ class _DashboardPageState extends State<DashboardPage> {
     final busy = widget.controller.isBusy;
     final showUsers = snap.features.showUsers;
     final showOnline = snap.features.showOnline;
-    final forceScreen = snap.features.forceScreenSecurity;
+    final forceSs = snap.features.forcePreventScreenshot;
+    final forceSr = snap.features.forcePreventScreenRecording;
 
     final matrixSummary = switch ((showUsers, showOnline)) {
       (true, true) =>
@@ -1072,7 +1075,7 @@ class _DashboardPageState extends State<DashboardPage> {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
             side: BorderSide(
-              color: forceScreen ? cs.error.withValues(alpha: 0.5) : cs.outlineVariant,
+              color: forceSs ? cs.error.withValues(alpha: 0.5) : cs.outlineVariant,
             ),
           ),
           child: SwitchListTile(
@@ -1086,32 +1089,80 @@ class _DashboardPageState extends State<DashboardPage> {
                 color: cs.errorContainer.withValues(alpha: 0.7),
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Icon(Icons.security_outlined, color: cs.onErrorContainer),
+              child: Icon(Icons.screenshot_monitor_outlined, color: cs.onErrorContainer),
             ),
             title: Row(
               children: [
                 const Text(
-                  '强制禁止截屏与录屏 (force_screen_security)',
+                  '强制禁止截屏 (force_prevent_screenshot)',
                   style: TextStyle(fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(width: 10),
                 Chip(
                   visualDensity: VisualDensity.compact,
-                  label: Text(forceScreen ? '已强制开启' : '未强制'),
+                  label: Text(forceSs ? '已强制开启' : '未强制'),
                 ),
               ],
             ),
             subtitle: const Padding(
               padding: EdgeInsets.only(top: 6),
               child: Text(
-                '开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止截屏与禁止录屏保护，用户无法在设置中自行关闭，除非登出并更换其他服务器。\n'
-                '关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许截屏或录屏。',
+                '开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止截屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n'
+                '关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许截屏。',
               ),
             ),
-            value: forceScreen,
+            value: forceSs,
             onChanged: busy
                 ? null
-                : (v) => _toggleFeature(forceScreenSecurity: v),
+                : (v) => _toggleFeature(forcePreventScreenshot: v),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Card(
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(
+              color: forceSr ? cs.error.withValues(alpha: 0.5) : cs.outlineVariant,
+            ),
+          ),
+          child: SwitchListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 20,
+              vertical: 10,
+            ),
+            secondary: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.errorContainer.withValues(alpha: 0.7),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(Icons.videocam_off_outlined, color: cs.onErrorContainer),
+            ),
+            title: Row(
+              children: [
+                const Text(
+                  '强制禁止录屏 (force_prevent_screen_recording)',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(width: 10),
+                Chip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text(forceSr ? '已强制开启' : '未强制'),
+                ),
+              ],
+            ),
+            subtitle: const Padding(
+              padding: EdgeInsets.only(top: 6),
+              child: Text(
+                '开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止录屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n'
+                '关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许录屏。',
+              ),
+            ),
+            value: forceSr,
+            onChanged: busy
+                ? null
+                : (v) => _toggleFeature(forcePreventScreenRecording: v),
           ),
         ),
         const SizedBox(height: 18),

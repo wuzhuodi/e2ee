@@ -22,7 +22,10 @@ Future<void> main() async {
   final crypto = CryptoSession('bob');
   await api.uploadKeys(await crypto.generateBundle());
 
-  final ws = await WebSocket.connect('$wsBase/ws?token=${api.token}');
+  final ws = await WebSocket.connect(
+    '$wsBase/ws',
+    headers: {'Authorization': 'Bearer ${api.token}'},
+  );
   print('[bob] 已登录并连接，等待消息...');
 
   var n = 0;

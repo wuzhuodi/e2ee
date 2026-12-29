@@ -47,6 +47,15 @@ const Set<String> kDangerousExecutableExtensions = {
   '.pyw',
   '.rb',
   '.pl',
+  '.svg',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.apk',
+  '.dmg',
+  '.pkg',
+  '.appx',
+  '.msix',
 };
 
 /// 允许通过系统默认阅读器/播放器安全预览的静态媒体与文档白名单。

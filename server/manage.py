@@ -214,9 +214,17 @@ def manage_config(
     show_users: bool | None,
     show_online: bool | None,
     force_screen_security: bool | None = None,
+    force_prevent_screenshot: bool | None = None,
+    force_prevent_screen_recording: bool | None = None,
 ) -> None:
     init_db()
-    if show_users is None and show_online is None and force_screen_security is None:
+    if (
+        show_users is None
+        and show_online is None
+        and force_screen_security is None
+        and force_prevent_screenshot is None
+        and force_prevent_screen_recording is None
+    ):
         features = get_server_features()
         print("当前服务器功能设置：")
     else:
@@ -224,15 +232,19 @@ def manage_config(
             show_users=show_users,
             show_online=show_online,
             force_screen_security=force_screen_security,
+            force_prevent_screenshot=force_prevent_screenshot,
+            force_prevent_screen_recording=force_prevent_screen_recording,
         )
         print("服务器功能设置已更新（运行中的服务端将自动同步生效）：")
 
     users_label = "开启 (on)" if features["show_users"] else "关闭 (off)"
     online_label = "开启 (on)" if features["show_online"] else "关闭 (off)"
-    force_label = "开启 (on)" if features["force_screen_security"] else "关闭 (off)"
-    print(f"  - 显示服务器内人员   (show_users)           : {users_label}")
-    print(f"  - 显示在线状态       (show_online)          : {online_label}")
-    print(f"  - 强制禁止截屏与录屏 (force_screen_security): {force_label}")
+    ss_label = "开启 (on)" if features["force_prevent_screenshot"] else "关闭 (off)"
+    sr_label = "开启 (on)" if features["force_prevent_screen_recording"] else "关闭 (off)"
+    print(f"  - 显示服务器内人员 (show_users)                    : {users_label}")
+    print(f"  - 显示在线状态     (show_online)                   : {online_label}")
+    print(f"  - 强制禁止截屏     (force_prevent_screenshot)      : {ss_label}")
+    print(f"  - 强制禁止录屏     (force_prevent_screen_recording): {sr_label}")
 
 
 def list_groups() -> None:
@@ -701,10 +713,14 @@ def handle_admin_json_request(req: dict) -> dict:
         su = req.get("show_users")
         so = req.get("show_online")
         fs = req.get("force_screen_security")
+        fss = req.get("force_prevent_screenshot")
+        fsr = req.get("force_prevent_screen_recording")
         return set_server_features(
             show_users=bool(su) if isinstance(su, bool) else None,
             show_online=bool(so) if isinstance(so, bool) else None,
             force_screen_security=bool(fs) if isinstance(fs, bool) else None,
+            force_prevent_screenshot=bool(fss) if isinstance(fss, bool) else None,
+            force_prevent_screen_recording=bool(fsr) if isinstance(fsr, bool) else None,
         )
 
     if action == "dissolve_group":
@@ -730,6 +746,20 @@ def handle_admin_json_request(req: dict) -> dict:
         size = backup_database(out_file)
         try:
             os.chmod(out_file, 0o640)
+        except OSError:
+            pass
+        # 仅保留最近 5 份临时备份，避免反复备份占满磁盘
+        try:
+            existing = sorted(
+                backup_dir.glob("chat_backup_*.db"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old_bak in existing[5:]:
+                try:
+                    old_bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
         except OSError:
             pass
         return {"remote_path": out_file.as_posix(), "size": int(size)}
@@ -773,6 +803,11 @@ def main() -> None:
     p_reset.add_argument("username", help="用户名")
     p_reset.add_argument("--password", default=None, help="新密码（不提供则交互输入）")
     p_reset.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="从标准输入读取新密码（避免密码暴露在进程命令行参数中）",
+    )
+    p_reset.add_argument(
         "--keep-sessions",
         action="store_true",
         help="保留该用户现有登录令牌（默认重置密码时吊销所有旧会话并踢下线）",
@@ -813,7 +848,21 @@ def main() -> None:
         type=_parse_toggle,
         default=None,
         metavar="on|off",
-        help="是否强制客户端开启禁止截屏与录屏（on 或 off，开启后用户不可手动关闭，除非更换服务器）",
+        help="（兼容项）同时开启或关闭强制禁止截屏与录屏",
+    )
+    p_cfg.add_argument(
+        "--force-prevent-screenshot",
+        type=_parse_toggle,
+        default=None,
+        metavar="on|off",
+        help="是否强制客户端开启禁止截屏（on 或 off，开启后用户不可手动关闭，除非更换服务器）",
+    )
+    p_cfg.add_argument(
+        "--force-prevent-screen-recording",
+        type=_parse_toggle,
+        default=None,
+        metavar="on|off",
+        help="是否强制客户端开启禁止录屏（on 或 off，开启后用户不可手动关闭，除非更换服务器）",
     )
 
     subparsers.add_parser("list_groups", help="列出所有群组及成员")
@@ -851,9 +900,10 @@ def main() -> None:
     elif args.command == "list_users":
         list_users()
     elif args.command == "reset_password":
+        pwd = sys.stdin.readline().rstrip("\r\n") if args.password_stdin else args.password
         reset_user_password(
             args.username,
-            args.password,
+            pwd,
             revoke_sessions=not args.keep_sessions,
         )
     elif args.command == "kick_user":
@@ -861,7 +911,13 @@ def main() -> None:
     elif args.command == "delete_user":
         delete_user(args.username, assume_yes=args.yes)
     elif args.command == "config":
-        manage_config(args.show_users, args.show_online, args.force_screen_security)
+        manage_config(
+            args.show_users,
+            args.show_online,
+            args.force_screen_security,
+            args.force_prevent_screenshot,
+            args.force_prevent_screen_recording,
+        )
     elif args.command == "list_groups":
         list_groups()
     elif args.command == "dissolve_group":

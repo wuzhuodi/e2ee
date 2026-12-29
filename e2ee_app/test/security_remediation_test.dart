@@ -4,6 +4,8 @@ import 'package:e2ee_app/api.dart';
 import 'package:e2ee_app/client/lru_attachment_cache.dart';
 import 'package:e2ee_app/screen_security.dart';
 import 'package:e2ee_app/stores.dart';
+import 'package:e2ee_app/vault.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:libsignal/libsignal.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -17,11 +19,21 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('io.github.wuzhuodi.e2ee/screen_security'),
+      (call) async => true,
+    );
     SignalStoreKeyRing.setStrictV2Only(false);
     SignalStoreKeyRing.clearKey();
   });
 
   tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('io.github.wuzhuodi.e2ee/screen_security'),
+      null,
+    );
     SignalStoreKeyRing.setStrictV2Only(false);
     SignalStoreKeyRing.clearKey();
   });
@@ -40,6 +52,9 @@ void main() {
     expect(() => Api.validateServerBaseUrl('https://chat.example.com'), returnsNormally);
     expect(() => Api.validateServerBaseUrl('http://127.0.0.1:8000'), returnsNormally);
     expect(() => Api.validateServerBaseUrl('http://192.168.3.2:8000'), returnsNormally);
+    expect(() => Api.validateServerBaseUrl('http://[fd00::1]:8000'), returnsNormally);
+    expect(() => Api.validateServerBaseUrl('http://[fe80::1]:8000'), returnsNormally);
+    expect(() => Api.validateServerBaseUrl('http://[::ffff:192.168.1.5]:8000'), returnsNormally);
     expect(() => Api.validateServerBaseUrl('http://chat.example.com'), throwsFormatException);
     expect(() => Api.validateServerBaseUrl('ftp://chat.example.com'), throwsFormatException);
   });
@@ -72,6 +87,21 @@ void main() {
       () => SignalStoreKeyRing.decryptValue('raw-plaintext', storageKey: 'k'),
       throwsFormatException,
     );
+    expect(
+      () => SignalStoreKeyRing.decryptValue('enc2:AAAA', storageKey: 'k'),
+      throwsFormatException,
+    );
+  });
+
+  test('KdfParams.fromJson clamps out-of-range DoS parameters', () {
+    final clamped = KdfParams.fromJson({
+      'memory_kib': 999999999,
+      'iterations': 999,
+      'parallelism': 0,
+    });
+    expect(clamped.memoryKib, 262144);
+    expect(clamped.iterations, 16);
+    expect(clamped.parallelism, 1);
   });
 
   test('ScreenSecurity defaults to both enabled and enforces server forced policy until server changes', () async {
@@ -118,5 +148,39 @@ void main() {
     expect(afterSwitch.serverForced, isFalse);
     expect(afterSwitch.preventScreenshot, isFalse);
     expect(afterSwitch.preventScreenRecording, isTrue);
+
+    // 独立强制开关：仅强制禁止截屏时，禁止录屏仍可由用户关闭，禁止截屏不可关闭
+    await ScreenSecurity.applyServerPolicy(
+      serverBase: 'https://server-c.example.com',
+      forceScreenshot: true,
+      forceScreenRecording: false,
+    );
+    final split1 = await ScreenSecurity.readPreferences();
+    expect(split1.serverForcedScreenshot, isTrue);
+    expect(split1.serverForcedScreenRecording, isFalse);
+    expect(split1.preventScreenshot, isTrue);
+    expect(split1.preventScreenRecording, isTrue);
+
+    final okDisableSr = await ScreenSecurity.update(preventScreenRecording: false);
+    expect(okDisableSr, isTrue);
+    final afterSrOff = await ScreenSecurity.readPreferences();
+    expect(afterSrOff.preventScreenRecording, isFalse);
+    expect(afterSrOff.preventScreenshot, isTrue);
+
+    final rejectDisableSs = await ScreenSecurity.update(preventScreenshot: false);
+    expect(rejectDisableSs, isFalse);
+    expect((await ScreenSecurity.readPreferences()).preventScreenshot, isTrue);
+
+    // 仅强制禁止录屏时，禁止录屏被锁定为 true，禁止截屏恢复用户偏好 false
+    await ScreenSecurity.applyServerPolicy(
+      serverBase: 'https://server-c.example.com',
+      forceScreenshot: false,
+      forceScreenRecording: true,
+    );
+    final split2 = await ScreenSecurity.readPreferences();
+    expect(split2.serverForcedScreenshot, isFalse);
+    expect(split2.serverForcedScreenRecording, isTrue);
+    expect(split2.preventScreenshot, isFalse);
+    expect(split2.preventScreenRecording, isTrue);
   });
 }

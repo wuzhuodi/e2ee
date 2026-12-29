@@ -7,6 +7,13 @@ import UserNotifications
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let biometricService = "com.example.e2ee_app.biometric_key"
+  private var screenSecurityChannel: FlutterMethodChannel?
+
+  func notifyScreenRecordingChanged(_ active: Bool) {
+    DispatchQueue.main.async { [weak self] in
+      self?.screenSecurityChannel?.invokeMethod("onScreenRecordingChanged", arguments: active)
+    }
+  }
 
   override func application(
     _ application: UIApplication,
@@ -32,6 +39,7 @@ import UserNotifications
         name: "io.github.wuzhuodi.e2ee/screen_security",
         binaryMessenger: registrar.messenger()
       )
+      self.screenSecurityChannel = screenChannel
       screenChannel.setMethodCallHandler { call, result in
         guard call.method == "applyScreenSecurity" else {
           result(FlutterMethodNotImplemented)
@@ -64,13 +72,16 @@ import UserNotifications
       guard let args = call.arguments as? [String: Any],
             let alias = args["alias"] as? String, !alias.isEmpty,
             let plaintextB64 = args["plaintext"] as? String,
-            let secretData = Data(base64Encoded: plaintextB64) else {
+            var secretData = Data(base64Encoded: plaintextB64) else {
         result(FlutterError(code: "INVALID_ARGS", message: "参数缺失或格式错误", details: nil))
         return
       }
       let reason = (args["reason"] as? String) ?? "验证面容/触控 ID 以启用生物解锁"
       let ctx = LAContext()
       ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { [weak self] ok, evalError in
+        defer {
+          secretData.resetBytes(in: 0..<secretData.count)
+        }
         guard let self = self else { return }
         if !ok {
           DispatchQueue.main.async {

@@ -165,20 +165,33 @@ class ServerFeaturesState {
   const ServerFeaturesState({
     required this.showUsers,
     required this.showOnline,
-    this.forceScreenSecurity = false,
+    this.forcePreventScreenshot = false,
+    this.forcePreventScreenRecording = false,
   });
 
   factory ServerFeaturesState.fromJson(Map<String, dynamic> j) {
+    final legacy = j['force_screen_security'] == true;
+    final forceSs = j.containsKey('force_prevent_screenshot')
+        ? j['force_prevent_screenshot'] == true
+        : legacy;
+    final forceSr = j.containsKey('force_prevent_screen_recording')
+        ? j['force_prevent_screen_recording'] == true
+        : legacy;
     return ServerFeaturesState(
       showUsers: j['show_users'] != false,
       showOnline: j['show_online'] != false,
-      forceScreenSecurity: j['force_screen_security'] == true,
+      forcePreventScreenshot: forceSs,
+      forcePreventScreenRecording: forceSr,
     );
   }
 
   final bool showUsers;
   final bool showOnline;
-  final bool forceScreenSecurity;
+  final bool forcePreventScreenshot;
+  final bool forcePreventScreenRecording;
+
+  bool get forceScreenSecurity =>
+      forcePreventScreenshot && forcePreventScreenRecording;
 }
 
 class AdminUserItem {

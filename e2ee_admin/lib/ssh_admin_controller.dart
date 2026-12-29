@@ -457,6 +457,8 @@ class SshAdminController extends ChangeNotifier {
     bool? showUsers,
     bool? showOnline,
     bool? forceScreenSecurity,
+    bool? forcePreventScreenshot,
+    bool? forcePreventScreenRecording,
   }) async {
     await _runMutation(() async {
       final data = await _invokeAgent(
@@ -465,6 +467,8 @@ class SshAdminController extends ChangeNotifier {
           'show_users': ?showUsers,
           'show_online': ?showOnline,
           'force_screen_security': ?forceScreenSecurity,
+          'force_prevent_screenshot': ?forcePreventScreenshot,
+          'force_prevent_screen_recording': ?forcePreventScreenRecording,
         },
       );
       _snapshot = DashboardSnapshot.fromJson(data);
