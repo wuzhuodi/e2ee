@@ -373,10 +373,8 @@ class MainActivity : FlutterFragmentActivity() {
         try {
             prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
         } catch (e: Exception) {
-            plaintext.fill(0)
-            deleteKeystoreAlias(alias)
             if (replied.compareAndSet(false, true)) {
-                result.error("KEY_ERROR", "启动生物识别验证失败，请稍后重试", e.message)
+                result.error("AUTH_FAILED", "启动生物识别验证失败，请稍后重试", e.message)
             }
         }
     }
