@@ -1,10 +1,13 @@
 """数据库连接、表结构迁移、多一次性预钥池与管理事务操作（SQLite 单文件）。"""
 import base64
 import json
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+_SAFE_SQLITE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -153,6 +156,9 @@ def get_conn() -> sqlite3.Connection:
 
 SETTING_SHOW_USERS = "show_users"
 SETTING_SHOW_ONLINE = "show_online"
+SETTING_FORCE_SCREEN_SECURITY = "force_screen_security"
+SETTING_FORCE_PREVENT_SCREENSHOT = "force_prevent_screenshot"
+SETTING_FORCE_PREVENT_SCREEN_RECORDING = "force_prevent_screen_recording"
 
 
 def _pending_has_single_col_msg_id_unique(conn: sqlite3.Connection) -> bool:
@@ -161,7 +167,9 @@ def _pending_has_single_col_msg_id_unique(conn: sqlite3.Connection) -> bool:
     for idx in idx_rows:
         if not idx["unique"]:
             continue
-        idx_name = idx["name"]
+        idx_name = str(idx["name"] or "")
+        if not _SAFE_SQLITE_IDENT_RE.match(idx_name):
+            continue
         cols = [
             r["name"]
             for r in conn.execute(f"PRAGMA index_info('{idx_name}')").fetchall()
@@ -255,7 +263,31 @@ def init_db() -> None:
                 "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT ''"
             )
 
-        # 3. 初始化两项独立的服务器管理员功能开关（默认开启，已存在则保留管理员设定）
+        # 2.6 兼容旧库：补全 attachments.target_user_id / target_group_id 精确作用域列
+        att_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(attachments)").fetchall()
+        }
+        if "target_user_id" not in att_cols:
+            conn.execute("ALTER TABLE attachments ADD COLUMN target_user_id INTEGER")
+        if "target_group_id" not in att_cols:
+            conn.execute("ALTER TABLE attachments ADD COLUMN target_group_id TEXT")
+
+        # 2.7 兼容旧库：补全 users 单用户独立强制防截屏 / 防录屏列
+        user_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "force_prevent_screenshot" not in user_cols:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN force_prevent_screenshot INTEGER NOT NULL DEFAULT 0"
+            )
+        if "force_prevent_screen_recording" not in user_cols:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN force_prevent_screen_recording INTEGER NOT NULL DEFAULT 0"
+            )
+
+        # 3. 初始化服务器管理员独立功能开关（含旧键 force_screen_security 平滑迁移到独立两项）
         conn.execute(
             "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
             (SETTING_SHOW_USERS,),
@@ -263,6 +295,25 @@ def init_db() -> None:
         conn.execute(
             "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
             (SETTING_SHOW_ONLINE,),
+        )
+        legacy_force_row = conn.execute(
+            "SELECT value FROM server_settings WHERE key = ?",
+            (SETTING_FORCE_SCREEN_SECURITY,),
+        ).fetchone()
+        legacy_force_val = (
+            "1" if (legacy_force_row is not None and legacy_force_row["value"] == "1") else "0"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, ?)",
+            (SETTING_FORCE_PREVENT_SCREENSHOT, legacy_force_val),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, ?)",
+            (SETTING_FORCE_PREVENT_SCREEN_RECORDING, legacy_force_val),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, ?)",
+            (SETTING_FORCE_SCREEN_SECURITY, legacy_force_val),
         )
 
 
@@ -552,48 +603,205 @@ def get_user_attachment_usage_bytes(user_id: int) -> int:
 
 def _read_features_from_conn(conn: sqlite3.Connection) -> dict[str, bool]:
     rows = conn.execute(
-        "SELECT key, value FROM server_settings WHERE key IN (?, ?)",
-        (SETTING_SHOW_USERS, SETTING_SHOW_ONLINE),
+        "SELECT key, value FROM server_settings WHERE key IN (?, ?, ?, ?, ?)",
+        (
+            SETTING_SHOW_USERS,
+            SETTING_SHOW_ONLINE,
+            SETTING_FORCE_SCREEN_SECURITY,
+            SETTING_FORCE_PREVENT_SCREENSHOT,
+            SETTING_FORCE_PREVENT_SCREEN_RECORDING,
+        ),
     ).fetchall()
     mapping = {r["key"]: r["value"] for r in rows}
+    legacy_force = mapping.get(SETTING_FORCE_SCREEN_SECURITY, "0") == "1"
+    force_ss = (
+        mapping[SETTING_FORCE_PREVENT_SCREENSHOT] == "1"
+        if SETTING_FORCE_PREVENT_SCREENSHOT in mapping
+        else legacy_force
+    )
+    force_sr = (
+        mapping[SETTING_FORCE_PREVENT_SCREEN_RECORDING] == "1"
+        if SETTING_FORCE_PREVENT_SCREEN_RECORDING in mapping
+        else legacy_force
+    )
     return {
         "show_users": mapping.get(SETTING_SHOW_USERS, "1") == "1",
         "show_online": mapping.get(SETTING_SHOW_ONLINE, "1") == "1",
+        "force_prevent_screenshot": force_ss,
+        "force_prevent_screen_recording": force_sr,
+        "force_screen_security": force_ss and force_sr,
     }
 
 
 def get_server_features(conn: sqlite3.Connection | None = None) -> dict[str, bool]:
-    """读取管理员配置的两项独立功能开关：show_users 与 show_online。"""
+    """读取管理员配置的全局独立功能开关。"""
     if conn is not None:
         return _read_features_from_conn(conn)
     with get_conn() as c:
         return _read_features_from_conn(c)
 
 
+def get_effective_server_features_for_user(
+    user_id: int,
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, bool]:
+    """计算指定用户的最终生效功能开关（全局强制开关与单用户强制开关按逻辑或叠加）。"""
+    def _query(c: sqlite3.Connection) -> dict[str, bool]:
+        base = _read_features_from_conn(c)
+        row = c.execute(
+            "SELECT force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        user_ss = bool(row["force_prevent_screenshot"]) if row is not None else False
+        user_sr = bool(row["force_prevent_screen_recording"]) if row is not None else False
+        eff_ss = base["force_prevent_screenshot"] or user_ss
+        eff_sr = base["force_prevent_screen_recording"] or user_sr
+        return {
+            "show_users": base["show_users"],
+            "show_online": base["show_online"],
+            "force_prevent_screenshot": eff_ss,
+            "force_prevent_screen_recording": eff_sr,
+            "force_screen_security": eff_ss and eff_sr,
+        }
+
+    if conn is not None:
+        return _query(conn)
+    with get_conn() as c:
+        return _query(c)
+
+
+def get_users_screen_security_map(
+    user_ids: list[int],
+    conn: sqlite3.Connection | None = None,
+) -> dict[int, tuple[bool, bool]]:
+    """批量查询一组用户的单用户强制防截屏/防录屏标志。"""
+    if not user_ids:
+        return {}
+
+    def _query(c: sqlite3.Connection) -> dict[int, tuple[bool, bool]]:
+        placeholders = ",".join("?" for _ in user_ids)
+        rows = c.execute(
+            f"SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE id IN ({placeholders})",
+            tuple(user_ids),
+        ).fetchall()
+        return {
+            int(r["id"]): (
+                bool(r["force_prevent_screenshot"]),
+                bool(r["force_prevent_screen_recording"]),
+            )
+            for r in rows
+        }
+
+    if conn is not None:
+        return _query(conn)
+    with get_conn() as c:
+        return _query(c)
+
+
+def set_user_screen_security(
+    username: str,
+    *,
+    force_prevent_screenshot: bool | None = None,
+    force_prevent_screen_recording: bool | None = None,
+) -> dict:
+    """设置单个用户的独立强制禁止截屏/录屏策略，并入队即时推送事件。"""
+    target = username.strip()
+    if not target:
+        raise ValueError("用户名不能为空")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE username = ?",
+            (target,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"用户 {target} 不存在")
+        uid = int(row["id"])
+        next_ss = (
+            bool(force_prevent_screenshot)
+            if force_prevent_screenshot is not None
+            else bool(row["force_prevent_screenshot"])
+        )
+        next_sr = (
+            bool(force_prevent_screen_recording)
+            if force_prevent_screen_recording is not None
+            else bool(row["force_prevent_screen_recording"])
+        )
+        conn.execute(
+            """
+            UPDATE users
+            SET force_prevent_screenshot = ?, force_prevent_screen_recording = ?
+            WHERE id = ?
+            """,
+            (1 if next_ss else 0, 1 if next_sr else 0, uid),
+        )
+        enqueue_admin_event(
+            "user_config_updated",
+            {"user_id": uid, "username": target},
+            conn=conn,
+        )
+        effective = get_effective_server_features_for_user(uid, conn=conn)
+    return {
+        "user_id": uid,
+        "username": target,
+        "force_prevent_screenshot": next_ss,
+        "force_prevent_screen_recording": next_sr,
+        "effective": effective,
+    }
+
+
 def set_server_features(
     *,
     show_users: bool | None = None,
     show_online: bool | None = None,
+    force_prevent_screenshot: bool | None = None,
+    force_prevent_screen_recording: bool | None = None,
+    force_screen_security: bool | None = None,
 ) -> dict[str, bool]:
-    """独立更新服务器内人员显示开关与在线状态显示开关（未传入的项保持原值不变）。"""
+    """独立更新服务器功能开关（未传入的项保持原值不变；force_screen_security 作为兼容快捷项同时设置两项）。"""
+    if force_screen_security is not None:
+        if force_prevent_screenshot is None:
+            force_prevent_screenshot = force_screen_security
+        if force_prevent_screen_recording is None:
+            force_prevent_screen_recording = force_screen_security
+
     with get_conn() as conn:
+        updates: list[tuple[str, str]] = []
         if show_users is not None:
-            conn.execute(
-                """
-                INSERT INTO server_settings (key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                """,
-                (SETTING_SHOW_USERS, "1" if show_users else "0"),
-            )
+            updates.append((SETTING_SHOW_USERS, "1" if show_users else "0"))
         if show_online is not None:
+            updates.append((SETTING_SHOW_ONLINE, "1" if show_online else "0"))
+        if force_prevent_screenshot is not None:
+            updates.append(
+                (SETTING_FORCE_PREVENT_SCREENSHOT, "1" if force_prevent_screenshot else "0")
+            )
+        if force_prevent_screen_recording is not None:
+            updates.append(
+                (
+                    SETTING_FORCE_PREVENT_SCREEN_RECORDING,
+                    "1" if force_prevent_screen_recording else "0",
+                )
+            )
+        for k, v in updates:
             conn.execute(
                 """
                 INSERT INTO server_settings (key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
-                (SETTING_SHOW_ONLINE, "1" if show_online else "0"),
+                (k, v),
             )
-        return _read_features_from_conn(conn)
+        res = _read_features_from_conn(conn)
+        # 同步兼容聚合键
+        conn.execute(
+            """
+            INSERT INTO server_settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (
+                SETTING_FORCE_SCREEN_SECURITY,
+                "1" if res["force_screen_security"] else "0",
+            ),
+        )
+        return res
 
 
 def cleanup_pending_messages() -> int:
@@ -965,10 +1173,16 @@ def get_known_contact_ids(
 
 
 def can_user_access_attachment(user_id: int, attachment_id: str) -> tuple[bool, bool]:
-    """检查附件是否存在以及 user_id 是否有权下载。返回 (exists, allowed)。"""
+    """检查附件是否存在以及 user_id 是否有权下载。返回 (exists, allowed)。
+    若附件上传时绑定了精确作用域（target_user_id / target_group_id），仅允许对应接收方或群成员访问；
+    否则兼容旧客户端，回退校验通信关系或同群关系。
+    """
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT uploader_id FROM attachments WHERE id = ?",
+            """
+            SELECT uploader_id, target_user_id, target_group_id
+            FROM attachments WHERE id = ?
+            """,
             (attachment_id,),
         ).fetchone()
         if row is None:
@@ -976,6 +1190,17 @@ def can_user_access_attachment(user_id: int, attachment_id: str) -> tuple[bool, 
         uploader_id = int(row["uploader_id"])
         if uploader_id == user_id:
             return True, True
+        target_uid = row["target_user_id"]
+        target_gid = row["target_group_id"]
+        if target_uid is not None:
+            return True, (int(target_uid) == user_id)
+        if target_gid:
+            in_grp = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (target_gid, user_id),
+            ).fetchone()
+            return True, (in_grp is not None)
+
         a, b = (user_id, uploader_id) if user_id < uploader_id else (uploader_id, user_id)
         has_contact = conn.execute(
             "SELECT 1 FROM user_contacts WHERE user_a = ? AND user_b = ?",
@@ -994,6 +1219,16 @@ def can_user_access_attachment(user_id: int, attachment_id: str) -> tuple[bool, 
             (user_id, uploader_id),
         ).fetchone()
         return True, (shared_group is not None)
+
+
+def touch_session_last_seen(token_hash: str) -> None:
+    """更新会话最后活跃时间。"""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?",
+            (now_iso, token_hash),
+        )
 
 
 def list_user_sessions(user_id: int, current_token_hash: str) -> list[dict]:
@@ -1021,14 +1256,18 @@ def list_user_sessions(user_id: int, current_token_hash: str) -> list[dict]:
     ]
 
 
-def revoke_user_session(user_id: int, session_id: str) -> bool:
-    """吊销属于 user_id 的单个会话，返回是否成功删除。"""
+def revoke_user_session(user_id: int, session_id: str) -> str | None:
+    """吊销属于 user_id 的单个会话，成功返回被吊销会话的 token_hash，不存在返回 None。"""
     with get_conn() as conn:
-        cur = conn.execute(
+        row = conn.execute(
             """
-            DELETE FROM sessions
+            SELECT token_hash FROM sessions
             WHERE user_id = ? AND (session_id = ? OR substr(token_hash, 1, 16) = ?)
             """,
             (user_id, session_id, session_id),
-        )
-        return cur.rowcount > 0
+        ).fetchone()
+        if row is None:
+            return None
+        token_hash = str(row["token_hash"])
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+        return token_hash

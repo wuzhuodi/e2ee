@@ -399,10 +399,10 @@ class CryptoSession {
     final kyberCreatedAt = existing?['kyber_prekey_created_at'] as int? ?? 0;
     final needsRotation =
         existing == null ||
-        (signedCreatedAt > 0 &&
-            (nowMs - signedCreatedAt) >= preKeyRotationInterval.inMilliseconds) ||
-        (kyberCreatedAt > 0 &&
-            (nowMs - kyberCreatedAt) >= preKeyRotationInterval.inMilliseconds);
+        signedCreatedAt <= 0 ||
+        (nowMs - signedCreatedAt) >= preKeyRotationInterval.inMilliseconds ||
+        kyberCreatedAt <= 0 ||
+        (nowMs - kyberCreatedAt) >= preKeyRotationInterval.inMilliseconds;
 
     final ecNeeded = serverEcCount < lowEcOpkThreshold
         ? (defaultEcOpkBatchSize - serverEcCount).clamp(1, defaultEcOpkBatchSize)

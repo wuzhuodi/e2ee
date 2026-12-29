@@ -30,8 +30,11 @@ Future<void> main(List<String> args) async {
   await api.uploadKeys(bundle);
   stdout.writeln('[$username] 公钥包已上传');
 
-  // 连接 WebSocket
-  final ws = await WebSocket.connect('$wsBase/ws?token=${api.token}');
+  // 连接 WebSocket（通过 Authorization 头鉴权）
+  final ws = await WebSocket.connect(
+    '$wsBase/ws',
+    headers: {'Authorization': 'Bearer ${api.token}'},
+  );
   stdout.writeln('[$username] WebSocket 已连接');
   stdout.writeln('输入 "@<用户名> <消息>" 发送，例如 "@bob 你好"；输入 quit 退出');
 

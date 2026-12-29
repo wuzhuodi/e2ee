@@ -33,6 +33,8 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _closeToTray = true;
   bool _preventScreenshot = true;
   bool _preventScreenRecording = true;
+  bool _serverForcedScreenshot = false;
+  bool _serverForcedScreenRecording = false;
   bool _autoCheckUpdate = false;
   bool _checkingUpdate = false;
   String _updateStatusSubtitle = '仅检查 GitHub 最新正式版（Latest），排除草稿版本';
@@ -56,8 +58,10 @@ class _SettingsPageState extends State<SettingsPage> {
       ScreenSecurity.readPreferences().then((p) {
         if (mounted) {
           setState(() {
-            _preventScreenshot = p.preventScreenshot;
-            _preventScreenRecording = p.preventScreenRecording;
+            _preventScreenshot = p.userPreventScreenshot;
+            _preventScreenRecording = p.userPreventScreenRecording;
+            _serverForcedScreenshot = p.serverForcedScreenshot;
+            _serverForcedScreenRecording = p.serverForcedScreenRecording;
           });
         }
       });
@@ -65,8 +69,19 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _togglePreventScreenshot(bool enabled) async {
+    if (!enabled &&
+        (_serverForcedScreenshot ||
+            widget.client.isServerForcePreventScreenshot)) {
+      _snack('当前服务器管理员已强制开启禁止截屏，无法手动关闭');
+      return;
+    }
     final ok = await ScreenSecurity.update(preventScreenshot: enabled);
     if (!mounted) return;
+    if (!ok && !enabled && ScreenSecurity.isServerForcedScreenshot) {
+      setState(() => _serverForcedScreenshot = true);
+      _snack('当前服务器管理员已强制开启禁止截屏，无法手动关闭');
+      return;
+    }
     setState(() => _preventScreenshot = enabled);
     if (!ok) {
       _snack('当前系统未能应用屏幕保护策略，请检查系统权限或版本');
@@ -76,8 +91,19 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _togglePreventScreenRecording(bool enabled) async {
+    if (!enabled &&
+        (_serverForcedScreenRecording ||
+            widget.client.isServerForcePreventScreenRecording)) {
+      _snack('当前服务器管理员已强制开启禁止录屏，无法手动关闭');
+      return;
+    }
     final ok = await ScreenSecurity.update(preventScreenRecording: enabled);
     if (!mounted) return;
+    if (!ok && !enabled && ScreenSecurity.isServerForcedScreenRecording) {
+      setState(() => _serverForcedScreenRecording = true);
+      _snack('当前服务器管理员已强制开启禁止录屏，无法手动关闭');
+      return;
+    }
     setState(() => _preventScreenRecording = enabled);
     if (!ok) {
       _snack('当前系统未能应用录屏保护策略，请检查系统权限或版本');
@@ -945,8 +971,10 @@ class _SettingsPageState extends State<SettingsPage> {
         subtitle: Text(
           !client.serverConfigLoaded
               ? (connected ? '正在同步服务器功能开关…' : '连接服务器后自动同步')
-              : '服务器成员列表：${client.canShowServerUsers ? "已开启" : "已关闭"} · '
-                  '在线状态显示：${client.canShowOnlineStatus ? "已开启" : "已关闭"}（由服务器管理员独立设置）',
+              : '成员列表：${client.canShowServerUsers ? "已开启" : "已关闭"} · '
+                  '在线状态：${client.canShowOnlineStatus ? "已开启" : "已关闭"} · '
+                  '强制防截屏：${client.isServerForcePreventScreenshot ? "已强制" : "未强制"} · '
+                  '强制防录屏：${client.isServerForcePreventScreenRecording ? "已强制" : "未强制"}（由服务器管理员设置）',
         ),
       ),
       const ListTile(
@@ -1006,27 +1034,93 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
       if (ScreenSecurity.isSupported) ...[
         _groupHeader('屏幕隐私保护'),
-        SwitchListTile(
-          secondary: const Icon(Icons.screenshot_outlined),
-          title: const Text('禁止截屏'),
-          subtitle: Text(
-            ScreenSecurity.isSystemCoupled
-                ? '阻止系统截屏与任务切换器缩略图；系统层与防录屏联动，两项均关闭时才允许捕获'
-                : '启用硬件级防截屏保护（截屏将显示为空白/黑屏）',
-          ),
-          value: _preventScreenshot,
-          onChanged: _busy ? null : _togglePreventScreenshot,
-        ),
-        SwitchListTile(
-          secondary: const Icon(Icons.videocam_off_outlined),
-          title: const Text('禁止录屏'),
-          subtitle: Text(
-            ScreenSecurity.isSystemCoupled
-                ? '阻止系统录屏与屏幕捕获（在支持的系统上同时启用实时录屏遮罩）'
-                : '检测到系统录屏或 AirPlay 投屏时自动全屏遮蔽聊天内容',
-          ),
-          value: _preventScreenRecording,
-          onChanged: _busy ? null : _togglePreventScreenRecording,
+        ListenableBuilder(
+          listenable: Listenable.merge([
+            ScreenSecurity.serverForcedScreenshotNotifier,
+            ScreenSecurity.serverForcedScreenRecordingNotifier,
+          ]),
+          builder: (ctx, _) {
+            final forcedSs = ScreenSecurity.serverForcedScreenshotNotifier.value ||
+                _serverForcedScreenshot ||
+                widget.client.isServerForcePreventScreenshot;
+            final forcedSr =
+                ScreenSecurity.serverForcedScreenRecordingNotifier.value ||
+                    _serverForcedScreenRecording ||
+                    widget.client.isServerForcePreventScreenRecording;
+            final bannerText = switch ((forcedSs, forcedSr)) {
+              (true, true) =>
+                '当前服务器管理员已强制开启禁止截屏与禁止录屏，无法手动关闭；如需恢复自主设置，请登出并更换其他服务器。',
+              (true, false) =>
+                '当前服务器管理员已强制开启禁止截屏，无法手动关闭（禁止录屏仍可自主调节）；如需解除强制锁定，请登出并更换其他服务器。',
+              (false, true) =>
+                '当前服务器管理员已强制开启禁止录屏，无法手动关闭（禁止截屏仍可自主调节）；如需解除强制锁定，请登出并更换其他服务器。',
+              (false, false) => null,
+            };
+            return Column(
+              children: [
+                if (bannerText != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: cs.errorContainer.withValues(alpha: 0.6),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.admin_panel_settings_outlined,
+                            color: cs.onErrorContainer,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              bannerText,
+                              style: TextStyle(
+                                color: cs.onErrorContainer,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                SwitchListTile(
+                  secondary: const Icon(Icons.screenshot_outlined),
+                  title: const Text('禁止截屏'),
+                  subtitle: Text(
+                    forcedSs
+                        ? '已由当前服务器管理员强制锁定开启（更换服务器前不可关闭）'
+                        : ScreenSecurity.isSystemCoupled
+                            ? '阻止系统截屏与任务切换器缩略图；系统层与防录屏联动，两项均关闭时才允许捕获'
+                            : '启用硬件级防截屏保护（截屏将显示为空白/黑屏）',
+                  ),
+                  value: forcedSs ? true : _preventScreenshot,
+                  onChanged:
+                      (_busy || forcedSs) ? null : _togglePreventScreenshot,
+                ),
+                SwitchListTile(
+                  secondary: const Icon(Icons.videocam_off_outlined),
+                  title: const Text('禁止录屏'),
+                  subtitle: Text(
+                    forcedSr
+                        ? '已由当前服务器管理员强制锁定开启（更换服务器前不可关闭）'
+                        : ScreenSecurity.isSystemCoupled
+                            ? '阻止系统录屏与屏幕捕获（在支持的系统上同时启用实时录屏遮罩）'
+                            : '检测到系统录屏或 AirPlay 投屏时自动全屏遮蔽聊天内容',
+                  ),
+                  value: forcedSr ? true : _preventScreenRecording,
+                  onChanged: (_busy || forcedSr)
+                      ? null
+                      : _togglePreventScreenRecording,
+                ),
+              ],
+            );
+          },
         ),
       ],
       _groupHeader('解锁方式'),

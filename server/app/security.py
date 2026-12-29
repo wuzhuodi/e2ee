@@ -64,6 +64,12 @@ ATTACHMENT_WINDOW_SECONDS = 600  # 单用户每 10 分钟最多上传 20 个加�
 MAX_ATTACHMENT_DOWNLOADS = 120
 ATTACHMENT_DOWNLOAD_WINDOW_SECONDS = 300  # 单用户/IP 每 5 分钟最多下载 120 次
 
+# ---- 只读身份查询与在线状态查询限流 ----
+MAX_IDENTITY_CHECKS = 120
+IDENTITY_CHECK_WINDOW_SECONDS = 300
+MAX_PRESENCE_QUERIES = 120
+PRESENCE_QUERY_WINDOW_SECONDS = 300
+
 # ---- WebSocket 未认证连接与认证失败限流 ----
 MAX_UNAUTH_WS_PER_IP = 10
 MAX_WS_AUTH_FAILS_PER_IP = 20
@@ -78,6 +84,8 @@ _attachment_downloads_user: dict[int, deque[float]] = {}
 _attachment_downloads_ip: dict[str, deque[float]] = {}
 _key_fetch_pair: dict[tuple[int, str], deque[float]] = {}
 _key_fetch_user: dict[int, deque[float]] = {}
+_identity_checks: dict[int, deque[float]] = {}
+_presence_queries: dict[int, deque[float]] = {}
 _ws_auth_fails: dict[str, deque[float]] = {}
 _ws_unauth_conns: dict[str, int] = {}
 _last_gc_time: float = 0.0
@@ -120,6 +128,8 @@ def _gc_if_needed(now: float) -> None:
     _prune_map(_attachment_downloads_ip, now, ATTACHMENT_DOWNLOAD_WINDOW_SECONDS)
     _prune_map(_key_fetch_pair, now, KEY_FETCH_WINDOW_SECONDS)
     _prune_map(_key_fetch_user, now, KEY_FETCH_WINDOW_SECONDS)
+    _prune_map(_identity_checks, now, IDENTITY_CHECK_WINDOW_SECONDS)
+    _prune_map(_presence_queries, now, PRESENCE_QUERY_WINDOW_SECONDS)
     _prune_map(_ws_auth_fails, now, WS_AUTH_WINDOW_SECONDS)
 
 
@@ -279,6 +289,32 @@ def release_unauth_ws(client_ip: str = "local") -> None:
             _ws_unauth_conns[ip_key] = cur - 1
 
 
+def check_and_record_identity_check(user_id: int) -> bool:
+    """检查并记录一次只读身份公钥查询（防止高频探测）。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _identity_checks.setdefault(user_id, deque())
+        _prune_deque(q, now, IDENTITY_CHECK_WINDOW_SECONDS)
+        if len(q) >= MAX_IDENTITY_CHECKS:
+            return False
+        q.append(now)
+        return True
+
+
+def check_and_record_presence_query(user_id: int) -> bool:
+    """检查并记录一次在线状态批量查询（防止高频探测）。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _presence_queries.setdefault(user_id, deque())
+        _prune_deque(q, now, PRESENCE_QUERY_WINDOW_SECONDS)
+        if len(q) >= MAX_PRESENCE_QUERIES:
+            return False
+        q.append(now)
+        return True
+
+
 def reset_all_rate_limits() -> None:
     """清空全部内存限流状态（供自动化测试使用）。"""
     global _last_gc_time
@@ -291,6 +327,8 @@ def reset_all_rate_limits() -> None:
         _attachment_downloads_ip.clear()
         _key_fetch_pair.clear()
         _key_fetch_user.clear()
+        _identity_checks.clear()
+        _presence_queries.clear()
         _ws_auth_fails.clear()
         _ws_unauth_conns.clear()
         _last_gc_time = 0.0

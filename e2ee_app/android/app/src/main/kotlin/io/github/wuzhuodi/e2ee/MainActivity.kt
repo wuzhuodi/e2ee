@@ -239,6 +239,7 @@ class MainActivity : FlutterFragmentActivity() {
                 init(Cipher.ENCRYPT_MODE, key)
             }
         } catch (e: Exception) {
+            plaintext.fill(0)
             deleteKeystoreAlias(alias)
             result.error("KEY_ERROR", "启用生物验证失败，请稍后重试", e.message)
             return
@@ -285,7 +286,15 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
         )
-        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (e: Exception) {
+            plaintext.fill(0)
+            deleteKeystoreAlias(alias)
+            if (replied.compareAndSet(false, true)) {
+                result.error("KEY_ERROR", "启动生物识别验证失败，请稍后重试", e.message)
+            }
+        }
     }
 
     private fun unwrapWithBiometric(
@@ -361,6 +370,12 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
         )
-        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (e: Exception) {
+            if (replied.compareAndSet(false, true)) {
+                result.error("AUTH_FAILED", "启动生物识别验证失败，请稍后重试", e.message)
+            }
+        }
     }
 }

@@ -8,8 +8,10 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .db import (
     get_conn,
+    get_effective_server_features_for_user,
     get_known_contact_ids,
     get_server_features,
+    get_users_screen_security_map,
     record_user_contact,
     set_user_online_db,
 )
@@ -20,6 +22,12 @@ logger = logging.getLogger("uvicorn")
 MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
 # 单用户离线暂存队列上限，防止异常堆积占满磁盘。
 MAX_PENDING_PER_USER = 500
+# 强制屏幕保护（全局或单用户）开启时，客户端必须声明支持此能力才允许登录/连接
+REQUIRED_SCREEN_SECURITY_CAP = "split_force_screen_security"
+WS_CLOSE_UPGRADE_REQUIRED = 4426
+UPGRADE_REQUIRED_DETAIL = (
+    "当前服务器已开启强制屏幕保护，请将 E2EE App 升级至 v1.4.0 及以上版本后再使用"
+)
 
 
 class ConnectionManager:
@@ -28,6 +36,8 @@ class ConnectionManager:
     def __init__(self) -> None:
         self.active: dict[int, WebSocket] = {}
         self.usernames: dict[int, str] = {}
+        self.token_hashes: dict[int, str] = {}
+        self.client_caps: dict[int, set[str]] = {}
         self.watched: dict[int, set[str]] = {}
 
     async def connect(
@@ -36,6 +46,8 @@ class ConnectionManager:
         ws: WebSocket,
         *,
         username: str = "",
+        token_hash: str = "",
+        client_caps: set[str] | None = None,
         already_accepted: bool = False,
     ) -> None:
         if not already_accepted:
@@ -44,6 +56,8 @@ class ConnectionManager:
         self.active[user_id] = ws
         if username:
             self.usernames[user_id] = username
+        self.token_hashes[user_id] = token_hash
+        self.client_caps[user_id] = set(client_caps or ())
         self.watched.setdefault(user_id, set())
         if old is not None and old is not ws:
             try:
@@ -56,9 +70,14 @@ class ConnectionManager:
         if self.active.get(user_id) is ws:
             self.active.pop(user_id, None)
             self.usernames.pop(user_id, None)
+            self.token_hashes.pop(user_id, None)
+            self.client_caps.pop(user_id, None)
             self.watched.pop(user_id, None)
             return True
         return False
+
+    def supports_screen_security_policy(self, user_id: int) -> bool:
+        return REQUIRED_SCREEN_SECURITY_CAP in self.client_caps.get(user_id, set())
 
     def get(self, user_id: int) -> WebSocket | None:
         return self.active.get(user_id)
@@ -134,19 +153,62 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
-    """向全部在线客户端广播最新的服务器管理员功能开关。"""
-    payload = json.dumps(
-        {
-            "type": "server_config",
-            "show_users": bool(features.get("show_users")),
-            "show_online": bool(features.get("show_online")),
-        }
-    )
-    for uid in list(manager.active.keys()):
+    """向全部在线客户端广播最新的服务器功能开关（叠加每个用户各自的独立强制策略）；
+    若客户端不支持强制屏幕保护策略而当前策略已开启，立即断开连接要求升级。"""
+    active_uids = list(manager.active.keys())
+    if not active_uids:
+        return
+    user_flags = await asyncio.to_thread(get_users_screen_security_map, active_uids)
+    global_ss = bool(features.get("force_prevent_screenshot"))
+    global_sr = bool(features.get("force_prevent_screen_recording"))
+    show_users = bool(features.get("show_users"))
+    show_online = bool(features.get("show_online"))
+    for uid in active_uids:
         ws = manager.get(uid)
         if ws is None:
             continue
+        u_ss, u_sr = user_flags.get(uid, (False, False))
+        eff_ss = global_ss or u_ss
+        eff_sr = global_sr or u_sr
+        if (eff_ss or eff_sr) and not manager.supports_screen_security_policy(uid):
+            await kick_upgrade_required(uid)
+            continue
+        payload = json.dumps(
+            {
+                "type": "server_config",
+                "show_users": show_users,
+                "show_online": show_online,
+                "force_prevent_screenshot": eff_ss,
+                "force_prevent_screen_recording": eff_sr,
+                "force_screen_security": eff_ss and eff_sr,
+            }
+        )
         await _safe_send(ws, payload)
+
+
+async def push_user_server_config(user_id: int) -> None:
+    """当单个用户的独立屏幕保护策略变更时，立即向其在线连接推送最新生效配置；
+    若旧版客户端不支持强制屏幕保护，立即以 4426 断开并要求升级。"""
+    ws = manager.get(user_id)
+    if ws is None:
+        return
+    eff = await asyncio.to_thread(get_effective_server_features_for_user, user_id)
+    if (
+        eff["force_prevent_screenshot"] or eff["force_prevent_screen_recording"]
+    ) and not manager.supports_screen_security_policy(user_id):
+        await kick_upgrade_required(user_id)
+        return
+    payload = json.dumps(
+        {
+            "type": "server_config",
+            "show_users": eff["show_users"],
+            "show_online": eff["show_online"],
+            "force_prevent_screenshot": eff["force_prevent_screenshot"],
+            "force_prevent_screen_recording": eff["force_prevent_screen_recording"],
+            "force_screen_security": eff["force_screen_security"],
+        }
+    )
+    await _safe_send(ws, payload)
 
 
 async def broadcast_users_updated() -> None:
@@ -218,11 +280,55 @@ async def kick_live_user(user_id: int, username: str = "") -> None:
             pass
 
 
+async def kick_upgrade_required(user_id: int, username: str = "") -> None:
+    """当强制屏幕保护策略开启而在线客户端版本过低时，发送升级提示并以 4426 关闭连接。"""
+    ws = manager.get(user_id)
+    uname = username or manager.usernames.get(user_id, "")
+    if ws is None:
+        return
+    went_offline = manager.disconnect(user_id, ws)
+    if went_offline:
+        try:
+            await asyncio.to_thread(set_user_online_db, user_id, False)
+        except Exception:
+            pass
+    try:
+        await ws.send_text(
+            json.dumps(
+                {
+                    "type": "error",
+                    "code": "upgrade_required",
+                    "detail": UPGRADE_REQUIRED_DETAIL,
+                }
+            )
+        )
+    except Exception:
+        pass
+    try:
+        await ws.close(code=WS_CLOSE_UPGRADE_REQUIRED)
+    except Exception:
+        pass
+    if went_offline:
+        try:
+            await broadcast_presence(user_id, uname, False)
+        except Exception:
+            pass
+
+
+async def kick_live_session(user_id: int, token_hash: str) -> None:
+    """仅当该用户当前活跃 WS 使用的正是被吊销的 token_hash 时才断开该连接。"""
+    if not token_hash or manager.token_hashes.get(user_id) != token_hash:
+        return
+    await kick_live_user(user_id)
+
+
 async def handle_ws(
     ws: WebSocket,
     user_id: int,
     username: str,
     *,
+    token_hash: str = "",
+    client_caps: set[str] | None = None,
     already_accepted: bool = False,
 ) -> None:
     """单个 WebSocket 连接的生命周期。"""
@@ -230,6 +336,8 @@ async def handle_ws(
         user_id,
         ws,
         username=username,
+        token_hash=token_hash,
+        client_caps=client_caps,
         already_accepted=already_accepted,
     )
     try:
@@ -237,16 +345,24 @@ async def handle_ws(
     except Exception:
         pass
     try:
-        features = await asyncio.to_thread(get_server_features)
+        features = await asyncio.to_thread(
+            get_effective_server_features_for_user, user_id
+        )
         if already_accepted:
-            await ws.send_text(
+            await _safe_send(
+                ws,
                 json.dumps(
                     {
                         "type": "auth_ok",
                         "show_users": features["show_users"],
                         "show_online": features["show_online"],
+                        "force_prevent_screenshot": features["force_prevent_screenshot"],
+                        "force_prevent_screen_recording": features[
+                            "force_prevent_screen_recording"
+                        ],
+                        "force_screen_security": features["force_screen_security"],
                     }
-                )
+                ),
             )
         await broadcast_presence(user_id, username, True)
         # 上线先推送离线密文
@@ -254,7 +370,7 @@ async def handle_ws(
         while True:
             raw = await ws.receive_text()
             if len(raw.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
-                await ws.send_text(json.dumps({"type": "error", "detail": "消息过大"}))
+                await _safe_send(ws, json.dumps({"type": "error", "detail": "消息过大"}))
                 continue
             try:
                 data = json.loads(raw)
@@ -288,7 +404,7 @@ async def _handle_client_message(
 ) -> None:
     msg_type = data.get("type")
     if msg_type == "ping":
-        await ws.send_text(json.dumps({"type": "pong"}))
+        await _safe_send(ws, json.dumps({"type": "pong"}))
     elif msg_type == "message":
         await _handle_send(ws, user_id, username, data)
     elif msg_type == "ack":
@@ -415,32 +531,34 @@ async def _handle_send(
     )
 
     if status == "no_target" or to_user_id is None:
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "目标用户不可达或不存在"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "目标用户不可达或不存在"}),
         )
         return
     if status == "duplicate_conflict":
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "消息 ID 冲突，请重试"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "消息 ID 冲突，请重试"}),
         )
         return
     if status == "sender_not_in_group":
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "你已不在该群聊中"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "你已不在该群聊中"}),
         )
         return
     if status == "target_left_group":
-        await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
-        try:
-            await sender_ws.send_text(
-                json.dumps({"type": "group_updated", "group_id": group_id})
-            )
-        except Exception:
-            pass
+        await _safe_send(sender_ws, json.dumps({"type": "sent", "id": msg_id}))
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "group_updated", "group_id": group_id}),
+        )
         return
     if status == "queue_full":
-        await sender_ws.send_text(
-            json.dumps({"type": "error", "id": msg_id, "detail": "对方离线消息队列已满"})
+        await _safe_send(
+            sender_ws,
+            json.dumps({"type": "error", "id": msg_id, "detail": "对方离线消息队列已满"}),
         )
         return
 
@@ -462,7 +580,7 @@ async def _handle_send(
             payload["group_id"] = group_id
         await _safe_send(target_ws, json.dumps(payload))
 
-    await sender_ws.send_text(json.dumps({"type": "sent", "id": msg_id}))
+    await _safe_send(sender_ws, json.dumps({"type": "sent", "id": msg_id}))
 
 
 def _fetch_pending_sync(user_id: int) -> list[dict]:
@@ -505,10 +623,14 @@ def _fetch_pending_sync(user_id: int) -> list[dict]:
 
 
 async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
-    """推送该用户所有未投递密文（推送后不删，等客户端 ACK）。"""
+    """分批推送该用户未投递密文（统一走 _safe_send，每 50 条让出事件循环防尖峰阻塞）。"""
     items = await asyncio.to_thread(_fetch_pending_sync, user_id)
-    for payload in items:
-        await ws.send_text(json.dumps(payload))
+    for idx, payload in enumerate(items):
+        if manager.get(user_id) is not ws:
+            break
+        await _safe_send(ws, json.dumps(payload))
+        if (idx + 1) % 50 == 0:
+            await asyncio.sleep(0)
 
 
 def _delete_acked_sync(user_id: int, valid_ids: list[str]) -> None:

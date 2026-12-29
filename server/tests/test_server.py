@@ -204,8 +204,8 @@ def test_ws_rejects_query_token_and_supports_sync_pending_and_duplicate_msg_id(i
 
     # 1. URL ?token= 查询参数必须被拒绝关闭 (4401)
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(f"/ws?token={tok_alice}"):
-            pass
+        with client.websocket_connect(f"/ws?token={tok_alice}") as ws_bad:
+            ws_bad.receive_text()
     assert exc_info.value.code == 4401
 
     # 2. Alice 向离线的 Bob 和 Charlie 发送相同 msg_id（例如群聊相同逻辑 ID），两人均不能因 UNIQUE 冲突丢消息
@@ -387,7 +387,13 @@ def test_legacy_pending_messages_migration_and_admin_json_stdin(tmp_path, monkey
     manage_mod.run_admin_json()
     parsed = json.loads(out_buf.getvalue())
     assert parsed["ok"] is True
-    assert parsed["data"] == {"show_users": False, "show_online": True}
+    assert parsed["data"] == {
+        "show_users": False,
+        "show_online": True,
+        "force_prevent_screenshot": False,
+        "force_prevent_screen_recording": False,
+        "force_screen_security": False,
+    }
 
 
 def test_security_hardening_v130(isolated_env, monkeypatch):
@@ -493,3 +499,280 @@ def test_security_hardening_v130(isolated_env, monkeypatch):
         {"action": "cleanup_storage", "clear_all_attachments": True}
     )
     assert res_clean["removed_attachments"] >= 1
+
+    # 管理员强制开启禁止截屏与录屏开关（独立控制 + 旧字段向下兼容）
+    cfg0 = client.get("/api/server-config", headers={"Authorization": f"Bearer {tok_alice}"}).json()
+    assert cfg0["force_screen_security"] is False
+    assert cfg0["force_prevent_screenshot"] is False
+    assert cfg0["force_prevent_screen_recording"] is False
+
+    new_hdr = {
+        "Authorization": f"Bearer {tok_alice}",
+        "X-E2EE-Client-Caps": "split_force_screen_security",
+    }
+
+    # 仅开启强制禁止截屏
+    u_ss = manage_mod.handle_admin_json_request(
+        {"action": "set_features", "force_prevent_screenshot": True}
+    )
+    assert u_ss["force_prevent_screenshot"] is True
+    assert u_ss["force_prevent_screen_recording"] is False
+    assert u_ss["force_screen_security"] is False
+    # 未声明能力的旧客户端应被 426 拒绝
+    assert (
+        client.get("/api/users", headers={"Authorization": f"Bearer {tok_alice}"}).status_code
+        == 426
+    )
+    users_resp = client.get("/api/users", headers=new_hdr)
+    assert users_resp.status_code == 200
+    assert users_resp.json()["force_prevent_screenshot"] is True
+    assert users_resp.json()["force_prevent_screen_recording"] is False
+
+    # 再单独开启强制禁止录屏，此时 force_screen_security 聚合为 True
+    u_sr = manage_mod.handle_admin_json_request(
+        {"action": "set_features", "force_prevent_screen_recording": True}
+    )
+    assert u_sr["force_prevent_screenshot"] is True
+    assert u_sr["force_prevent_screen_recording"] is True
+    assert u_sr["force_screen_security"] is True
+
+    cfg1 = client.get("/api/server-config", headers=new_hdr).json()
+    assert cfg1["force_screen_security"] is True
+    assert cfg1["force_prevent_screenshot"] is True
+    assert cfg1["force_prevent_screen_recording"] is True
+    with client.websocket_connect("/ws") as ws_check:
+        ws_check.send_text(
+            json.dumps(
+                {
+                    "type": "auth",
+                    "token": tok_alice,
+                    "client_caps": ["split_force_screen_security"],
+                }
+            )
+        )
+        auth_ok = json.loads(ws_check.receive_text())
+        assert auth_ok["type"] == "auth_ok"
+        assert auth_ok["force_screen_security"] is True
+        assert auth_ok["force_prevent_screenshot"] is True
+        assert auth_ok["force_prevent_screen_recording"] is True
+
+    # 仅关闭强制禁止截屏，保留强制禁止录屏
+    u_only_sr = manage_mod.handle_admin_json_request(
+        {"action": "set_features", "force_prevent_screenshot": False}
+    )
+    assert u_only_sr["force_prevent_screenshot"] is False
+    assert u_only_sr["force_prevent_screen_recording"] is True
+    assert u_only_sr["force_screen_security"] is False
+
+
+def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
+    """回归验证 v1.4.0-rc.2 安全修复：会话吊销即时踢 WS、附件目标绑定、限流与退群清理。"""
+    import app.db as db_mod
+    import app.main as main_mod
+    import app.security as sec_mod
+
+    monkeypatch.setattr(db_mod, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(db_mod, "DB_PATH", tmp_path / "chat.db")
+    monkeypatch.setattr(db_mod, "ATTACHMENTS_DIR", tmp_path / "attachments")
+    monkeypatch.setattr(main_mod, "ATTACHMENTS_DIR", tmp_path / "attachments")
+    sec_mod.reset_all_rate_limits()
+    db_mod.init_db()
+
+    with db_mod.get_conn() as conn:
+        for name in ("alice", "bob", "charlie"):
+            conn.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (name, sec_mod.hash_password("StrongPass123!")),
+            )
+
+    with TestClient(main_mod.app) as client:
+        tok_a1 = client.post(
+            "/api/login", json={"username": "alice", "password": "StrongPass123!"}
+        ).json()["token"]
+        tok_a2 = client.post(
+            "/api/login", json={"username": "alice", "password": "StrongPass123!"}
+        ).json()["token"]
+        tok_bob = client.post(
+            "/api/login", json={"username": "bob", "password": "StrongPass123!"}
+        ).json()["token"]
+        tok_charlie = client.post(
+            "/api/login", json={"username": "charlie", "password": "StrongPass123!"}
+        ).json()["token"]
+
+        # 1. 吊销指定会话时，应立即踢下该会话的活跃 WS 连接
+        sessions = client.get(
+            "/api/sessions", headers={"Authorization": f"Bearer {tok_a1}"}
+        ).json()
+        other_sid = next(s["session_id"] for s in sessions if not s["is_current"])
+        with client.websocket_connect("/ws") as ws_a2:
+            ws_a2.send_text(json.dumps({"type": "auth", "token": tok_a2}))
+            assert json.loads(ws_a2.receive_text())["type"] == "auth_ok"
+            del_r = client.delete(
+                f"/api/sessions/{other_sid}",
+                headers={"Authorization": f"Bearer {tok_a1}"},
+            )
+            assert del_r.status_code == 200
+            with pytest.raises(Exception):
+                ws_a2.receive_text()
+
+        # 2. 附件目标绑定：alice 指定只给 bob 的附件，charlie 即使与 alice 建过联系也不可下载
+        with db_mod.get_conn() as conn:
+            a_id = conn.execute("SELECT id FROM users WHERE username='alice'").fetchone()[0]
+            b_id = conn.execute("SELECT id FROM users WHERE username='bob'").fetchone()[0]
+            c_id = conn.execute("SELECT id FROM users WHERE username='charlie'").fetchone()[0]
+            db_mod.record_user_contact(a_id, b_id, conn=conn)
+            db_mod.record_user_contact(a_id, c_id, conn=conn)
+        up = client.post(
+            "/api/attachments",
+            content=b"encrypted-payload-bytes",
+            headers={
+                "Authorization": f"Bearer {tok_a1}",
+                "X-Attachment-Target-User": "bob",
+            },
+        )
+        assert up.status_code == 200
+        att_id = up.json()["id"]
+        assert client.get(
+            f"/api/attachments/{att_id}",
+            headers={"Authorization": f"Bearer {tok_bob}"},
+        ).status_code == 200
+        assert client.get(
+            f"/api/attachments/{att_id}",
+            headers={"Authorization": f"Bearer {tok_charlie}"},
+        ).status_code == 403
+
+        # 3. 退群使群组变空时，应同时清理该群残留的 pending_messages
+        grp = client.post(
+            "/api/groups",
+            json={"name": "temp-grp", "members": ["bob"]},
+            headers={"Authorization": f"Bearer {tok_a1}"},
+        ).json()
+        gid = grp["id"]
+        with db_mod.get_conn() as conn:
+            conn.execute(
+                "INSERT INTO pending_messages (msg_id, from_user_id, to_user_id, group_id, ciphertext) VALUES (?, ?, ?, ?, ?)",
+                ("m-grp-1", a_id, b_id, gid, b"dummy-ct"),
+            )
+        assert client.delete(
+            f"/api/groups/{gid}/members/me",
+            headers={"Authorization": f"Bearer {tok_a1}"},
+        ).status_code == 200
+        assert client.delete(
+            f"/api/groups/{gid}/members/me",
+            headers={"Authorization": f"Bearer {tok_bob}"},
+        ).status_code == 200
+        with db_mod.get_conn() as conn:
+            rem = conn.execute(
+                "SELECT COUNT(*) FROM pending_messages WHERE group_id = ?", (gid,)
+            ).fetchone()[0]
+            assert rem == 0
+
+        # 4. 单用户独立强制防截屏/防录屏策略：仅对目标用户生效且与全局开关按 OR 叠加
+        import manage as manage_mod
+
+        monkeypatch.setattr(manage_mod, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(manage_mod, "DB_PATH", tmp_path / "chat.db")
+        monkeypatch.setattr(manage_mod, "ATTACHMENTS_DIR", tmp_path / "attachments")
+
+        res_bob = manage_mod.handle_admin_json_request(
+            {
+                "action": "set_user_security",
+                "username": "bob",
+                "force_prevent_screenshot": True,
+                "force_prevent_screen_recording": False,
+            }
+        )
+        assert res_bob["force_prevent_screenshot"] is True
+        assert res_bob["force_prevent_screen_recording"] is False
+        assert res_bob["effective"]["force_prevent_screenshot"] is True
+        assert res_bob["effective"]["force_prevent_screen_recording"] is False
+
+        # alice 不受 bob 单独设置影响（旧版无 cap 客户端也可正常访问）
+        cfg_alice = client.get(
+            "/api/server-config", headers={"Authorization": f"Bearer {tok_a1}"}
+        ).json()
+        assert cfg_alice["force_prevent_screenshot"] is False
+        assert cfg_alice["force_prevent_screen_recording"] is False
+
+        # bob 未带能力头的旧客户端：/api/login、HTTP API 和 /ws 均必须被强制升级门禁拒绝 (426 / 4426)
+        assert (
+            client.post(
+                "/api/login",
+                json={"username": "bob", "password": "StrongPass123!"},
+            ).status_code
+            == 426
+        )
+        assert (
+            client.get(
+                "/api/server-config", headers={"Authorization": f"Bearer {tok_bob}"}
+            ).status_code
+            == 426
+        )
+        with pytest.raises(WebSocketDisconnect) as ws_up_exc:
+            with client.websocket_connect("/ws") as ws_old_bob:
+                ws_old_bob.send_text(json.dumps({"type": "auth", "token": tok_bob}))
+                err_frame = json.loads(ws_old_bob.receive_text())
+                assert err_frame["type"] == "error"
+                assert err_frame["code"] == "upgrade_required"
+                ws_old_bob.receive_text()
+        assert ws_up_exc.value.code == 4426
+
+        # bob 带新版能力标记的客户端：/api/login、/api/server-config、/api/users 与 WS 均正常通过
+        bob_new_hdr = {
+            "Authorization": f"Bearer {tok_bob}",
+            "X-E2EE-Client-Caps": "split_force_screen_security",
+        }
+        assert (
+            client.post(
+                "/api/login",
+                json={
+                    "username": "bob",
+                    "password": "StrongPass123!",
+                    "client_version": "1.4.0",
+                    "client_caps": ["split_force_screen_security"],
+                },
+            ).status_code
+            == 200
+        )
+        cfg_bob = client.get("/api/server-config", headers=bob_new_hdr).json()
+        assert cfg_bob["force_prevent_screenshot"] is True
+        assert cfg_bob["force_prevent_screen_recording"] is False
+        users_bob = client.get("/api/users", headers=bob_new_hdr).json()
+        assert users_bob["force_prevent_screenshot"] is True
+        assert users_bob["force_prevent_screen_recording"] is False
+        with client.websocket_connect("/ws") as ws_bob:
+            ws_bob.send_text(
+                json.dumps(
+                    {
+                        "type": "auth",
+                        "token": tok_bob,
+                        "client_caps": ["split_force_screen_security"],
+                    }
+                )
+            )
+            auth_ok = json.loads(ws_bob.receive_text())
+            assert auth_ok["type"] == "auth_ok"
+            assert auth_ok["force_prevent_screenshot"] is True
+            assert auth_ok["force_prevent_screen_recording"] is False
+
+        # 全局开启禁止录屏后，bob 叠加为两项全开启，alice 仅禁止录屏开启；且未带能力头的 alice 也被 426 拒绝
+        manage_mod.handle_admin_json_request(
+            {"action": "set_features", "force_prevent_screen_recording": True}
+        )
+        alice_new_hdr = {
+            "Authorization": f"Bearer {tok_a1}",
+            "X-E2EE-Client-Caps": "split_force_screen_security",
+        }
+        assert (
+            client.get(
+                "/api/server-config", headers={"Authorization": f"Bearer {tok_a1}"}
+            ).status_code
+            == 426
+        )
+        cfg_bob2 = client.get("/api/server-config", headers=bob_new_hdr).json()
+        assert cfg_bob2["force_prevent_screenshot"] is True
+        assert cfg_bob2["force_prevent_screen_recording"] is True
+        assert cfg_bob2["force_screen_security"] is True
+        cfg_alice2 = client.get("/api/server-config", headers=alice_new_hdr).json()
+        assert cfg_alice2["force_prevent_screenshot"] is False
+        assert cfg_alice2["force_prevent_screen_recording"] is True
