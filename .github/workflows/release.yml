@@ -18,6 +18,14 @@ on:
         required: false
         default: ''
         type: string
+      ios_runner:
+        description: '选择 iOS 构建机器（默认 macos-15-intel 避开 arm64 排队拥堵）'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
   push:
     tags:
       - 'v*'
@@ -171,7 +179,7 @@ jobs:
 
   ios:
     if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios'
-    runs-on: macos-15
+    runs-on: ${{ inputs.ios_runner || 'macos-15-intel' }}
     env:
       COCOAPODS_DISABLE_STATS: 'true'
       FLUTTER_SUPPRESS_ANALYTICS: 'true'
@@ -202,7 +210,7 @@ jobs:
         with:
           flutter-version: '3.50.2'
           channel: stable
-          architecture: arm64
+          architecture: ${{ (inputs.ios_runner || 'macos-15-intel') == 'macos-15-intel' && 'x64' || 'arm64' }}
           cache: true
 
       - name: Cache CocoaPods, SwiftPM & Xcode DerivedData
@@ -213,10 +221,10 @@ jobs:
             ~/Library/Caches/CocoaPods
             ~/Library/Caches/org.swift.swiftpm
             ~/Library/Developer/Xcode/DerivedData/Runner-*
-          key: ios-build-macos15-${{ hashFiles('e2ee_app/pubspec.lock', 'e2ee_app/ios/Runner.xcodeproj/project.pbxproj', 'e2ee_app/ios/Runner/*.swift') }}
+          key: ios-build-${{ inputs.ios_runner || 'macos-15-intel' }}-${{ hashFiles('e2ee_app/pubspec.lock', 'e2ee_app/ios/Runner.xcodeproj/project.pbxproj', 'e2ee_app/ios/Runner/*.swift') }}
           restore-keys: |
-            ios-build-macos15-${{ hashFiles('e2ee_app/pubspec.lock') }}-
-            ios-build-macos15-
+            ios-build-${{ inputs.ios_runner || 'macos-15-intel' }}-${{ hashFiles('e2ee_app/pubspec.lock') }}-
+            ios-build-${{ inputs.ios_runner || 'macos-15-intel' }}-
 
       - name: pub get
         working-directory: e2ee_app
