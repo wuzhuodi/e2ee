@@ -302,12 +302,47 @@ def _validate_token(token: str) -> dict | None:
     }
 
 
-def get_current_user(authorization: str | None = Header(default=None)) -> dict:
+def _parse_client_caps(headers, extra_caps=None) -> set[str]:
+    """解析客户端上报的能力列表（支持 HTTP/WS 请求头 X-E2EE-Client-Caps 及 JSON body/auth 帧）。"""
+    caps: set[str] = set()
+    raw_hdr = (headers.get("x-e2ee-client-caps") or "").strip()
+    if raw_hdr:
+        for item in raw_hdr.split(","):
+            name = item.strip()[:64]
+            if name:
+                caps.add(name)
+    if isinstance(extra_caps, (list, tuple, set)):
+        for item in extra_caps[:32]:
+            if isinstance(item, str):
+                name = item.strip()[:64]
+                if name:
+                    caps.add(name)
+    return caps
+
+
+def _enforce_screen_security_client_cap(user_id: int, client_caps: set[str]) -> None:
+    """当全局或单用户开启了强制禁止截屏/录屏策略时，强制拦截未声明支持的旧版客户端（HTTP 426）。"""
+    eff = get_effective_server_features_for_user(user_id)
+    if eff["force_prevent_screenshot"] or eff["force_prevent_screen_recording"]:
+        if messaging.REQUIRED_SCREEN_SECURITY_CAP not in client_caps:
+            raise HTTPException(
+                status_code=426,
+                detail=messaging.UPGRADE_REQUIRED_DETAIL,
+            )
+
+
+def get_current_user(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="缺少令牌")
     user = _validate_token(authorization[len("Bearer "):])
     if user is None:
         raise HTTPException(status_code=401, detail="无效或已过期的令牌")
+    _enforce_screen_security_client_cap(
+        user["user_id"], _parse_client_caps(request.headers)
+    )
     return user
 
 
@@ -316,6 +351,8 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict:
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=256)
+    client_version: str | None = Field(default=None, max_length=32)
+    client_caps: list[str] = Field(default_factory=list)
 
 
 class LoginResponse(BaseModel):
@@ -348,6 +385,11 @@ def login(req: LoginRequest, request: Request) -> LoginResponse:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     security.reset_attempts(username, client_ip)
+
+    _enforce_screen_security_client_cap(
+        int(row["id"]),
+        _parse_client_caps(request.headers, req.client_caps),
+    )
 
     token = security.generate_token()
     token_hash = security.hash_token(token)
@@ -1223,6 +1265,7 @@ async def ws_endpoint(websocket: WebSocket):
     auth_header = websocket.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[len("Bearer "):]
+    client_caps = _parse_client_caps(websocket.headers)
 
     accepted = False
     if not token:
@@ -1253,6 +1296,7 @@ async def ws_endpoint(websocket: WebSocket):
                 await websocket.close(code=4401)
                 return
             token = str(data.get("token") or "")
+            client_caps |= _parse_client_caps({}, data.get("client_caps"))
         finally:
             security.release_unauth_ws(client_ip)
 
@@ -1264,10 +1308,34 @@ async def ws_endpoint(websocket: WebSocket):
         await websocket.close(code=4401)
         return
 
+    eff = await asyncio.to_thread(
+        get_effective_server_features_for_user, user["user_id"]
+    )
+    if (
+        eff["force_prevent_screenshot"] or eff["force_prevent_screen_recording"]
+    ) and messaging.REQUIRED_SCREEN_SECURITY_CAP not in client_caps:
+        if not accepted:
+            await websocket.accept()
+        try:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "code": "upgrade_required",
+                        "detail": messaging.UPGRADE_REQUIRED_DETAIL,
+                    }
+                )
+            )
+        except Exception:
+            pass
+        await websocket.close(code=messaging.WS_CLOSE_UPGRADE_REQUIRED)
+        return
+
     await messaging.handle_ws(
         websocket,
         user["user_id"],
         user["username"],
         already_accepted=accepted,
         token_hash=user["token_hash"],
+        client_caps=client_caps,
     )

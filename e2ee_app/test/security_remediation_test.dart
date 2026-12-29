@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:e2ee_app/api.dart';
 import 'package:e2ee_app/client/lru_attachment_cache.dart';
 import 'package:e2ee_app/screen_security.dart';

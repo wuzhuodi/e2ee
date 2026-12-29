@@ -506,6 +506,11 @@ def test_security_hardening_v130(isolated_env, monkeypatch):
     assert cfg0["force_prevent_screenshot"] is False
     assert cfg0["force_prevent_screen_recording"] is False
 
+    new_hdr = {
+        "Authorization": f"Bearer {tok_alice}",
+        "X-E2EE-Client-Caps": "split_force_screen_security",
+    }
+
     # 仅开启强制禁止截屏
     u_ss = manage_mod.handle_admin_json_request(
         {"action": "set_features", "force_prevent_screenshot": True}
@@ -513,7 +518,12 @@ def test_security_hardening_v130(isolated_env, monkeypatch):
     assert u_ss["force_prevent_screenshot"] is True
     assert u_ss["force_prevent_screen_recording"] is False
     assert u_ss["force_screen_security"] is False
-    users_resp = client.get("/api/users", headers={"Authorization": f"Bearer {tok_alice}"})
+    # 未声明能力的旧客户端应被 426 拒绝
+    assert (
+        client.get("/api/users", headers={"Authorization": f"Bearer {tok_alice}"}).status_code
+        == 426
+    )
+    users_resp = client.get("/api/users", headers=new_hdr)
     assert users_resp.status_code == 200
     assert users_resp.json()["force_prevent_screenshot"] is True
     assert users_resp.json()["force_prevent_screen_recording"] is False
@@ -526,12 +536,20 @@ def test_security_hardening_v130(isolated_env, monkeypatch):
     assert u_sr["force_prevent_screen_recording"] is True
     assert u_sr["force_screen_security"] is True
 
-    cfg1 = client.get("/api/server-config", headers={"Authorization": f"Bearer {tok_alice}"}).json()
+    cfg1 = client.get("/api/server-config", headers=new_hdr).json()
     assert cfg1["force_screen_security"] is True
     assert cfg1["force_prevent_screenshot"] is True
     assert cfg1["force_prevent_screen_recording"] is True
     with client.websocket_connect("/ws") as ws_check:
-        ws_check.send_text(json.dumps({"type": "auth", "token": tok_alice}))
+        ws_check.send_text(
+            json.dumps(
+                {
+                    "type": "auth",
+                    "token": tok_alice,
+                    "client_caps": ["split_force_screen_security"],
+                }
+            )
+        )
         auth_ok = json.loads(ws_check.receive_text())
         assert auth_ok["type"] == "auth_ok"
         assert auth_ok["force_screen_security"] is True
@@ -669,43 +687,92 @@ def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
         assert res_bob["effective"]["force_prevent_screenshot"] is True
         assert res_bob["effective"]["force_prevent_screen_recording"] is False
 
-        # alice 不受 bob 单独设置影响
+        # alice 不受 bob 单独设置影响（旧版无 cap 客户端也可正常访问）
         cfg_alice = client.get(
             "/api/server-config", headers={"Authorization": f"Bearer {tok_a1}"}
         ).json()
         assert cfg_alice["force_prevent_screenshot"] is False
         assert cfg_alice["force_prevent_screen_recording"] is False
 
-        # bob 的 /api/server-config、/api/users 与 WS auth_ok 均收到单独强制禁止截屏
-        cfg_bob = client.get(
-            "/api/server-config", headers={"Authorization": f"Bearer {tok_bob}"}
-        ).json()
+        # bob 未带能力头的旧客户端：/api/login、HTTP API 和 /ws 均必须被强制升级门禁拒绝 (426 / 4426)
+        assert (
+            client.post(
+                "/api/login",
+                json={"username": "bob", "password": "StrongPass123!"},
+            ).status_code
+            == 426
+        )
+        assert (
+            client.get(
+                "/api/server-config", headers={"Authorization": f"Bearer {tok_bob}"}
+            ).status_code
+            == 426
+        )
+        with pytest.raises(WebSocketDisconnect) as ws_up_exc:
+            with client.websocket_connect("/ws") as ws_old_bob:
+                ws_old_bob.send_text(json.dumps({"type": "auth", "token": tok_bob}))
+                err_frame = json.loads(ws_old_bob.receive_text())
+                assert err_frame["type"] == "error"
+                assert err_frame["code"] == "upgrade_required"
+                ws_old_bob.receive_text()
+        assert ws_up_exc.value.code == 4426
+
+        # bob 带新版能力标记的客户端：/api/login、/api/server-config、/api/users 与 WS 均正常通过
+        bob_new_hdr = {
+            "Authorization": f"Bearer {tok_bob}",
+            "X-E2EE-Client-Caps": "split_force_screen_security",
+        }
+        assert (
+            client.post(
+                "/api/login",
+                json={
+                    "username": "bob",
+                    "password": "StrongPass123!",
+                    "client_version": "1.4.0",
+                    "client_caps": ["split_force_screen_security"],
+                },
+            ).status_code
+            == 200
+        )
+        cfg_bob = client.get("/api/server-config", headers=bob_new_hdr).json()
         assert cfg_bob["force_prevent_screenshot"] is True
         assert cfg_bob["force_prevent_screen_recording"] is False
-        users_bob = client.get(
-            "/api/users", headers={"Authorization": f"Bearer {tok_bob}"}
-        ).json()
+        users_bob = client.get("/api/users", headers=bob_new_hdr).json()
         assert users_bob["force_prevent_screenshot"] is True
         assert users_bob["force_prevent_screen_recording"] is False
         with client.websocket_connect("/ws") as ws_bob:
-            ws_bob.send_text(json.dumps({"type": "auth", "token": tok_bob}))
+            ws_bob.send_text(
+                json.dumps(
+                    {
+                        "type": "auth",
+                        "token": tok_bob,
+                        "client_caps": ["split_force_screen_security"],
+                    }
+                )
+            )
             auth_ok = json.loads(ws_bob.receive_text())
             assert auth_ok["type"] == "auth_ok"
             assert auth_ok["force_prevent_screenshot"] is True
             assert auth_ok["force_prevent_screen_recording"] is False
 
-        # 全局开启禁止录屏后，bob 叠加为两项全开启，alice 仅禁止录屏开启
+        # 全局开启禁止录屏后，bob 叠加为两项全开启，alice 仅禁止录屏开启；且未带能力头的 alice 也被 426 拒绝
         manage_mod.handle_admin_json_request(
             {"action": "set_features", "force_prevent_screen_recording": True}
         )
-        cfg_bob2 = client.get(
-            "/api/server-config", headers={"Authorization": f"Bearer {tok_bob}"}
-        ).json()
+        alice_new_hdr = {
+            "Authorization": f"Bearer {tok_a1}",
+            "X-E2EE-Client-Caps": "split_force_screen_security",
+        }
+        assert (
+            client.get(
+                "/api/server-config", headers={"Authorization": f"Bearer {tok_a1}"}
+            ).status_code
+            == 426
+        )
+        cfg_bob2 = client.get("/api/server-config", headers=bob_new_hdr).json()
         assert cfg_bob2["force_prevent_screenshot"] is True
         assert cfg_bob2["force_prevent_screen_recording"] is True
         assert cfg_bob2["force_screen_security"] is True
-        cfg_alice2 = client.get(
-            "/api/server-config", headers={"Authorization": f"Bearer {tok_a1}"}
-        ).json()
+        cfg_alice2 = client.get("/api/server-config", headers=alice_new_hdr).json()
         assert cfg_alice2["force_prevent_screenshot"] is False
         assert cfg_alice2["force_prevent_screen_recording"] is True

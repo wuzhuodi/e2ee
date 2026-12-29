@@ -11,6 +11,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'api.dart';
 import 'account_storage.dart';
+import 'app_info.dart';
 import 'attachment_crypto.dart';
 import 'client/lru_attachment_cache.dart';
 import 'crypto.dart';
@@ -166,6 +167,7 @@ class ChatClient extends ChangeNotifier {
   bool _isLocked = false;
   bool _reconnecting = false;
   bool _kickedByOtherDevice = false;
+  bool _upgradeRequired = false;
   bool _keysUploaded = false;
 
   final Map<String, List<Message>> _conversations = {};
@@ -482,6 +484,13 @@ class ChatClient extends ChangeNotifier {
         await clearSavedSession();
         _reconnecting = false;
         _error = '登录已过期，请重新登录';
+        notifyListeners();
+        return;
+      }
+      if (e.statusCode == 426) {
+        _upgradeRequired = true;
+        _reconnecting = false;
+        _error = e.serverDetail ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用';
         notifyListeners();
         return;
       }
@@ -807,6 +816,7 @@ class ChatClient extends ChangeNotifier {
     _resumeProbeTimer?.cancel();
     _reconnectAttempt = 0;
     _kickedByOtherDevice = false;
+    _upgradeRequired = false;
     _reconnecting = true;
     _error = null;
     notifyListeners();
@@ -874,8 +884,13 @@ class ChatClient extends ChangeNotifier {
         onError: (_) => _handleDisconnect(channel),
       );
 
-      // 首帧鉴权
-      channel.sink.add(jsonEncode({'type': 'auth', 'token': _api!.token}));
+      // 首帧鉴权（附带客户端版本与能力声明，满足服务端强制屏幕保护升级门禁）
+      channel.sink.add(jsonEncode({
+        'type': 'auth',
+        'token': _api!.token,
+        'client_version': kAppVersion,
+        'client_caps': Api.clientCapabilities,
+      }));
     } catch (e) {
       debugPrint('WebSocket 连接失败: $e');
       _connected = false;
@@ -925,6 +940,10 @@ class ChatClient extends ChangeNotifier {
       } else if (closeCode == 4401) {
         _reconnecting = false;
         _error = '登录已过期，请重新登录';
+      } else if (closeCode == 4426 || _upgradeRequired) {
+        _upgradeRequired = true;
+        _reconnecting = false;
+        _error ??= '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用';
       } else {
         _scheduleReconnect();
       }
@@ -1054,8 +1073,16 @@ class ChatClient extends ChangeNotifier {
       return;
     }
     if (type == 'error') {
+      final code = msg['code'] as String?;
       final id = msg['id'] as String?;
       final detail = msg['detail']?.toString() ?? '服务端错误';
+      if (code == 'upgrade_required') {
+        _upgradeRequired = true;
+        _reconnecting = false;
+        _error = detail;
+        notifyListeners();
+        return;
+      }
       if (id != null) {
         final c = _pendingSends.remove(id);
         if (c != null && !c.isCompleted) c.completeError(Exception(detail));

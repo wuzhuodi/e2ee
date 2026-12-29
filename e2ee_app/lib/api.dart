@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
+import 'app_info.dart';
+
 /// 服务器管理员配置的功能开关（各项独立控制）。
 class ServerFeatures {
   const ServerFeatures({
@@ -152,6 +154,14 @@ class Api {
   static const Duration _timeout = Duration(seconds: 15);
   static const Duration _attachmentTimeout = Duration(seconds: 120);
   static final RegExp _safeAttachmentIdRe = RegExp(r'^[0-9a-f]{32}$');
+  static const List<String> clientCapabilities = [
+    'split_force_screen_security',
+  ];
+
+  static Map<String, String> get clientHeaders => {
+        'X-E2EE-Client-Version': kAppVersion,
+        'X-E2EE-Client-Caps': clientCapabilities.join(','),
+      };
 
   /// 校验对端传来的附件 ID（严格 32 位小写十六进制，防止 URL 路径穿越或 SSRF）。
   static String validateAttachmentId(String attachmentId) {
@@ -278,8 +288,16 @@ class Api {
     final resp = await _runWithOneShotClient(
       (c) => c.post(
         Uri.parse(url),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'username': username, 'password': password}),
+        headers: {
+          'Content-Type': 'application/json',
+          ...clientHeaders,
+        },
+        body: jsonEncode({
+          'username': username,
+          'password': password,
+          'client_version': kAppVersion,
+          'client_caps': clientCapabilities,
+        }),
       ),
       url,
       _timeout,
@@ -291,7 +309,10 @@ class Api {
     return Api(base, token);
   }
 
-  Map<String, String> get _auth => {'Authorization': 'Bearer $token'};
+  Map<String, String> get _auth => {
+        'Authorization': 'Bearer $token',
+        ...clientHeaders,
+      };
 
   Future<void> logout() async {
     try {

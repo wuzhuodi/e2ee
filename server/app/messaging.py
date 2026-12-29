@@ -22,6 +22,12 @@ logger = logging.getLogger("uvicorn")
 MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
 # 单用户离线暂存队列上限，防止异常堆积占满磁盘。
 MAX_PENDING_PER_USER = 500
+# 强制屏幕保护（全局或单用户）开启时，客户端必须声明支持此能力才允许登录/连接
+REQUIRED_SCREEN_SECURITY_CAP = "split_force_screen_security"
+WS_CLOSE_UPGRADE_REQUIRED = 4426
+UPGRADE_REQUIRED_DETAIL = (
+    "当前服务器已开启强制屏幕保护，请将 E2EE App 升级至 v1.4.0 及以上版本后再使用"
+)
 
 
 class ConnectionManager:
@@ -31,6 +37,7 @@ class ConnectionManager:
         self.active: dict[int, WebSocket] = {}
         self.usernames: dict[int, str] = {}
         self.token_hashes: dict[int, str] = {}
+        self.client_caps: dict[int, set[str]] = {}
         self.watched: dict[int, set[str]] = {}
 
     async def connect(
@@ -40,6 +47,7 @@ class ConnectionManager:
         *,
         username: str = "",
         token_hash: str = "",
+        client_caps: set[str] | None = None,
         already_accepted: bool = False,
     ) -> None:
         if not already_accepted:
@@ -49,6 +57,7 @@ class ConnectionManager:
         if username:
             self.usernames[user_id] = username
         self.token_hashes[user_id] = token_hash
+        self.client_caps[user_id] = set(client_caps or ())
         self.watched.setdefault(user_id, set())
         if old is not None and old is not ws:
             try:
@@ -62,9 +71,13 @@ class ConnectionManager:
             self.active.pop(user_id, None)
             self.usernames.pop(user_id, None)
             self.token_hashes.pop(user_id, None)
+            self.client_caps.pop(user_id, None)
             self.watched.pop(user_id, None)
             return True
         return False
+
+    def supports_screen_security_policy(self, user_id: int) -> bool:
+        return REQUIRED_SCREEN_SECURITY_CAP in self.client_caps.get(user_id, set())
 
     def get(self, user_id: int) -> WebSocket | None:
         return self.active.get(user_id)
@@ -140,7 +153,8 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
-    """向全部在线客户端广播最新的服务器功能开关（叠加每个用户各自的独立强制策略）。"""
+    """向全部在线客户端广播最新的服务器功能开关（叠加每个用户各自的独立强制策略）；
+    若客户端不支持强制屏幕保护策略而当前策略已开启，立即断开连接要求升级。"""
     active_uids = list(manager.active.keys())
     if not active_uids:
         return
@@ -156,6 +170,9 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
         u_ss, u_sr = user_flags.get(uid, (False, False))
         eff_ss = global_ss or u_ss
         eff_sr = global_sr or u_sr
+        if (eff_ss or eff_sr) and not manager.supports_screen_security_policy(uid):
+            await kick_upgrade_required(uid)
+            continue
         payload = json.dumps(
             {
                 "type": "server_config",
@@ -170,11 +187,17 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
 
 
 async def push_user_server_config(user_id: int) -> None:
-    """当单个用户的独立屏幕保护策略变更时，立即向其在线连接推送最新生效配置。"""
+    """当单个用户的独立屏幕保护策略变更时，立即向其在线连接推送最新生效配置；
+    若旧版客户端不支持强制屏幕保护，立即以 4426 断开并要求升级。"""
     ws = manager.get(user_id)
     if ws is None:
         return
     eff = await asyncio.to_thread(get_effective_server_features_for_user, user_id)
+    if (
+        eff["force_prevent_screenshot"] or eff["force_prevent_screen_recording"]
+    ) and not manager.supports_screen_security_policy(user_id):
+        await kick_upgrade_required(user_id)
+        return
     payload = json.dumps(
         {
             "type": "server_config",
@@ -257,6 +280,41 @@ async def kick_live_user(user_id: int, username: str = "") -> None:
             pass
 
 
+async def kick_upgrade_required(user_id: int, username: str = "") -> None:
+    """当强制屏幕保护策略开启而在线客户端版本过低时，发送升级提示并以 4426 关闭连接。"""
+    ws = manager.get(user_id)
+    uname = username or manager.usernames.get(user_id, "")
+    if ws is None:
+        return
+    went_offline = manager.disconnect(user_id, ws)
+    if went_offline:
+        try:
+            await asyncio.to_thread(set_user_online_db, user_id, False)
+        except Exception:
+            pass
+    try:
+        await ws.send_text(
+            json.dumps(
+                {
+                    "type": "error",
+                    "code": "upgrade_required",
+                    "detail": UPGRADE_REQUIRED_DETAIL,
+                }
+            )
+        )
+    except Exception:
+        pass
+    try:
+        await ws.close(code=WS_CLOSE_UPGRADE_REQUIRED)
+    except Exception:
+        pass
+    if went_offline:
+        try:
+            await broadcast_presence(user_id, uname, False)
+        except Exception:
+            pass
+
+
 async def kick_live_session(user_id: int, token_hash: str) -> None:
     """仅当该用户当前活跃 WS 使用的正是被吊销的 token_hash 时才断开该连接。"""
     if not token_hash or manager.token_hashes.get(user_id) != token_hash:
@@ -270,6 +328,7 @@ async def handle_ws(
     username: str,
     *,
     token_hash: str = "",
+    client_caps: set[str] | None = None,
     already_accepted: bool = False,
 ) -> None:
     """单个 WebSocket 连接的生命周期。"""
@@ -278,6 +337,7 @@ async def handle_ws(
         ws,
         username=username,
         token_hash=token_hash,
+        client_caps=client_caps,
         already_accepted=already_accepted,
     )
     try:
