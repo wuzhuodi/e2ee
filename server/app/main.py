@@ -28,6 +28,7 @@ from .db import (
     clear_online_presence,
     consume_user_key_bundle,
     get_conn,
+    get_effective_server_features_for_user,
     get_known_contact_ids,
     get_prekey_counts,
     get_server_features,
@@ -171,6 +172,10 @@ async def _config_watch_loop() -> None:
                             gid,
                             [int(x) for x in mids if isinstance(x, int)],
                         )
+                elif ev_type == "user_config_updated":
+                    uid = payload.get("user_id")
+                    if isinstance(uid, int):
+                        await messaging.push_user_server_config(uid)
         except Exception:
             logger.exception("config watch loop error")
 
@@ -400,15 +405,15 @@ class PresenceQueryRequest(BaseModel):
 
 @app.get("/api/server-config")
 def server_config(user: dict = Depends(get_current_user)) -> dict:
-    """返回服务器管理员配置的功能开关（是否显示成员列表、是否显示在线状态）。"""
-    return get_server_features()
+    """返回对当前用户最终生效的功能开关（叠加全局开关与单用户强制策略）。"""
+    return get_effective_server_features_for_user(user["user_id"])
 
 
 @app.get("/api/users")
 def list_server_users(user: dict = Depends(get_current_user)) -> dict:
     """获取服务器内人员列表；仅当管理员开启 show_users 时可用，online 字段受 show_online 独立控制。"""
     with get_conn() as conn:
-        features = get_server_features(conn)
+        features = get_effective_server_features_for_user(user["user_id"], conn=conn)
         if not features["show_users"]:
             raise HTTPException(
                 status_code=403,

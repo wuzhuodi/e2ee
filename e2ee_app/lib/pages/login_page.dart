@@ -7,6 +7,7 @@ import '../api.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../screen_security.dart';
 import '../update_checker.dart';
 import 'home_page.dart';
 import 'unlock_page.dart';
@@ -140,8 +141,9 @@ class _LoginPageState extends State<LoginPage> {
             }
           },
           onSwitchAccount: (unlockContext) async {
-            // 先尽力吊销旧令牌，再清理本地会话
+            // 先尽力吊销旧令牌，再清理本地会话与原账号强制屏幕策略
             unawaited(Api(sessionInfo.base, sessionInfo.token).logout());
+            await ScreenSecurity.clearServerPolicy();
             await ChatClient.clearSavedSession();
             if (!unlockContext.mounted) return;
             Navigator.of(unlockContext).pushAndRemoveUntil(

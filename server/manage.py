@@ -50,10 +50,12 @@ from app.db import (
     dissolve_group_by_id,
     enqueue_admin_event,
     get_conn,
+    get_effective_server_features_for_user,
     get_server_features,
     init_db,
     kick_user_sessions,
     set_server_features,
+    set_user_screen_security,
 )
 from app.security import hash_password
 
@@ -114,6 +116,8 @@ def list_users() -> None:
                 u.id,
                 u.username,
                 u.created_at,
+                u.force_prevent_screenshot,
+                u.force_prevent_screen_recording,
                 op.connected_at AS online_since,
                 (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at >= ?) AS active_sessions,
                 (SELECT COUNT(*) FROM pending_messages pm WHERE pm.to_user_id = u.id) AS pending_count,
@@ -131,9 +135,15 @@ def list_users() -> None:
     for r in rows:
         status = f"在线(自 {r['online_since']})" if r["online_since"] else "离线"
         keys = "已上传公钥" if r["has_keys"] else "未初始化公钥"
+        flags: list[str] = []
+        if r["force_prevent_screenshot"]:
+            flags.append("禁截屏")
+        if r["force_prevent_screen_recording"]:
+            flags.append("禁录屏")
+        sec_str = f" | 单独强制:{'+'.join(flags)}" if flags else ""
         print(
             f"  [{r['id']}] {r['username']} | {status} | 有效会话:{r['active_sessions']} | "
-            f"待收离线:{r['pending_count']} | {keys} | 创建于 {r['created_at']}"
+            f"待收离线:{r['pending_count']} | {keys}{sec_str} | 创建于 {r['created_at']}"
         )
 
 
@@ -245,6 +255,51 @@ def manage_config(
     print(f"  - 显示在线状态     (show_online)                   : {online_label}")
     print(f"  - 强制禁止截屏     (force_prevent_screenshot)      : {ss_label}")
     print(f"  - 强制禁止录屏     (force_prevent_screen_recording): {sr_label}")
+
+
+def manage_user_security(
+    username: str,
+    force_prevent_screenshot: bool | None = None,
+    force_prevent_screen_recording: bool | None = None,
+) -> None:
+    init_db()
+    target = username.strip()
+    if force_prevent_screenshot is None and force_prevent_screen_recording is None:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE username = ?",
+                (target,),
+            ).fetchone()
+            if row is None:
+                print(f"用户 {target} 不存在。")
+                sys.exit(1)
+            eff = get_effective_server_features_for_user(int(row["id"]), conn=conn)
+            u_ss = bool(row["force_prevent_screenshot"])
+            u_sr = bool(row["force_prevent_screen_recording"])
+        print(f"用户 {target} 当前屏幕保护策略：")
+    else:
+        try:
+            res = set_user_screen_security(
+                target,
+                force_prevent_screenshot=force_prevent_screenshot,
+                force_prevent_screen_recording=force_prevent_screen_recording,
+            )
+        except ValueError as e:
+            print(str(e))
+            sys.exit(1)
+        u_ss = res["force_prevent_screenshot"]
+        u_sr = res["force_prevent_screen_recording"]
+        eff = res["effective"]
+        print(f"用户 {target} 的单独屏幕保护策略已更新（在线客户端约 2 秒内自动同步生效）：")
+
+    print(
+        f"  - 单用户强制禁止截屏 : {'开启 (on)' if u_ss else '关闭 (off)'} "
+        f"（叠加全局后实际生效：{'开启' if eff['force_prevent_screenshot'] else '关闭'}）"
+    )
+    print(
+        f"  - 单用户强制禁止录屏 : {'开启 (on)' if u_sr else '关闭 (off)'} "
+        f"（叠加全局后实际生效：{'开启' if eff['force_prevent_screen_recording'] else '关闭'}）"
+    )
 
 
 def list_groups() -> None:
@@ -494,6 +549,8 @@ def _collect_admin_snapshot(service_name: str) -> dict:
                 u.id,
                 u.username,
                 u.created_at,
+                u.force_prevent_screenshot,
+                u.force_prevent_screen_recording,
                 op.connected_at AS online_since,
                 (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at >= ?) AS active_sessions,
                 (SELECT COUNT(*) FROM pending_messages pm WHERE pm.to_user_id = u.id) AS pending_count,
@@ -514,6 +571,8 @@ def _collect_admin_snapshot(service_name: str) -> dict:
                 "active_sessions": int(r["active_sessions"]),
                 "pending_count": int(r["pending_count"]),
                 "has_keys": bool(r["has_keys"]),
+                "force_prevent_screenshot": bool(r["force_prevent_screenshot"]),
+                "force_prevent_screen_recording": bool(r["force_prevent_screen_recording"]),
             }
             for r in user_rows
         ]
@@ -723,6 +782,16 @@ def handle_admin_json_request(req: dict) -> dict:
             force_prevent_screen_recording=bool(fsr) if isinstance(fsr, bool) else None,
         )
 
+    if action == "set_user_security":
+        uname = str(req.get("username") or "").strip()
+        fss = req.get("force_prevent_screenshot")
+        fsr = req.get("force_prevent_screen_recording")
+        return set_user_screen_security(
+            uname,
+            force_prevent_screenshot=bool(fss) if isinstance(fss, bool) else None,
+            force_prevent_screen_recording=bool(fsr) if isinstance(fsr, bool) else None,
+        )
+
     if action == "dissolve_group":
         gid = str(req.get("group_id") or "").strip()
         return dissolve_group_by_id(gid)
@@ -865,6 +934,26 @@ def main() -> None:
         help="是否强制客户端开启禁止录屏（on 或 off，开启后用户不可手动关闭，除非更换服务器）",
     )
 
+    p_usec = subparsers.add_parser(
+        "user_security",
+        help="查看或独立设置单个用户的「强制禁止截屏 / 强制禁止录屏」策略",
+    )
+    p_usec.add_argument("username", help="用户名")
+    p_usec.add_argument(
+        "--force-prevent-screenshot",
+        type=_parse_toggle,
+        default=None,
+        metavar="on|off",
+        help="是否单独强制该用户禁止截屏（on 或 off）",
+    )
+    p_usec.add_argument(
+        "--force-prevent-screen-recording",
+        type=_parse_toggle,
+        default=None,
+        metavar="on|off",
+        help="是否单独强制该用户禁止录屏（on 或 off）",
+    )
+
     subparsers.add_parser("list_groups", help="列出所有群组及成员")
 
     p_dissolve = subparsers.add_parser("dissolve_group", help="强制解散指定群组")
@@ -915,6 +1004,12 @@ def main() -> None:
             args.show_users,
             args.show_online,
             args.force_screen_security,
+            args.force_prevent_screenshot,
+            args.force_prevent_screen_recording,
+        )
+    elif args.command == "user_security":
+        manage_user_security(
+            args.username,
             args.force_prevent_screenshot,
             args.force_prevent_screen_recording,
         )

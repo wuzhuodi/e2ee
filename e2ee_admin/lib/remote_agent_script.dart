@@ -61,6 +61,18 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     }
     if cols and "group_id" not in cols:
         conn.execute("ALTER TABLE pending_messages ADD COLUMN group_id TEXT")
+    user_cols = {
+        r["name"]
+        for r in conn.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if user_cols and "force_prevent_screenshot" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN force_prevent_screenshot INTEGER NOT NULL DEFAULT 0"
+        )
+    if user_cols and "force_prevent_screen_recording" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN force_prevent_screen_recording INTEGER NOT NULL DEFAULT 0"
+        )
     conn.execute(
         "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('show_users', '1')"
     )
@@ -203,6 +215,8 @@ def collect_snapshot(app_dir: Path, service_name: str) -> dict:
                 u.id,
                 u.username,
                 u.created_at,
+                u.force_prevent_screenshot,
+                u.force_prevent_screen_recording,
                 op.connected_at AS online_since,
                 (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at >= ?) AS active_sessions,
                 (SELECT COUNT(*) FROM pending_messages pm WHERE pm.to_user_id = u.id) AS pending_count,
@@ -223,6 +237,8 @@ def collect_snapshot(app_dir: Path, service_name: str) -> dict:
                 "active_sessions": int(r["active_sessions"]),
                 "pending_count": int(r["pending_count"]),
                 "has_keys": bool(r["has_keys"]),
+                "force_prevent_screenshot": bool(r["force_prevent_screenshot"]),
+                "force_prevent_screen_recording": bool(r["force_prevent_screen_recording"]),
             }
             for r in user_rows
         ]
@@ -582,6 +598,30 @@ def main() -> None:
                     """,
                     ("1" if (cur["force_prevent_screenshot"] and cur["force_prevent_screen_recording"]) else "0",),
                 )
+                conn.commit()
+            respond(True, data=collect_snapshot(app_dir, service_name))
+            return
+
+        if action == "set_user_security":
+            username = str(req.get("username") or "").strip()
+            force_ss = req.get("force_prevent_screenshot")
+            force_sr = req.get("force_prevent_screen_recording")
+            with closing(open_db(db_path)) as conn:
+                row = conn.execute(
+                    "SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE username = ?",
+                    (username,),
+                ).fetchone()
+                if row is None:
+                    respond(False, error=f"用户 {username} 不存在")
+                    return
+                uid = int(row["id"])
+                next_ss = force_ss if isinstance(force_ss, bool) else bool(row["force_prevent_screenshot"])
+                next_sr = force_sr if isinstance(force_sr, bool) else bool(row["force_prevent_screen_recording"])
+                conn.execute(
+                    "UPDATE users SET force_prevent_screenshot = ?, force_prevent_screen_recording = ? WHERE id = ?",
+                    (1 if next_ss else 0, 1 if next_sr else 0, uid),
+                )
+                enqueue_event(conn, "user_config_updated", {"user_id": uid, "username": username})
                 conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))
             return

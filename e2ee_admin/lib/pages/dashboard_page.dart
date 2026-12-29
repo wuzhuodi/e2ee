@@ -419,6 +419,120 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
+  Future<void> _showUserScreenSecurityDialog(
+    AdminUserItem user,
+    ServerFeaturesState globalFeatures,
+  ) async {
+    var forceSs = user.forcePreventScreenshot;
+    var forceSr = user.forcePreventScreenRecording;
+    var submitting = false;
+    String? inlineError;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          Future<void> submit() async {
+            if (submitting) return;
+            setDialogState(() {
+              submitting = true;
+              inlineError = null;
+            });
+            try {
+              await widget.controller.updateUserScreenSecurity(
+                user.username,
+                forcePreventScreenshot: forceSs,
+                forcePreventScreenRecording: forceSr,
+              );
+              if (ctx.mounted) Navigator.pop(ctx, true);
+            } catch (e) {
+              if (ctx.mounted) {
+                setDialogState(() {
+                  submitting = false;
+                  inlineError = friendlyAdminError(e, fallback: '更新用户屏幕保护策略失败');
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            title: Text('单用户屏幕保护：${user.username}'),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 420, maxWidth: 460),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '仅对该账号生效，与服务器全局强制开关按逻辑或叠加（任一开启即生效）；保存后约 2 秒内自动推送至该用户在线客户端。',
+                    style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 12),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: forceSs,
+                    onChanged: submitting
+                        ? null
+                        : (v) => setDialogState(() => forceSs = v),
+                    title: const Text('单独强制禁止截屏'),
+                    subtitle: Text(
+                      globalFeatures.forcePreventScreenshot
+                          ? '当前服务器已全局强制禁止截屏（此项关闭后仍受全局策略约束）'
+                          : '开启后该用户无法在客户端设置中自行关闭禁止截屏',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: forceSr,
+                    onChanged: submitting
+                        ? null
+                        : (v) => setDialogState(() => forceSr = v),
+                    title: const Text('单独强制禁止录屏'),
+                    subtitle: Text(
+                      globalFeatures.forcePreventScreenRecording
+                          ? '当前服务器已全局强制禁止录屏（此项关闭后仍受全局策略约束）'
+                          : '开启后该用户无法在客户端设置中自行关闭禁止录屏',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      inlineError!,
+                      style: TextStyle(color: cs.error, fontSize: 13),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: submitting ? null : submit,
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('保存并推送'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (saved == true && mounted) {
+      _snack('已更新 ${user.username} 的单独屏幕保护策略，在线客户端将在约 2 秒内同步生效');
+    }
+  }
+
   Future<void> _toggleFeature({
     bool? showUsers,
     bool? showOnline,
@@ -806,7 +920,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   children: [
                     for (var i = 0; i < filtered.length; i++) ...[
                       if (i > 0) const Divider(height: 1),
-                      _buildUserRow(context, filtered[i], busy),
+                      _buildUserRow(context, filtered[i], snap.features, busy),
                     ],
                   ],
                 ),
@@ -815,7 +929,12 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _buildUserRow(BuildContext context, AdminUserItem u, bool busy) {
+  Widget _buildUserRow(
+    BuildContext context,
+    AdminUserItem u,
+    ServerFeaturesState globalFeatures,
+    bool busy,
+  ) {
     final cs = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
@@ -916,12 +1035,54 @@ class _DashboardPageState extends State<DashboardPage> {
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
+                if (u.forcePreventScreenshot)
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: cs.errorContainer.withValues(alpha: 0.7),
+                    avatar: Icon(
+                      Icons.screenshot_monitor_outlined,
+                      size: 14,
+                      color: cs.onErrorContainer,
+                    ),
+                    label: Text(
+                      '强制禁截屏',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cs.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                if (u.forcePreventScreenRecording)
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: cs.errorContainer.withValues(alpha: 0.7),
+                    avatar: Icon(
+                      Icons.videocam_off_outlined,
+                      size: 14,
+                      color: cs.onErrorContainer,
+                    ),
+                    label: Text(
+                      '强制禁录屏',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cs.onErrorContainer,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
+              OutlinedButton.icon(
+                onPressed: busy
+                    ? null
+                    : () => _showUserScreenSecurityDialog(u, globalFeatures),
+                icon: const Icon(Icons.security_outlined, size: 17),
+                label: const Text('屏幕保护'),
+              ),
+              const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: busy ? null : () => _showResetPasswordDialog(u),
                 icon: const Icon(Icons.lock_reset, size: 17),

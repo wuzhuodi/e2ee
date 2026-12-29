@@ -648,3 +648,64 @@ def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
                 "SELECT COUNT(*) FROM pending_messages WHERE group_id = ?", (gid,)
             ).fetchone()[0]
             assert rem == 0
+
+        # 4. 单用户独立强制防截屏/防录屏策略：仅对目标用户生效且与全局开关按 OR 叠加
+        import manage as manage_mod
+
+        monkeypatch.setattr(manage_mod, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(manage_mod, "DB_PATH", tmp_path / "chat.db")
+        monkeypatch.setattr(manage_mod, "ATTACHMENTS_DIR", tmp_path / "attachments")
+
+        res_bob = manage_mod.handle_admin_json_request(
+            {
+                "action": "set_user_security",
+                "username": "bob",
+                "force_prevent_screenshot": True,
+                "force_prevent_screen_recording": False,
+            }
+        )
+        assert res_bob["force_prevent_screenshot"] is True
+        assert res_bob["force_prevent_screen_recording"] is False
+        assert res_bob["effective"]["force_prevent_screenshot"] is True
+        assert res_bob["effective"]["force_prevent_screen_recording"] is False
+
+        # alice 不受 bob 单独设置影响
+        cfg_alice = client.get(
+            "/api/server-config", headers={"Authorization": f"Bearer {tok_a1}"}
+        ).json()
+        assert cfg_alice["force_prevent_screenshot"] is False
+        assert cfg_alice["force_prevent_screen_recording"] is False
+
+        # bob 的 /api/server-config、/api/users 与 WS auth_ok 均收到单独强制禁止截屏
+        cfg_bob = client.get(
+            "/api/server-config", headers={"Authorization": f"Bearer {tok_bob}"}
+        ).json()
+        assert cfg_bob["force_prevent_screenshot"] is True
+        assert cfg_bob["force_prevent_screen_recording"] is False
+        users_bob = client.get(
+            "/api/users", headers={"Authorization": f"Bearer {tok_bob}"}
+        ).json()
+        assert users_bob["force_prevent_screenshot"] is True
+        assert users_bob["force_prevent_screen_recording"] is False
+        with client.websocket_connect("/ws") as ws_bob:
+            ws_bob.send_text(json.dumps({"type": "auth", "token": tok_bob}))
+            auth_ok = json.loads(ws_bob.receive_text())
+            assert auth_ok["type"] == "auth_ok"
+            assert auth_ok["force_prevent_screenshot"] is True
+            assert auth_ok["force_prevent_screen_recording"] is False
+
+        # 全局开启禁止录屏后，bob 叠加为两项全开启，alice 仅禁止录屏开启
+        manage_mod.handle_admin_json_request(
+            {"action": "set_features", "force_prevent_screen_recording": True}
+        )
+        cfg_bob2 = client.get(
+            "/api/server-config", headers={"Authorization": f"Bearer {tok_bob}"}
+        ).json()
+        assert cfg_bob2["force_prevent_screenshot"] is True
+        assert cfg_bob2["force_prevent_screen_recording"] is True
+        assert cfg_bob2["force_screen_security"] is True
+        cfg_alice2 = client.get(
+            "/api/server-config", headers={"Authorization": f"Bearer {tok_a1}"}
+        ).json()
+        assert cfg_alice2["force_prevent_screenshot"] is False
+        assert cfg_alice2["force_prevent_screen_recording"] is True

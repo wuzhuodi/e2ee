@@ -8,8 +8,10 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .db import (
     get_conn,
+    get_effective_server_features_for_user,
     get_known_contact_ids,
     get_server_features,
+    get_users_screen_security_map,
     record_user_contact,
     set_user_online_db,
 )
@@ -138,24 +140,52 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
-    """向全部在线客户端广播最新的服务器管理员功能开关。"""
-    payload = json.dumps(
-        {
-            "type": "server_config",
-            "show_users": bool(features.get("show_users")),
-            "show_online": bool(features.get("show_online")),
-            "force_prevent_screenshot": bool(features.get("force_prevent_screenshot")),
-            "force_prevent_screen_recording": bool(
-                features.get("force_prevent_screen_recording")
-            ),
-            "force_screen_security": bool(features.get("force_screen_security")),
-        }
-    )
-    for uid in list(manager.active.keys()):
+    """向全部在线客户端广播最新的服务器功能开关（叠加每个用户各自的独立强制策略）。"""
+    active_uids = list(manager.active.keys())
+    if not active_uids:
+        return
+    user_flags = await asyncio.to_thread(get_users_screen_security_map, active_uids)
+    global_ss = bool(features.get("force_prevent_screenshot"))
+    global_sr = bool(features.get("force_prevent_screen_recording"))
+    show_users = bool(features.get("show_users"))
+    show_online = bool(features.get("show_online"))
+    for uid in active_uids:
         ws = manager.get(uid)
         if ws is None:
             continue
+        u_ss, u_sr = user_flags.get(uid, (False, False))
+        eff_ss = global_ss or u_ss
+        eff_sr = global_sr or u_sr
+        payload = json.dumps(
+            {
+                "type": "server_config",
+                "show_users": show_users,
+                "show_online": show_online,
+                "force_prevent_screenshot": eff_ss,
+                "force_prevent_screen_recording": eff_sr,
+                "force_screen_security": eff_ss and eff_sr,
+            }
+        )
         await _safe_send(ws, payload)
+
+
+async def push_user_server_config(user_id: int) -> None:
+    """当单个用户的独立屏幕保护策略变更时，立即向其在线连接推送最新生效配置。"""
+    ws = manager.get(user_id)
+    if ws is None:
+        return
+    eff = await asyncio.to_thread(get_effective_server_features_for_user, user_id)
+    payload = json.dumps(
+        {
+            "type": "server_config",
+            "show_users": eff["show_users"],
+            "show_online": eff["show_online"],
+            "force_prevent_screenshot": eff["force_prevent_screenshot"],
+            "force_prevent_screen_recording": eff["force_prevent_screen_recording"],
+            "force_screen_security": eff["force_screen_security"],
+        }
+    )
+    await _safe_send(ws, payload)
 
 
 async def broadcast_users_updated() -> None:
@@ -255,7 +285,9 @@ async def handle_ws(
     except Exception:
         pass
     try:
-        features = await asyncio.to_thread(get_server_features)
+        features = await asyncio.to_thread(
+            get_effective_server_features_for_user, user_id
+        )
         if already_accepted:
             await _safe_send(
                 ws,

@@ -273,6 +273,20 @@ def init_db() -> None:
         if "target_group_id" not in att_cols:
             conn.execute("ALTER TABLE attachments ADD COLUMN target_group_id TEXT")
 
+        # 2.7 兼容旧库：补全 users 单用户独立强制防截屏 / 防录屏列
+        user_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "force_prevent_screenshot" not in user_cols:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN force_prevent_screenshot INTEGER NOT NULL DEFAULT 0"
+            )
+        if "force_prevent_screen_recording" not in user_cols:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN force_prevent_screen_recording INTEGER NOT NULL DEFAULT 0"
+            )
+
         # 3. 初始化服务器管理员独立功能开关（含旧键 force_screen_security 平滑迁移到独立两项）
         conn.execute(
             "INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, '1')",
@@ -620,11 +634,119 @@ def _read_features_from_conn(conn: sqlite3.Connection) -> dict[str, bool]:
 
 
 def get_server_features(conn: sqlite3.Connection | None = None) -> dict[str, bool]:
-    """读取管理员配置的独立功能开关。"""
+    """读取管理员配置的全局独立功能开关。"""
     if conn is not None:
         return _read_features_from_conn(conn)
     with get_conn() as c:
         return _read_features_from_conn(c)
+
+
+def get_effective_server_features_for_user(
+    user_id: int,
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, bool]:
+    """计算指定用户的最终生效功能开关（全局强制开关与单用户强制开关按逻辑或叠加）。"""
+    def _query(c: sqlite3.Connection) -> dict[str, bool]:
+        base = _read_features_from_conn(c)
+        row = c.execute(
+            "SELECT force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        user_ss = bool(row["force_prevent_screenshot"]) if row is not None else False
+        user_sr = bool(row["force_prevent_screen_recording"]) if row is not None else False
+        eff_ss = base["force_prevent_screenshot"] or user_ss
+        eff_sr = base["force_prevent_screen_recording"] or user_sr
+        return {
+            "show_users": base["show_users"],
+            "show_online": base["show_online"],
+            "force_prevent_screenshot": eff_ss,
+            "force_prevent_screen_recording": eff_sr,
+            "force_screen_security": eff_ss and eff_sr,
+        }
+
+    if conn is not None:
+        return _query(conn)
+    with get_conn() as c:
+        return _query(c)
+
+
+def get_users_screen_security_map(
+    user_ids: list[int],
+    conn: sqlite3.Connection | None = None,
+) -> dict[int, tuple[bool, bool]]:
+    """批量查询一组用户的单用户强制防截屏/防录屏标志。"""
+    if not user_ids:
+        return {}
+
+    def _query(c: sqlite3.Connection) -> dict[int, tuple[bool, bool]]:
+        placeholders = ",".join("?" for _ in user_ids)
+        rows = c.execute(
+            f"SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE id IN ({placeholders})",
+            tuple(user_ids),
+        ).fetchall()
+        return {
+            int(r["id"]): (
+                bool(r["force_prevent_screenshot"]),
+                bool(r["force_prevent_screen_recording"]),
+            )
+            for r in rows
+        }
+
+    if conn is not None:
+        return _query(conn)
+    with get_conn() as c:
+        return _query(c)
+
+
+def set_user_screen_security(
+    username: str,
+    *,
+    force_prevent_screenshot: bool | None = None,
+    force_prevent_screen_recording: bool | None = None,
+) -> dict:
+    """设置单个用户的独立强制禁止截屏/录屏策略，并入队即时推送事件。"""
+    target = username.strip()
+    if not target:
+        raise ValueError("用户名不能为空")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE username = ?",
+            (target,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"用户 {target} 不存在")
+        uid = int(row["id"])
+        next_ss = (
+            bool(force_prevent_screenshot)
+            if force_prevent_screenshot is not None
+            else bool(row["force_prevent_screenshot"])
+        )
+        next_sr = (
+            bool(force_prevent_screen_recording)
+            if force_prevent_screen_recording is not None
+            else bool(row["force_prevent_screen_recording"])
+        )
+        conn.execute(
+            """
+            UPDATE users
+            SET force_prevent_screenshot = ?, force_prevent_screen_recording = ?
+            WHERE id = ?
+            """,
+            (1 if next_ss else 0, 1 if next_sr else 0, uid),
+        )
+        enqueue_admin_event(
+            "user_config_updated",
+            {"user_id": uid, "username": target},
+            conn=conn,
+        )
+        effective = get_effective_server_features_for_user(uid, conn=conn)
+    return {
+        "user_id": uid,
+        "username": target,
+        "force_prevent_screenshot": next_ss,
+        "force_prevent_screen_recording": next_sr,
+        "effective": effective,
+    }
 
 
 def set_server_features(

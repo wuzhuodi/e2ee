@@ -204,6 +204,8 @@ class AdminUserItem {
     required this.activeSessions,
     required this.pendingCount,
     required this.hasKeyBundle,
+    this.forcePreventScreenshot = false,
+    this.forcePreventScreenRecording = false,
   });
 
   factory AdminUserItem.fromJson(Map<String, dynamic> j) {
@@ -216,6 +218,8 @@ class AdminUserItem {
       activeSessions: (j['active_sessions'] as num?)?.toInt() ?? 0,
       pendingCount: (j['pending_count'] as num?)?.toInt() ?? 0,
       hasKeyBundle: j['has_keys'] == true,
+      forcePreventScreenshot: j['force_prevent_screenshot'] == true,
+      forcePreventScreenRecording: j['force_prevent_screen_recording'] == true,
     );
   }
 
@@ -227,6 +231,8 @@ class AdminUserItem {
   final int activeSessions;
   final int pendingCount;
   final bool hasKeyBundle;
+  final bool forcePreventScreenshot;
+  final bool forcePreventScreenRecording;
 }
 
 class AdminGroupItem {

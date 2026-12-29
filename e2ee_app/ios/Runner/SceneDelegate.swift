@@ -33,18 +33,14 @@ class SceneDelegate: FlutterSceneDelegate {
     }
   }
 
+  // 注意：FlutterSceneDelegate 未实现 UIWindowSceneDelegate 的该可选方法，绝不可调用 super.windowScene(...)，
+  // 否则会在 iOS 启动时触发 unrecognized selector 闪退。
   override func windowScene(
     _ windowScene: UIWindowScene,
     didUpdate previousCoordinateSpace: UICoordinateSpace,
     interfaceOrientation previousInterfaceOrientation: UIInterfaceOrientation,
     traitCollection previousTraitCollection: UITraitCollection
   ) {
-    super.windowScene(
-      windowScene,
-      didUpdate: previousCoordinateSpace,
-      interfaceOrientation: previousInterfaceOrientation,
-      traitCollection: previousTraitCollection
-    )
     if let window = self.window {
       secureTextField?.frame = window.bounds
       recordingShieldWindow?.frame = window.bounds
