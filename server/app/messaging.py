@@ -6,6 +6,7 @@ import logging
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from . import security
 from .db import (
     get_conn,
     get_effective_server_features_for_user,
@@ -22,23 +23,26 @@ logger = logging.getLogger("uvicorn")
 MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
 # 单用户离线暂存队列上限，防止异常堆积占满磁盘。
 MAX_PENDING_PER_USER = 500
-# 强制屏幕保护（全局或单用户）开启时，客户端必须声明支持此能力才允许登录/连接
+# 强制屏幕保护（全局或单用户）开启时，客户端必须声明支持此全部能力才允许登录/连接
 REQUIRED_SCREEN_SECURITY_CAP = "split_force_screen_security"
+REQUIRED_WATERMARK_CAP = "implicit_watermark"
+REQUIRED_SCREEN_SECURITY_CAPS: frozenset[str] = frozenset(
+    {REQUIRED_SCREEN_SECURITY_CAP, REQUIRED_WATERMARK_CAP}
+)
 WS_CLOSE_UPGRADE_REQUIRED = 4426
 UPGRADE_REQUIRED_DETAIL = (
-    "当前服务器已开启强制屏幕保护，请将 E2EE App 升级至 v1.4.0 及以上版本后再使用"
+    "当前服务器已开启强制屏幕保护（含暗纹防泄密水印），请将 E2EE App 升级至最新版本后再使用"
 )
 
 
 class ConnectionManager:
-    """维护 user_id -> WebSocket 的在线映射与在线状态订阅（单进程内存）。"""
+    """维护 user_id -> WebSocket 的在线映射（单进程内存）。"""
 
     def __init__(self) -> None:
         self.active: dict[int, WebSocket] = {}
         self.usernames: dict[int, str] = {}
         self.token_hashes: dict[int, str] = {}
         self.client_caps: dict[int, set[str]] = {}
-        self.watched: dict[int, set[str]] = {}
 
     async def connect(
         self,
@@ -58,7 +62,6 @@ class ConnectionManager:
             self.usernames[user_id] = username
         self.token_hashes[user_id] = token_hash
         self.client_caps[user_id] = set(client_caps or ())
-        self.watched.setdefault(user_id, set())
         if old is not None and old is not ws:
             try:
                 await old.close(code=4000)
@@ -72,29 +75,19 @@ class ConnectionManager:
             self.usernames.pop(user_id, None)
             self.token_hashes.pop(user_id, None)
             self.client_caps.pop(user_id, None)
-            self.watched.pop(user_id, None)
             return True
         return False
 
     def supports_screen_security_policy(self, user_id: int) -> bool:
-        return REQUIRED_SCREEN_SECURITY_CAP in self.client_caps.get(user_id, set())
+        return REQUIRED_SCREEN_SECURITY_CAPS.issubset(
+            self.client_caps.get(user_id, set())
+        )
 
     def get(self, user_id: int) -> WebSocket | None:
         return self.active.get(user_id)
 
     def is_online(self, user_id: int) -> bool:
         return user_id in self.active
-
-    def set_watched(self, user_id: int, usernames: list[str] | set[str]) -> None:
-        if user_id not in self.active:
-            return
-        cleaned = {
-            u.strip()
-            for u in usernames
-            if isinstance(u, str) and u.strip()
-        }
-        # 限制单连接最多订阅 200 个联系人，防止内存膨胀
-        self.watched[user_id] = set(list(cleaned)[:200])
 
 
 manager = ConnectionManager()
@@ -109,15 +102,17 @@ def _query_presence_targets_sync(user_id: int) -> tuple[dict[str, bool], set[int
         return features, known_uids
 
 
-async def _safe_send(ws: WebSocket, payload: str) -> None:
-    """安全发送文本帧：失败时尝试关闭套接字，由 handle_ws 的 finally 统一执行 disconnect 与离线同步，防止幽灵在线。"""
+async def _safe_send(ws: WebSocket, payload: str) -> bool:
+    """安全发送文本帧：成功返回 True；失败时关闭套接字并返回 False，供上层立即中止循环并防止幽灵在线。"""
     try:
         await ws.send_text(payload)
+        return True
     except Exception:
         try:
             await ws.close(code=1011)
         except Exception:
             pass
+        return False
 
 
 async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
@@ -404,20 +399,31 @@ async def _handle_client_message(
 ) -> None:
     msg_type = data.get("type")
     if msg_type == "ping":
+        if not security.check_and_record_ws_event(user_id, "ping"):
+            return
         await _safe_send(ws, json.dumps({"type": "pong"}))
     elif msg_type == "message":
+        if not security.check_and_record_ws_event(user_id, "message"):
+            msg_id = data.get("id")
+            err = {"type": "error", "detail": "发送消息过于频繁，请稍后再试"}
+            if isinstance(msg_id, str) and msg_id:
+                err["id"] = msg_id
+            await _safe_send(ws, json.dumps(err))
+            return
         await _handle_send(ws, user_id, username, data)
     elif msg_type == "ack":
         await _handle_ack(user_id, data)
     elif msg_type == "sync_pending":
+        if not security.check_and_record_ws_event(user_id, "sync_pending"):
+            await _safe_send(
+                ws,
+                json.dumps({"type": "error", "detail": "同步消息过于频繁，请稍后再试"}),
+            )
+            return
         await _deliver_pending(user_id, ws)
     elif msg_type == "watch_presence":
-        names = data.get("usernames")
-        if isinstance(names, list):
-            manager.set_watched(
-                user_id,
-                [u for u in names if isinstance(u, str)],
-            )
+        # 兼容性保留空处理：实际在线状态推送严格由服务端基于 show_users / 真实联系人边计算，禁止客户端任意订阅
+        security.check_and_record_ws_event(user_id, "watch_presence")
 
 
 def _validate_and_store_send_sync(
@@ -428,11 +434,11 @@ def _validate_and_store_send_sync(
     ciphertext: bytes,
     group_id: str | None,
 ) -> tuple[str, int | None, bytes | None]:
-    """在工作线程中一次性完成目标校验、群权限校验、通信关系记录与离线队列幂等持久化。
+    """在工作线程中使用 BEGIN IMMEDIATE 事务一次性完成目标校验、群权限校验、队列上限检查与幂等持久化。
 
     返回 `(status, to_user_id, canonical_ciphertext)`。
     """
-    with get_conn() as conn:
+    with get_conn(immediate=True) as conn:
         to_row = conn.execute(
             "SELECT id FROM users WHERE username = ?", (to_username,)
         ).fetchone()
@@ -475,7 +481,7 @@ def _validate_and_store_send_sync(
         ).fetchone()[0]
         if count >= MAX_PENDING_PER_USER:
             return "queue_full", to_user_id, None
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT OR IGNORE INTO pending_messages
                 (msg_id, to_user_id, from_user_id, ciphertext, group_id)
@@ -483,6 +489,22 @@ def _validate_and_store_send_sync(
             """,
             (msg_id, to_user_id, from_user_id, ciphertext, group_id),
         )
+        if cur.rowcount == 0:
+            reread = conn.execute(
+                """
+                SELECT from_user_id, ciphertext
+                FROM pending_messages
+                WHERE msg_id = ? AND to_user_id = ?
+                """,
+                (msg_id, to_user_id),
+            ).fetchone()
+            if reread is None:
+                return "duplicate_conflict", to_user_id, None
+            if int(reread["from_user_id"]) != from_user_id:
+                return "duplicate_conflict", to_user_id, None
+            record_user_contact(from_user_id, to_user_id, conn=conn)
+            return "ok", to_user_id, bytes(reread["ciphertext"])
+
         record_user_contact(from_user_id, to_user_id, conn=conn)
         return "ok", to_user_id, ciphertext
 
@@ -583,31 +605,41 @@ async def _handle_send(
     await _safe_send(sender_ws, json.dumps({"type": "sent", "id": msg_id}))
 
 
-def _fetch_pending_sync(user_id: int) -> list[dict]:
+_PENDING_BATCH_SIZE = 50
+
+
+def _fetch_pending_batch_sync(
+    user_id: int,
+    *,
+    after_id: int = 0,
+    limit: int = _PENDING_BATCH_SIZE,
+) -> list[tuple[int, dict]]:
     with get_conn() as conn:
-        conn.execute(
-            """
-            DELETE FROM pending_messages
-            WHERE to_user_id = ?
-              AND group_id IS NOT NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM group_members gm
-                  WHERE gm.group_id = pending_messages.group_id
-                    AND gm.user_id = pending_messages.to_user_id
-              )
-            """,
-            (user_id,),
-        )
+        if after_id == 0:
+            conn.execute(
+                """
+                DELETE FROM pending_messages
+                WHERE to_user_id = ?
+                  AND group_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM group_members gm
+                      WHERE gm.group_id = pending_messages.group_id
+                        AND gm.user_id = pending_messages.to_user_id
+                  )
+                """,
+                (user_id,),
+            )
         rows = conn.execute(
             """
-            SELECT pm.msg_id, pm.ciphertext, pm.group_id, u.username AS from_username
+            SELECT pm.id, pm.msg_id, pm.ciphertext, pm.group_id, u.username AS from_username
             FROM pending_messages pm JOIN users u ON u.id = pm.from_user_id
-            WHERE pm.to_user_id = ?
+            WHERE pm.to_user_id = ? AND pm.id > ?
             ORDER BY pm.id
+            LIMIT ?
             """,
-            (user_id,),
+            (user_id, after_id, limit),
         ).fetchall()
-    out: list[dict] = []
+    out: list[tuple[int, dict]] = []
     for row in rows:
         item = {
             "type": "message",
@@ -618,19 +650,34 @@ def _fetch_pending_sync(user_id: int) -> list[dict]:
         }
         if row["group_id"]:
             item["group_id"] = row["group_id"]
-        out.append(item)
+        out.append((int(row["id"]), item))
     return out
 
 
 async def _deliver_pending(user_id: int, ws: WebSocket) -> None:
-    """分批推送该用户未投递密文（统一走 _safe_send，每 50 条让出事件循环防尖峰阻塞）。"""
-    items = await asyncio.to_thread(_fetch_pending_sync, user_id)
-    for idx, payload in enumerate(items):
+    """按 50 条分页增量拉取并推送未投递密文，避免单次全量 Base64 编码峰值内存占用；发送失败即刻中止。"""
+    after_id = 0
+    while True:
         if manager.get(user_id) is not ws:
             break
-        await _safe_send(ws, json.dumps(payload))
-        if (idx + 1) % 50 == 0:
-            await asyncio.sleep(0)
+        batch = await asyncio.to_thread(
+            _fetch_pending_batch_sync,
+            user_id,
+            after_id=after_id,
+            limit=_PENDING_BATCH_SIZE,
+        )
+        if not batch:
+            break
+        for row_id, payload in batch:
+            if manager.get(user_id) is not ws:
+                return
+            ok = await _safe_send(ws, json.dumps(payload))
+            if not ok:
+                return
+            after_id = row_id
+        if len(batch) < _PENDING_BATCH_SIZE:
+            break
+        await asyncio.sleep(0)
 
 
 def _delete_acked_sync(user_id: int, valid_ids: list[str]) -> None:

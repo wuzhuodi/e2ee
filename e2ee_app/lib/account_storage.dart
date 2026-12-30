@@ -45,27 +45,94 @@ class AccountStorageMigrator {
   AccountStorageMigrator._();
 
   static const _storage = FlutterSecureStorage();
+  static final Map<String, Future<void>> _inFlight = {};
 
   static String legacySignalOwnerKey(String username) =>
       'legacy_signal_owner_$username';
 
-  /// 解锁前调用（幂等）：原样搬迁无需密钥即可移动的条目，Signal 密钥待解锁后再重加密迁移。
+  /// 记录由本机旧版迁移明确授权给 [storageId] 的原明文用户名，作为 AAD 兼容校验的可信本地锚点。
+  static String legacyAadOwnerKey(String storageId) =>
+      'legacy_aad_owner_$storageId';
+
+  /// 解锁前调用（幂等且并发串行）：原样搬迁无需密钥即可移动的条目，Signal 密钥待解锁后再重加密迁移。
   static Future<void> adoptLegacyIfNeeded({
     required String username,
     required String storageId,
+    @visibleForTesting Map<String, String>? debugMemoryStore,
+    @visibleForTesting bool? debugHasLegacyDbFile,
+    @visibleForTesting
+    Future<void> Function(String fromId, String toId)? debugRenameDb,
+  }) {
+    if (username.isEmpty || username == storageId) {
+      return Future<void>.value();
+    }
+    final existing = _inFlight[storageId];
+    if (existing != null && debugMemoryStore == null) {
+      return existing;
+    }
+    final fut = _adoptLegacyImpl(
+      username: username,
+      storageId: storageId,
+      debugMemoryStore: debugMemoryStore,
+      debugHasLegacyDbFile: debugHasLegacyDbFile,
+      debugRenameDb: debugRenameDb,
+    );
+    if (debugMemoryStore == null) {
+      _inFlight[storageId] = fut;
+      fut.whenComplete(() {
+        if (identical(_inFlight[storageId], fut)) {
+          _inFlight.remove(storageId);
+        }
+      });
+    }
+    return fut;
+  }
+
+  static Future<void> _adoptLegacyImpl({
+    required String username,
+    required String storageId,
+    Map<String, String>? debugMemoryStore,
+    bool? debugHasLegacyDbFile,
+    Future<void> Function(String fromId, String toId)? debugRenameDb,
   }) async {
-    if (username.isEmpty || username == storageId) return;
-    try {
-      if (await _storage.containsKey(key: 'vault_meta_$storageId') ||
-          await _storage.containsKey(key: 'db_key_$storageId')) {
+    Future<bool> containsKey(String key) async {
+      if (debugMemoryStore != null) return debugMemoryStore.containsKey(key);
+      return _storage.containsKey(key: key);
+    }
+
+    Future<Map<String, String>> readAll() async {
+      if (debugMemoryStore != null) return Map<String, String>.from(debugMemoryStore);
+      return _storage.readAll();
+    }
+
+    Future<void> writeKey(String key, String value) async {
+      if (debugMemoryStore != null) {
+        debugMemoryStore[key] = value;
         return;
       }
-      final all = await _storage.readAll();
+      await _storage.write(key: key, value: value);
+    }
+
+    Future<void> deleteKey(String key) async {
+      if (debugMemoryStore != null) {
+        debugMemoryStore.remove(key);
+        return;
+      }
+      await _storage.delete(key: key);
+    }
+
+    try {
+      if (await containsKey('vault_meta_$storageId') ||
+          await containsKey('db_key_$storageId')) {
+        return;
+      }
+      final all = await readAll();
       final hasLegacyVault = all.containsKey('vault_meta_$username');
       final hasLegacyDbKey = all.containsKey('db_key_$username');
       final signalPrefix = '$username/';
       final hasLegacySignal = all.keys.any((k) => k.startsWith(signalPrefix));
-      final hasLegacyDbFile = await ChatDatabase.databaseExists(username);
+      final hasLegacyDbFile = debugHasLegacyDbFile ??
+          await ChatDatabase.databaseExists(username);
       if (!hasLegacyVault &&
           !hasLegacyDbKey &&
           !hasLegacySignal &&
@@ -73,8 +140,13 @@ class AccountStorageMigrator {
         return;
       }
 
+      // 先落盘可信的本地 AAD 归属锚点，确保即便迁移中途中断，已搬迁的保险库/PIN 信封仍可完成安全解包。
+      if (hasLegacyVault || all.containsKey('pin_wrapped_dek_$username')) {
+        await writeKey(legacyAadOwnerKey(storageId), username);
+      }
+
       // 保险库与 PIN 信封的 AAD 绑定了旧用户名，记录 aad_name 以便继续正常解包；
-      // 下次修改主密码 / 重设 PIN 时会以新的存储 ID 重新封装。
+      // 首次成功解锁后将立即以新的存储 ID 重新封装并移除该旧字段。
       Future<void> moveEnvelope(String oldKey, String newKey) async {
         final raw = all[oldKey];
         if (raw == null) return;
@@ -86,15 +158,15 @@ class AccountStorageMigrator {
             value = jsonEncode(decoded);
           }
         } catch (_) {}
-        await _storage.write(key: newKey, value: value);
-        await _storage.delete(key: oldKey);
+        await writeKey(newKey, value);
+        await deleteKey(oldKey);
       }
 
       Future<void> moveRaw(String oldKey, String newKey) async {
         final raw = all[oldKey];
         if (raw == null) return;
-        await _storage.write(key: newKey, value: raw);
-        await _storage.delete(key: oldKey);
+        await writeKey(newKey, raw);
+        await deleteKey(oldKey);
       }
 
       await moveEnvelope('vault_meta_$username', 'vault_meta_$storageId');
@@ -104,20 +176,23 @@ class AccountStorageMigrator {
       await moveRaw('master_fail_state_$username', 'master_fail_state_$storageId');
       // 生物解锁元数据内已记录硬件密钥别名，可直接搬迁
       await moveRaw('bio_wrapped_dek_$username', 'bio_wrapped_dek_$storageId');
-      await _storage.delete(key: 'bio_wrap_secret_$username');
+      if (all.containsKey('bio_wrap_secret_$username')) {
+        await deleteKey('bio_wrap_secret_$username');
+      }
       await moveRaw('vault_prefs_$username', 'vault_prefs_$storageId');
       await moveRaw('onboarding_done_$username', 'onboarding_done_$storageId');
       await moveRaw('db_key_$username', 'db_key_$storageId');
 
       if (hasLegacyDbFile) {
-        await ChatDatabase.renameDatabaseFiles(username, storageId);
+        if (debugRenameDb != null) {
+          await debugRenameDb(username, storageId);
+        } else {
+          await ChatDatabase.renameDatabaseFiles(username, storageId);
+        }
       }
       if (hasLegacySignal &&
           !all.containsKey(legacySignalOwnerKey(username))) {
-        await _storage.write(
-          key: legacySignalOwnerKey(username),
-          value: storageId,
-        );
+        await writeKey(legacySignalOwnerKey(username), storageId);
       }
     } catch (e) {
       debugPrint('迁移旧版本地账号数据失败: $e');

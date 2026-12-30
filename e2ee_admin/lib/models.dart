@@ -95,6 +95,7 @@ class HostKeyPromptInfo {
     required this.port,
     required this.keyType,
     required this.fingerprint,
+    this.previousKeyType,
     this.previousFingerprint,
   });
 
@@ -102,10 +103,12 @@ class HostKeyPromptInfo {
   final int port;
   final String keyType;
   final String fingerprint;
+  final String? previousKeyType;
   final String? previousFingerprint;
 
   bool get isChanged =>
-      previousFingerprint != null && previousFingerprint != fingerprint;
+      (previousFingerprint != null && previousFingerprint != fingerprint) ||
+      (previousKeyType != null && previousKeyType != keyType);
 }
 
 class ServerOverview {

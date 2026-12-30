@@ -40,14 +40,13 @@ class _LoginPageState extends State<LoginPage> {
     if (mounted) setState(() {});
   }
 
-  /// 是否为非本机（非 127.0.0.1 / localhost / ::1）的明文 HTTP 地址。
+  /// 是否为公网明文 HTTP 地址（排除本机回环及 RFC1918/IPv6 本地私有地址，与 Api.validateServerBaseUrl 保持一致）。
   bool get _isInsecureRemoteHttp {
     final raw = _server.text.trim();
     if (!raw.toLowerCase().startsWith('http://')) return false;
     final uri = Uri.tryParse(raw);
     if (uri == null || uri.host.isEmpty) return false;
-    final host = uri.host.toLowerCase();
-    return host != '127.0.0.1' && host != 'localhost' && host != '::1';
+    return !Api.isLocalOrPrivateHost(uri.host);
   }
 
   /// 冷启动检查已保存的登录态：
@@ -106,9 +105,14 @@ class _LoginPageState extends State<LoginPage> {
           serverBase: sessionInfo.base,
           storageId:
               accountStorageId(sessionInfo.base, sessionInfo.username),
-          onBeforeResetLocalData: () =>
-              Api(sessionInfo.base, sessionInfo.token)
-                  .clearServerConversations(),
+          onBeforeResetLocalData: () async {
+            final tempApi = Api(sessionInfo.base, sessionInfo.token);
+            try {
+              await tempApi.clearServerConversations();
+            } finally {
+              tempApi.close();
+            }
+          },
           onUnlocked: (unlockContext, vaultSession) async {
             try {
               final client = await ChatClient.openUnlocked(
@@ -141,8 +145,9 @@ class _LoginPageState extends State<LoginPage> {
             }
           },
           onSwitchAccount: (unlockContext) async {
-            // 先尽力吊销旧令牌，再清理本地会话与原账号强制屏幕策略
-            unawaited(Api(sessionInfo.base, sessionInfo.token).logout());
+            // 先尽力吊销旧令牌（logout 已使用一次性客户端），再清理本地会话与原账号强制屏幕策略
+            final tempApi = Api(sessionInfo.base, sessionInfo.token);
+            unawaited(tempApi.logout().whenComplete(tempApi.close));
             await ScreenSecurity.clearServerPolicy();
             await ChatClient.clearSavedSession();
             if (!unlockContext.mounted) return;

@@ -41,20 +41,25 @@ import UserNotifications
       )
       self.screenSecurityChannel = screenChannel
       screenChannel.setMethodCallHandler { call, result in
-        guard call.method == "applyScreenSecurity" else {
-          result(FlutterMethodNotImplemented)
-          return
-        }
-        let args = call.arguments as? [String: Any]
-        let ss = (args?["preventScreenshot"] as? Bool) ?? true
-        let sr = (args?["preventScreenRecording"] as? Bool) ?? true
-        DispatchQueue.main.async {
-          for scene in UIApplication.shared.connectedScenes {
-            if let sd = scene.delegate as? SceneDelegate {
-              sd.updateScreenSecurity(preventScreenshot: ss, preventScreenRecording: sr)
+        switch call.method {
+        case "applyScreenSecurity":
+          let args = call.arguments as? [String: Any]
+          let ss = (args?["preventScreenshot"] as? Bool) ?? true
+          let sr = (args?["preventScreenRecording"] as? Bool) ?? true
+          DispatchQueue.main.async {
+            for scene in UIApplication.shared.connectedScenes {
+              if let sd = scene.delegate as? SceneDelegate {
+                sd.updateScreenSecurity(preventScreenshot: ss, preventScreenRecording: sr)
+              }
             }
+            result(true)
           }
-          result(true)
+        case "getScreenRecordingState":
+          DispatchQueue.main.async {
+            result(UIScreen.main.isCaptured)
+          }
+        default:
+          result(FlutterMethodNotImplemented)
         }
       }
     }
@@ -149,8 +154,10 @@ import UserNotifications
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         DispatchQueue.main.async {
-          if status == errSecSuccess, let data = item as? Data {
-            result(data.base64EncodedString())
+          if status == errSecSuccess, var data = item as? Data {
+            let encoded = data.base64EncodedString()
+            data.resetBytes(in: 0..<data.count)
+            result(encoded)
           } else if status == errSecItemNotFound {
             // .biometryCurrentSet 会在指纹/面容集合变更后由系统自动使该 Keychain 项失效
             result(FlutterError(
@@ -162,8 +169,8 @@ import UserNotifications
             result(FlutterError(code: "AUTH_FAILED", message: "生物验证未通过或已取消", details: nil))
           } else {
             result(FlutterError(
-              code: "KEY_INVALIDATED",
-              message: "生物验证密钥不可用，请使用本地主密码解锁",
+              code: "CRYPTO_ERROR",
+              message: "读取生物验证密钥失败，请重试或使用本地主密码解锁",
               details: "OSStatus=\(status)"
             ))
           }

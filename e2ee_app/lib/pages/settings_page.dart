@@ -247,7 +247,12 @@ class _SettingsPageState extends State<SettingsPage> {
               inlineError = null;
             });
             try {
-              await VaultManager.instance.enablePinUnlock(_user, pwd, pin);
+              await VaultManager.instance.enablePinUnlock(
+                _user,
+                pwd,
+                pin,
+                serverBase: widget.client.base,
+              );
               if (ctx.mounted) Navigator.pop(ctx, true);
             } catch (e) {
               debugPrint('设置 PIN 码失败: $e');
@@ -400,7 +405,11 @@ class _SettingsPageState extends State<SettingsPage> {
 
     setState(() => _busy = true);
     try {
-      await VaultManager.instance.enableBiometricUnlock(_user, pwd);
+      await VaultManager.instance.enableBiometricUnlock(
+        _user,
+        pwd,
+        serverBase: widget.client.base,
+      );
       await _loadCapabilities();
       return true;
     } catch (e) {
@@ -487,7 +496,12 @@ class _SettingsPageState extends State<SettingsPage> {
               inlineError = null;
             });
             try {
-              await VaultManager.instance.changePassword(_user, oldPwd, newPwd);
+              await VaultManager.instance.changePassword(
+                _user,
+                oldPwd,
+                newPwd,
+                serverBase: widget.client.base,
+              );
               if (ctx.mounted) Navigator.pop(ctx, true);
             } catch (e) {
               debugPrint('修改主密码失败: $e');
@@ -700,7 +714,11 @@ class _SettingsPageState extends State<SettingsPage> {
 
     setState(() => _busy = true);
     try {
-      final verifySession = await VaultManager.instance.unlock(_user, pwd);
+      final verifySession = await VaultManager.instance.unlock(
+        _user,
+        pwd,
+        serverBase: widget.client.base,
+      );
       verifySession.lock();
     } catch (e) {
       debugPrint('清除数据主密码校验失败: $e');

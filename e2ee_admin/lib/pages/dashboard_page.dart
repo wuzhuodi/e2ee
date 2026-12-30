@@ -323,8 +323,18 @@ class _DashboardPageState extends State<DashboardPage> {
     pwdCtrl.dispose();
 
     if (updatedPwd == null || !mounted) return;
-    await Clipboard.setData(ClipboardData(text: updatedPwd));
-    _snack('已重置 ${user.username} 的密码，并将新密码复制到剪贴板');
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已重置 ${user.username} 的密码'),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: '复制新密码',
+          onPressed: () {
+            Clipboard.setData(ClipboardData(text: updatedPwd));
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _confirmKickUser(AdminUserItem user) async {
@@ -945,7 +955,9 @@ class _DashboardPageState extends State<DashboardPage> {
             children: [
               CircleAvatar(
                 child: Text(
-                  u.username.characters.first.toUpperCase(),
+                  u.username.isEmpty
+                      ? '?'
+                      : u.username.characters.first.toUpperCase(),
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
               ),
@@ -1767,16 +1779,29 @@ class _DashboardPageState extends State<DashboardPage> {
               selected: {_logLines},
               onSelectionChanged: widget.controller.isLoadingLogs
                   ? null
-                  : (s) {
+                  : (s) async {
                       setState(() => _logLines = s.first);
-                      widget.controller.fetchServiceLogs(lines: s.first);
+                      try {
+                        await widget.controller.fetchServiceLogs(lines: s.first);
+                      } catch (e) {
+                        if (!mounted) return;
+                        _snack(friendlyAdminError(e));
+                      }
                     },
             ),
             const SizedBox(width: 10),
             OutlinedButton.icon(
               onPressed: widget.controller.isLoadingLogs
                   ? null
-                  : () => widget.controller.fetchServiceLogs(lines: _logLines),
+                  : () async {
+                      try {
+                        await widget.controller
+                            .fetchServiceLogs(lines: _logLines);
+                      } catch (e) {
+                        if (!mounted) return;
+                        _snack(friendlyAdminError(e));
+                      }
+                    },
               icon: const Icon(Icons.refresh, size: 18),
               label: const Text('刷新日志'),
             ),

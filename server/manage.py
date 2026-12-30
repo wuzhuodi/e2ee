@@ -82,8 +82,8 @@ def _format_bytes(num_bytes: int) -> str:
 def create_user(username: str, password: str | None) -> None:
     init_db()
     username = username.strip()
-    if not username:
-        print("用户名不能为空，已取消。")
+    if not username or len(username) > 64 or any(c.isspace() or ord(c) < 32 for c in username):
+        print("用户名格式无效（需为 1~64 位且不能包含空白或控制字符），已取消。")
         sys.exit(1)
     if password is None:
         password = getpass.getpass(f"为 {username} 设置密码: ")
@@ -421,13 +421,20 @@ def _perform_cleanup_counts(
 
     orphan_files = 0
     if ATTACHMENTS_DIR.is_dir():
+        import time as _time
+        now_ts = _time.time()
+        grace_seconds = 600.0  # 10 分钟宽限期，防止误删正在流式上传中的临时/新落盘文件
         with get_conn() as conn:
             valid_ids = {
                 r["id"] for r in conn.execute("SELECT id FROM attachments").fetchall()
             }
-        for f in ATTACHMENTS_DIR.glob("*.bin"):
-            if f.stem not in valid_ids:
+        for pattern in ("*.bin", "*.tmp"):
+            for f in ATTACHMENTS_DIR.glob(pattern):
+                if pattern == "*.bin" and f.stem in valid_ids:
+                    continue
                 try:
+                    if now_ts - f.stat().st_mtime < grace_seconds:
+                        continue
                     f.unlink(missing_ok=True)
                     orphan_files += 1
                 except OSError:

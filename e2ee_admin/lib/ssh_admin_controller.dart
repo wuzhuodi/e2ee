@@ -31,6 +31,14 @@ class SshAdminController extends ChangeNotifier {
   String? _statusMessage;
   Timer? _autoRefreshTimer;
   bool _autoRefreshEnabled = true;
+  bool _disposed = false;
+  int _snapshotSeq = 0;
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
 
   List<ServerProfile> get profiles => List.unmodifiable(_profiles);
   ServerProfile? get activeProfile => _activeProfile;
@@ -107,12 +115,26 @@ class SshAdminController extends ChangeNotifier {
         .join(':');
   }
 
+  /// 去除部署路径多余末尾斜杠（根目录 `/` 除外），便于校验与远端路径比对一致。
+  @visibleForTesting
+  static String normalizeAppDir(String value) {
+    var trimmed = value.trim();
+    while (trimmed.length > 1 && trimmed.endsWith('/')) {
+      trimmed = trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
   @visibleForTesting
   static void validateSafeAppDir(String value) {
     if (!value.startsWith('/') ||
         value.contains('..') ||
-        !RegExp(r'^/[A-Za-z0-9_./-]+$').hasMatch(value)) {
-      throw const AdminOperationException('服务端部署目录必须为合法绝对路径且不能包含 ..');
+        value.contains('//') ||
+        (value.length > 1 && value.endsWith('/')) ||
+        !RegExp(r'^/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$').hasMatch(value)) {
+      throw const AdminOperationException(
+        '服务端部署目录必须为规范绝对路径（不可含 ..、// 或末尾斜杠）',
+      );
     }
   }
 
@@ -145,8 +167,11 @@ class SshAdminController extends ChangeNotifier {
     required HostKeyVerifyCallback onVerifyHostKey,
   }) async {
     if (_connecting) return;
-    validateSafeAppDir(profile.appDir);
-    validateSafeServiceName(profile.serviceName);
+    final normalizedProfile = profile.copyWith(
+      appDir: normalizeAppDir(profile.appDir),
+    );
+    validateSafeAppDir(normalizedProfile.appDir);
+    validateSafeServiceName(normalizedProfile.serviceName);
 
     await disconnect();
     _connecting = true;
@@ -157,11 +182,11 @@ class SshAdminController extends ChangeNotifier {
     SSHClient? client;
     try {
       List<SSHKeyPair>? identities;
-      if (profile.authMode == SshAuthMode.privateKey) {
-        if (profile.privateKeyPath.isEmpty) {
+      if (normalizedProfile.authMode == SshAuthMode.privateKey) {
+        if (normalizedProfile.privateKeyPath.isEmpty) {
           throw const AdminOperationException('请选择本地 SSH 私钥文件');
         }
-        final keyFile = File(profile.privateKeyPath);
+        final keyFile = File(normalizedProfile.privateKeyPath);
         if (!await keyFile.exists()) {
           throw const AdminOperationException('指定的 SSH 私钥文件不存在');
         }
@@ -175,15 +200,20 @@ class SshAdminController extends ChangeNotifier {
       }
 
       final knownHosts = await _profileStore.loadKnownHosts();
-      final savedEntry = knownHosts[profile.hostPortKey];
+      final savedEntry = knownHosts[normalizedProfile.hostPortKey];
+      String? savedKeyType;
       String? savedFingerprint;
-      if (savedEntry != null && savedEntry.contains('|')) {
-        savedFingerprint = savedEntry.split('|').last;
+      if (savedEntry != null) {
+        final sep = savedEntry.indexOf('|');
+        if (sep > 0) {
+          savedKeyType = savedEntry.substring(0, sep);
+          savedFingerprint = savedEntry.substring(sep + 1);
+        }
       }
 
       socket = await SSHSocket.connect(
-        profile.host,
-        profile.port,
+        normalizedProfile.host,
+        normalizedProfile.port,
         timeout: const Duration(seconds: 12),
       );
 
@@ -192,10 +222,12 @@ class SshAdminController extends ChangeNotifier {
 
       client = SSHClient(
         socket,
-        username: profile.username,
+        username: normalizedProfile.username,
         identities: identities,
         onPasswordRequest:
-            profile.authMode == SshAuthMode.password ? () => secret : null,
+            normalizedProfile.authMode == SshAuthMode.password
+                ? () => secret
+                : null,
         onVerifyHostKey: (type, fingerprintBytes) async {
           final fp = _formatFingerprint(fingerprintBytes);
           if (isHostKeyMatched(
@@ -207,10 +239,11 @@ class SshAdminController extends ChangeNotifier {
           }
           final approved = await onVerifyHostKey(
             HostKeyPromptInfo(
-              host: profile.host,
-              port: profile.port,
+              host: normalizedProfile.host,
+              port: normalizedProfile.port,
               keyType: type,
               fingerprint: fp,
+              previousKeyType: savedKeyType,
               previousFingerprint: savedFingerprint,
             ),
           );
@@ -225,20 +258,19 @@ class SshAdminController extends ChangeNotifier {
       await client.authenticated.timeout(const Duration(seconds: 20));
       if (acceptedType != null && acceptedFp != null) {
         await _profileStore.trustHostKey(
-          hostPortKey: profile.hostPortKey,
+          hostPortKey: normalizedProfile.hostPortKey,
           keyType: acceptedType!,
           fingerprint: acceptedFp!,
         );
       }
 
       _ssh = client;
-      _activeProfile = profile;
-      await upsertProfile(profile, secret: secret);
+      _activeProfile = normalizedProfile;
 
-      // 监听底层连接意外断开
+      // 监听底层连接意外断开（带 _disposed 守卫）
       unawaited(
         client.done.then((_) {
-          if (identical(_ssh, client)) {
+          if (!_disposed && identical(_ssh, client)) {
             _ssh = null;
             _autoRefreshTimer?.cancel();
             _statusMessage = 'SSH 连接已断开';
@@ -247,7 +279,9 @@ class SshAdminController extends ChangeNotifier {
         }).catchError((_) {}),
       );
 
+      // 先校验远端代理与部署路径完全可用，成功后再持久化配置与凭据，防止坏配置落盘
       await refreshSnapshot();
+      await upsertProfile(normalizedProfile, secret: secret);
       await fetchServiceLogs(lines: 120);
       _configureAutoRefreshTimer();
     } catch (e) {
@@ -375,13 +409,15 @@ class SshAdminController extends ChangeNotifier {
   }
 
   Future<void> refreshSnapshot({bool silent = false}) async {
-    if (!isConnected) return;
+    if (!isConnected || _disposed) return;
+    final reqSeq = ++_snapshotSeq;
     if (!silent) {
       _busy = true;
       notifyListeners();
     }
     try {
       final data = await _invokeAgent('snapshot');
+      if (_disposed || reqSeq != _snapshotSeq) return;
       _snapshot = DashboardSnapshot.fromJson(data);
     } catch (e) {
       if (!silent) rethrow;
@@ -395,10 +431,13 @@ class SshAdminController extends ChangeNotifier {
   }
 
   Future<T> _runMutation<T>(Future<T> Function() fn) async {
+    _snapshotSeq++;
     _busy = true;
     notifyListeners();
     try {
-      return await fn();
+      final res = await fn();
+      _snapshotSeq++;
+      return res;
     } finally {
       _busy = false;
       notifyListeners();
@@ -591,15 +630,40 @@ class SshAdminController extends ChangeNotifier {
       if (profile == null) {
         throw const AdminOperationException('尚未选择服务器配置');
       }
-      final prep = await _invokeAgent(
-        'prepare_backup',
-        asServiceOwner: profile.username == 'root',
-      );
+      final normAppDir = normalizeAppDir(profile.appDir);
+      validateSafeAppDir(normAppDir);
+      Map<String, dynamic> prep;
+      try {
+        prep = await _invokeAgent(
+          'prepare_backup',
+          asServiceOwner: profile.username == 'root',
+        );
+      } on AdminOperationException catch (e) {
+        if (profile.username != 'root' &&
+            e.toString().toLowerCase().contains('permission')) {
+          throw const AdminOperationException(
+            '当前非 root SSH 账号无权向服务端 data/.backups 目录写入备份，请使用 root 或赋予该账号 chat 组写权限',
+          );
+        }
+        rethrow;
+      }
       final remotePath = prep['remote_path'] as String?;
       final expectedPattern = RegExp(
-        '^${RegExp.escape(profile.appDir)}/data/\\.backups/chat_backup_[a-f0-9]{32}\\.db\$',
+        '^${RegExp.escape(normAppDir)}/data/\\.backups/chat_backup_[a-f0-9]{32}\\.db\$',
       );
       if (remotePath == null || !expectedPattern.hasMatch(remotePath)) {
+        if (remotePath != null &&
+            remotePath.contains('/data/.backups/chat_backup_') &&
+            remotePath.endsWith('.db')) {
+          try {
+            final cleanSftp = await client.sftp();
+            try {
+              await cleanSftp.remove(remotePath);
+            } finally {
+              cleanSftp.close();
+            }
+          } catch (_) {}
+        }
         throw const AdminOperationException('生成远程数据库快照失败（路径校验未通过）');
       }
       var downloadedBytes = 0;
@@ -635,6 +699,7 @@ class SshAdminController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _autoRefreshTimer?.cancel();
     _ssh?.close();
     super.dispose();

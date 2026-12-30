@@ -313,14 +313,14 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         await WindowCloseBehavior.setCloseToTray(_closeToTray);
       }
 
-      // 5. 标记该账号在本客户端已完成欢迎引导并进入主页
-      await vm.markOnboardingCompleted(sid);
+      // 5. 先移交解锁会话并完成主页面跳转，成功后再落盘欢迎引导完成标记
       _handedOffSession = true;
       if (!mounted) {
         session.lock();
         return;
       }
       await widget.onCompleted(session);
+      await vm.markOnboardingCompleted(sid);
     } catch (e) {
       debugPrint('完成欢迎向导设置失败: $e');
       if (!mounted) return;

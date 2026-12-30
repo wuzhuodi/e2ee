@@ -158,6 +158,7 @@ class ChatClient extends ChangeNotifier {
   Completer<void>? _authOkCompleter;
   Future<void>? _ensuringConnection;
   int _sessionGeneration = 0;
+  int _directoryRefreshSeq = 0;
   final Map<String, Future<void>> _inboundQueues = {};
   /// 群发附件与部分成员重发复用缓存（避免单成员触发安全码变更后重复上传 50MB 附件或向已达成员重复投递）。
   final Map<String, ({String attId, String key, String nonce, int size, Set<String> delivered})>
@@ -416,6 +417,11 @@ class ChatClient extends ChangeNotifier {
     _prefs = await VaultManager.instance.loadPrefs(storageId);
     NotificationService.instance.enabled = _prefs.notificationsEnabled;
     await ScreenSecurity.clearServerPolicyIfDifferentServer(base);
+    ScreenSecurity.setWatermarkSession(
+      username: username,
+      serverBase: base,
+      unlocked: true,
+    );
     unawaited(NotificationService.instance.init());
 
     _crypto = await CryptoSession.create(username, storageId: storageId);
@@ -517,6 +523,7 @@ class ChatClient extends ChangeNotifier {
     }
     _sessionGeneration++;
     _isLocked = true;
+    ScreenSecurity.setWatermarkSession(unlocked: false);
     _autoLockTimer?.cancel();
     _pendingGroupDeliveries.clear();
 
@@ -680,28 +687,35 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _syncKeys() async {
-    if (_isLocked || _crypto == null || _api == null) return;
-    final counts = await _api!.getPreKeyCount();
+    final startGen = _sessionGeneration;
+    final api = _api;
+    final crypto = _crypto;
+    if (_disposed || _isLocked || crypto == null || api == null) return;
+    final counts = await api.getPreKeyCount();
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     if (counts == null) {
       // 旧版服务端无 /api/keys-count，直接上传完整公钥包
-      final bundle = await _crypto!.generateBundle();
-      await _api!.uploadKeys(bundle);
+      final bundle = await crypto.generateBundle();
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      await api.uploadKeys(bundle);
       _keysUploaded = true;
       return;
     }
-    final replenish = await _crypto!.generateReplenishBundleIfNeeded(
+    final replenish = await crypto.generateReplenishBundleIfNeeded(
       serverEcCount: counts.ecPrekeyCount,
       serverKyberCount: counts.kyberPrekeyCount,
     );
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     if (replenish != null) {
-      await _api!.uploadKeys(replenish);
+      await api.uploadKeys(replenish);
     } else if (!_keysUploaded) {
       // 首次同步时确保 capabilities 与当前签名预钥已在服务端登记（不额外生成 OPK）
-      final bundle = await _crypto!.generateBundle(
+      final bundle = await crypto.generateBundle(
         ecOpkCount: 0,
         kyberOpkCount: 0,
       );
-      await _api!.uploadKeys(bundle);
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      await api.uploadKeys(bundle);
     }
     _keysUploaded = true;
   }
@@ -1338,26 +1352,32 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _replenishPreKeyIfNeeded() async {
-    if (_disposed || _isLocked || _api == null || _crypto == null) return;
+    final startGen = _sessionGeneration;
+    final api = _api;
+    final crypto = _crypto;
+    if (_disposed || _isLocked || api == null || crypto == null) return;
     try {
-      final counts = await _api!.getPreKeyCount();
+      final counts = await api.getPreKeyCount();
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
       if (counts == null) {
-        final before = await _crypto!.identityStore.loadBundleMeta();
-        final after = await _crypto!.generateBundle(
+        final before = await crypto.identityStore.loadBundleMeta();
+        final after = await crypto.generateBundle(
           ecOpkCount: 0,
           kyberOpkCount: 0,
         );
+        if (_disposed || _isLocked || startGen != _sessionGeneration) return;
         if (before == null || before['prekey_id'] != after['prekey_id']) {
-          await _api!.uploadKeys(after);
+          await api.uploadKeys(after);
         }
         return;
       }
-      final replenish = await _crypto!.generateReplenishBundleIfNeeded(
+      final replenish = await crypto.generateReplenishBundleIfNeeded(
         serverEcCount: counts.ecPrekeyCount,
         serverKyberCount: counts.kyberPrekeyCount,
       );
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
       if (replenish != null) {
-        await _api!.uploadKeys(replenish);
+        await api.uploadKeys(replenish);
       }
     } catch (e) {
       debugPrint('补充预钥失败: $e');
@@ -1568,25 +1588,25 @@ class ChatClient extends ChangeNotifier {
 
   /// 同步服务器功能开关，并按开关拉取服务器成员列表或已知联系人在线状态。
   Future<void> refreshServerDirectory() async {
-    if (_disposed || _api == null) return;
-    final config = await _api!.getServerConfig();
-    if (_disposed) return;
+    final api = _api;
+    if (_disposed || api == null) return;
+    final seq = ++_directoryRefreshSeq;
+    final config = await api.getServerConfig();
+    if (_disposed || seq != _directoryRefreshSeq) return;
     _applyServerFeatures(config, triggerRefresh: false);
     if (_isLocked) return;
 
     if (config.showUsers) {
       try {
-        final result = await _api!.fetchServerUsers();
-        if (_disposed || _isLocked) return;
+        final result = await api.fetchServerUsers();
+        if (_disposed || _isLocked || seq != _directoryRefreshSeq) return;
         _applyServerFeatures(
           ServerFeatures(
             showUsers: result.features.showUsers,
             showOnline: result.features.showOnline,
-            forcePreventScreenshot: result.features.forcePreventScreenshot ||
-                config.forcePreventScreenshot,
+            forcePreventScreenshot: result.features.forcePreventScreenshot,
             forcePreventScreenRecording:
-                result.features.forcePreventScreenRecording ||
-                    config.forcePreventScreenRecording,
+                result.features.forcePreventScreenRecording,
           ),
           triggerRefresh: false,
         );
@@ -1603,6 +1623,7 @@ class ChatClient extends ChangeNotifier {
         }
         notifyListeners();
       } on ApiException catch (e) {
+        if (_disposed || _isLocked || seq != _directoryRefreshSeq) return;
         if (e.statusCode == 403) {
           _applyServerFeatures(
             ServerFeatures(
@@ -1907,11 +1928,21 @@ class ChatClient extends ChangeNotifier {
       throw Exception('文件超过 50 MB 限制');
     }
 
-    final enc = await encryptAttachmentBytesAsync(bytes);
-    final attId = await _api!.uploadAttachment(enc.ciphertext);
-    _attachmentCache.put(attId, bytes);
-
+    final api = _api;
+    if (_disposed || _isLocked || api == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
     final group = groupOf(target);
+    final enc = await encryptAttachmentBytesAsync(bytes);
+    if (_disposed || _isLocked) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    final attId = await api.uploadAttachment(
+      enc.ciphertext,
+      targetUsername: group == null ? target : null,
+      targetGroupId: group?.id,
+    );
+    _attachmentCache.put(attId, bytes);
     final wire = MessagePayload.encodeAttachment(
       isVideo: isVideo,
       attachmentId: attId,
@@ -2013,13 +2044,17 @@ class ChatClient extends ChangeNotifier {
       }
     } on IdentityChangedException catch (e) {
       // 记下待核对状态与对应公钥包，供 UI 弹窗核对与确认
+      final crypto = _crypto;
+      if (_disposed || _isLocked || crypto == null) rethrow;
       final peerIdentity = PublicKey.deserialize(
         bytes: base64Decode(e.bundle['identity_pub'] as String),
       );
       _pendingIdentityBundles[e.peer] = e.bundle;
       _pendingIdentityChange[e.peer] =
-          await _crypto!.safetyNumberWithKey(e.peer, peerIdentity);
-      notifyListeners();
+          await crypto.safetyNumberWithKey(e.peer, peerIdentity);
+      if (!_disposed && !_isLocked) {
+        notifyListeners();
+      }
       rethrow;
     }
   }
@@ -2111,14 +2146,25 @@ class ChatClient extends ChangeNotifier {
 
   /// 用户核对安全码后接受新身份钥并重建会话，同时通知服务端补发因未信任而暂留的离线密文。
   Future<void> acceptIdentityChange(String peer) async {
-    final bundle = _pendingIdentityBundles[peer] ?? await _api!.fetchKeys(peer);
-    await _crypto!.acceptIdentityChange(peer, bundle);
+    final startGen = _sessionGeneration;
+    final api = _api;
+    final crypto = _crypto;
+    if (_disposed || _isLocked || api == null || crypto == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    final bundle = _pendingIdentityBundles[peer] ?? await api.fetchKeys(peer);
+    if (_disposed || _isLocked || startGen != _sessionGeneration) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    await crypto.acceptIdentityChange(peer, bundle);
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     _pendingIdentityBundles.remove(peer);
     _pendingIdentityChange.remove(peer);
     _lastKeyChecked[peer] = DateTime.now();
-    if (_connected && _channel != null) {
+    final channel = _channel;
+    if (_connected && channel != null) {
       try {
-        _channel!.sink.add(jsonEncode({'type': 'sync_pending'}));
+        channel.sink.add(jsonEncode({'type': 'sync_pending'}));
       } catch (_) {}
     }
     notifyListeners();
@@ -2169,7 +2215,10 @@ class ChatClient extends ChangeNotifier {
 
   /// 与 [peer] 的安全码（60 位数字），需已建立会话（有对方身份钥）。
   Future<String> safetyNumber(String peer) async {
-    final crypto = _crypto!;
+    final crypto = _crypto;
+    if (_disposed || _isLocked || crypto == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
     final peerIdentity = await crypto.identityStore.getIdentity(
       ProtocolAddress(name: peer, deviceId: 1),
     );
@@ -2226,10 +2275,16 @@ class ChatClient extends ChangeNotifier {
 
   /// 启动时仅加载会话列表与每个联系人的最后一条摘要，避免把全部历史图片一次性读入内存。
   Future<void> _loadHistorySummary() async {
-    final peers = await _db!.getPeers();
+    final db = _db;
+    if (_disposed || _isLocked || db == null) return;
+    final startGen = _sessionGeneration;
+    final peers = await db.getPeers();
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     for (final peer in peers) {
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
       if (!_contacts.contains(peer)) _contacts.add(peer);
-      final last = await _db!.loadLastMessage(peer);
+      final last = await db.loadLastMessage(peer);
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
       if (last != null) {
         final payload = MessagePayload.decode(last.text);
         if (payload.isGroup && !_groups.containsKey(payload.groupId!)) {
@@ -2258,9 +2313,14 @@ class ChatClient extends ChangeNotifier {
 
   /// 进入聊天页时按需加载最近一页历史消息。
   Future<void> ensureMessagesLoaded(String peer) async {
-    if (_loadedPeers.contains(peer) || _db == null) return;
+    final db = _db;
+    if (_loadedPeers.contains(peer) || _disposed || _isLocked || db == null) {
+      return;
+    }
+    final startGen = _sessionGeneration;
     _loadedPeers.add(peer);
-    final stored = await _db!.loadMessages(peer, limit: _pageSize);
+    final stored = await db.loadMessages(peer, limit: _pageSize);
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     _hasMoreHistory[peer] = stored.length >= _pageSize;
     final loaded = stored
         .map((m) => Message.fromPayload(
@@ -2283,7 +2343,8 @@ class ChatClient extends ChangeNotifier {
 
   /// 向上翻页加载更早的历史消息，返回是否还有更早消息。
   Future<bool> loadMoreMessages(String peer) async {
-    if (_db == null) return false;
+    final db = _db;
+    if (_disposed || _isLocked || db == null) return false;
     final current = _conversations[peer];
     if (current == null || current.isEmpty) return false;
     final oldestId = current.map((m) => m.dbId).whereType<int>().fold<int?>(
@@ -2292,11 +2353,13 @@ class ChatClient extends ChangeNotifier {
         );
     if (oldestId == null) return false;
 
-    final older = await _db!.loadMessages(
+    final startGen = _sessionGeneration;
+    final older = await db.loadMessages(
       peer,
       limit: _pageSize,
       beforeId: oldestId,
     );
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return false;
     _hasMoreHistory[peer] = older.length >= _pageSize;
     if (older.isNotEmpty) {
       final decoded = older
@@ -2324,6 +2387,7 @@ class ChatClient extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    ScreenSecurity.setWatermarkSession(unlocked: false);
     if (!_autoLogin && _api != null) {
       unawaited(_api!.logout());
     }

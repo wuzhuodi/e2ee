@@ -840,22 +840,26 @@ class _ChatPageState extends State<ChatPage> {
     final attId = m.attachmentId;
     if (attId == null || _downloadingAttachments.contains(attId)) return;
 
+    final fileName = sanitizeAttachmentFileName(
+      m.imageName,
+      fallbackExt: m.isVideo ? '.mp4' : '.bin',
+    );
+
     setState(() => _downloadingAttachments.add(attId));
     try {
-      final bytes = await widget.client.downloadAndDecryptAttachment(m);
-      if (!mounted) return;
-      final fileName = sanitizeAttachmentFileName(
-        m.imageName,
-        fallbackExt: m.isVideo ? '.mp4' : '.bin',
-      );
-
-      // 桌面端：严禁通过 cmd /c start 执行未知文件；仅安全白名单类型允许 Uri.file 预览，其余走另存为
+      // 桌面端：全程流式下载解密落盘，避免大文件占满内存；严禁直接运行未知文件，仅白名单允许预览
       if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
         if (openDirectly && isSafeDirectPreviewFileName(fileName)) {
           final tmpFile = await TempPreviewCleaner.createTempFile(
             '${Api.safeShortId(attId)}_$fileName',
           );
-          await tmpFile.writeAsBytes(bytes, flush: true);
+          try {
+            await widget.client.downloadAndDecryptAttachmentToFile(m, tmpFile);
+          } catch (_) {
+            await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+            rethrow;
+          }
+          if (!mounted) return;
           final launched = await launchUrl(Uri.file(tmpFile.path));
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
@@ -897,10 +901,13 @@ class _ChatPageState extends State<ChatPage> {
             if (ext.isNotEmpty) XTypeGroup(label: '文件', extensions: [ext]),
           ],
         );
-        if (location == null) return;
-        await File(location.path).writeAsBytes(bytes, flush: true);
-        if (!mounted) return;
+        if (location == null || !mounted) return;
         final savedPath = location.path;
+        await widget.client.downloadAndDecryptAttachmentToFile(
+          m,
+          File(savedPath),
+        );
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('已保存到: $savedPath'),
@@ -909,7 +916,7 @@ class _ChatPageState extends State<ChatPage> {
                     label: '打开所在目录',
                     onPressed: () {
                       if (Platform.isWindows) {
-                        Process.run('explorer.exe', ['/select,$savedPath']);
+                        Process.run('explorer.exe', ['/select,', savedPath]);
                       } else if (Platform.isMacOS) {
                         Process.run('open', ['-R', savedPath]);
                       }
@@ -921,13 +928,18 @@ class _ChatPageState extends State<ChatPage> {
         return;
       }
 
-      // 移动端（Android / iOS）
+      // 移动端（Android / iOS）：流式下载解密到临时文件，避免 50MB 大附件整块解密 OOM
       if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+        final tmpFile = await TempPreviewCleaner.createTempFile(
+          '${Api.safeShortId(attId)}_$fileName',
+        );
+        try {
+          await widget.client.downloadAndDecryptAttachmentToFile(m, tmpFile);
+        } catch (_) {
+          await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+          rethrow;
+        }
         if (m.isVideo) {
-          final tmpFile = await TempPreviewCleaner.createTempFile(
-            '${Api.safeShortId(attId)}_$fileName',
-          );
-          await tmpFile.writeAsBytes(bytes, flush: true);
           if (openDirectly) {
             if (!mounted) {
               await TempPreviewCleaner.deleteFileQuietly(tmpFile);
@@ -959,18 +971,24 @@ class _ChatPageState extends State<ChatPage> {
           return;
         }
 
-        // 移动端通用文件：调起系统原生保存对话框（Android SAF / iOS 文件 App），由用户自由选择保存位置
-        final savedUri = await FilePicker.saveFile(
-          dialogTitle: '选择文件保存位置',
-          fileName: fileName,
-          bytes: bytes,
-          mimeType: m.imageMime ?? 'application/octet-stream',
-        );
-        if (!mounted) return;
-        if (savedUri == null) return; // 用户取消保存
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已保存文件: $fileName')),
-        );
+        // 移动端通用文件：调起系统原生保存对话框（Android SAF / iOS 文件 App），完成后立即删除临时文件
+        try {
+          if (!mounted) return;
+          final bytes = await tmpFile.readAsBytes();
+          final savedUri = await FilePicker.saveFile(
+            dialogTitle: '选择文件保存位置',
+            fileName: fileName,
+            bytes: bytes,
+            mimeType: m.imageMime ?? 'application/octet-stream',
+          );
+          if (!mounted) return;
+          if (savedUri == null) return; // 用户取消保存
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已保存文件: $fileName')),
+          );
+        } finally {
+          await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+        }
       }
     } catch (e) {
       debugPrint('下载/解密附件失败: $e');

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:cryptography/dart.dart' as crypto_dart;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
 
@@ -21,12 +22,14 @@ class SignalStoreKeyRing {
     _strictV2Only = enabled;
   }
 
-  /// 安装从内存态 DEK 派生的 signal_subkey。
-  static void setKey(Uint8List signalSubkey) {
+  /// 安装从内存态 DEK 派生的 signal_subkey；默认保留当前严格模式配置，也可按需显式指定。
+  static void setKey(Uint8List signalSubkey, {bool? strictV2Only}) {
+    final prevStrict = _strictV2Only;
     clearKey();
     final copy = Uint8List.fromList(signalSubkey);
     _keyBytes = copy;
     _cipher = Aes256GcmSiv(key: copy);
+    _strictV2Only = strictV2Only ?? prevStrict;
   }
 
   /// 锁定并显式清零内存中的 signal_subkey。
@@ -256,7 +259,8 @@ class SecSessionStore implements SessionStore {
     final prefix = '$_user/session/$name:';
     return all.keys
         .where((k) => k.startsWith(prefix))
-        .map((k) => int.parse(k.substring(prefix.length)))
+        .map((k) => int.tryParse(k.substring(prefix.length)))
+        .whereType<int>()
         .toList();
   }
 }
@@ -310,7 +314,7 @@ class SecIdentityKeyStore implements IdentityKeyStore {
   @override
   Future<int> getLocalRegistrationId() async {
     final s = await _Secure.get(_regKey);
-    return s == null ? 0 : int.parse(s);
+    return s == null ? 0 : (int.tryParse(s) ?? 0);
   }
 
   @override
@@ -378,7 +382,8 @@ class SecPreKeyStore implements PreKeyStore {
     final prefix = '$_user/prekey/';
     return all.keys
         .where((k) => k.startsWith(prefix))
-        .map((k) => int.parse(k.substring(prefix.length)))
+        .map((k) => int.tryParse(k.substring(prefix.length)))
+        .whereType<int>()
         .toList();
   }
 }
@@ -420,7 +425,8 @@ class SecSignedPreKeyStore implements SignedPreKeyStore {
     final prefix = '$_user/signed_prekey/';
     return all.keys
         .where((k) => k.startsWith(prefix))
-        .map((k) => int.parse(k.substring(prefix.length)))
+        .map((k) => int.tryParse(k.substring(prefix.length)))
+        .whereType<int>()
         .toList();
   }
 }
@@ -434,8 +440,14 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
 
   String _key(int id) => '$_user/kyber/$id';
   String _oneTimeFlagKey(int id) => '$_user/kyber_ot/$id';
-  String _usedKey(int kyberId, int signedId, PublicKey baseKey) =>
-      '$_user/kyber_used/$kyberId/$signedId/${base64Encode(baseKey.serialize())}';
+  String _usedKey(int kyberId, int signedId, PublicKey baseKey) {
+    final digest =
+        const crypto_dart.DartSha256().hashSync(baseKey.serialize()).bytes;
+    final hashHex = digest
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '$_user/kyber_used/$kyberId/$signedId/$hashHex';
+  }
 
   @override
   Future<KyberPreKeyRecord?> loadKyberPreKey(int kyberPreKeyId) async {
@@ -505,7 +517,8 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
     final prefix = '$_user/kyber/';
     return all.keys
         .where((k) => k.startsWith(prefix))
-        .map((k) => int.parse(k.substring(prefix.length)))
+        .map((k) => int.tryParse(k.substring(prefix.length)))
+        .whereType<int>()
         .toList();
   }
 }

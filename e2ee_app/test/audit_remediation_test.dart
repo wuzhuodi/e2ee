@@ -1,0 +1,381 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:e2ee_app/account_storage.dart';
+import 'package:e2ee_app/attachment_crypto.dart';
+import 'package:e2ee_app/db.dart';
+import 'package:e2ee_app/file_safety.dart';
+import 'package:e2ee_app/screen_security.dart';
+import 'package:e2ee_app/update_checker.dart';
+import 'package:e2ee_app/vault.dart';
+import 'package:e2ee_app/widgets/implicit_watermark.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:libsignal/libsignal.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _MemStore implements VaultKvStore {
+  final Map<String, String> data = {};
+
+  @override
+  Future<bool> containsKey(String key) async => data.containsKey(key);
+
+  @override
+  Future<void> delete(String key) async => data.remove(key);
+
+  @override
+  Future<String?> read(String key) async => data[key];
+
+  @override
+  Future<void> write(String key, String value) async => data[key] = value;
+}
+
+class _FakeHttpClient extends http.BaseClient {
+  _FakeHttpClient(this._handler);
+  final Future<http.Response> Function(http.BaseRequest req) _handler;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final resp = await _handler(request);
+    return http.StreamedResponse(
+      Stream.value(resp.bodyBytes),
+      resp.statusCode,
+      headers: resp.headers,
+      request: resp.request ?? request,
+    );
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const fastKdf = KdfParams(memoryKib: 1024, iterations: 1, parallelism: 1);
+
+  setUpAll(() async {
+    await LibSignal.init();
+  });
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    ScreenSecurity.debugResetState();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('io.github.wuzhuodi.e2ee/screen_security'),
+      (call) async {
+        if (call.method == 'getScreenRecordingState') return false;
+        return true;
+      },
+    );
+  });
+
+  tearDown(() {
+    ScreenSecurity.debugResetState();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('io.github.wuzhuodi.e2ee/screen_security'),
+      null,
+    );
+  });
+
+  group('C-1: Legacy vault & PIN migration AAD verification and auto-rewrap', () {
+    test('migrating plain username vault to acct_<32hex> unlocks and rewraps cleanly', () async {
+      final store = _MemStore();
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+
+      // 1. 模拟旧版以明文用户名创建的保险库与 PIN 槽
+      final legacySession = await vm.createVault('alice', 'OldMaster#2026');
+      final expectedDbKeyHex = legacySession.dbSubkeyHex;
+      legacySession.lock();
+      await vm.enablePinUnlock('alice', 'OldMaster#2026', '246810');
+
+      // 2. 执行旧版账号迁移到 acct_<32hex>
+      const serverBase = 'https://e2ee.asia';
+      final sid = accountStorageId(serverBase, 'alice');
+      expect(sid, startsWith('acct_'));
+      expect(sid.endsWith('_alice'), isFalse);
+
+      await AccountStorageMigrator.adoptLegacyIfNeeded(
+        username: 'alice',
+        storageId: sid,
+        debugMemoryStore: store.data,
+        debugHasLegacyDbFile: false,
+      );
+
+      expect(store.data.containsKey('vault_meta_alice'), isFalse);
+      expect(store.data.containsKey('vault_meta_$sid'), isTrue);
+      expect(
+        store.data[AccountStorageMigrator.legacyAadOwnerKey(sid)],
+        'alice',
+      );
+
+      // 3. 主密码解锁应成功（依赖 legacy_aad_owner_<sid>），还原同一 DEK，并自动重封装清除 aad_name
+      final unlocked = await vm.unlock(sid, 'OldMaster#2026');
+      expect(unlocked.dbSubkeyHex, expectedDbKeyHex);
+      unlocked.lock();
+
+      final vaultMetaAfter =
+          jsonDecode(store.data['vault_meta_$sid']!) as Map<String, dynamic>;
+      expect(vaultMetaAfter.containsKey('aad_name'), isFalse);
+      // PIN 槽尚未重封装，因此锚点仍保留
+      expect(
+        store.data.containsKey(AccountStorageMigrator.legacyAadOwnerKey(sid)),
+        isTrue,
+      );
+
+      // 4. PIN 解锁也应成功、还原同一 DEK，并在重封装后自动清理旧锚点
+      final pinUnlocked = await vm.unlockWithPin(sid, '246810');
+      expect(pinUnlocked.dbSubkeyHex, expectedDbKeyHex);
+      pinUnlocked.lock();
+
+      final pinMetaAfter = jsonDecode(store.data['pin_wrapped_dek_$sid']!)
+          as Map<String, dynamic>;
+      expect(pinMetaAfter.containsKey('aad_name'), isFalse);
+      expect(
+        store.data.containsKey(AccountStorageMigrator.legacyAadOwnerKey(sid)),
+        isFalse,
+      );
+    });
+
+    test('already-migrated vault without anchor still unlocks when serverBase verifies hash, and rejects forged aad_name', () async {
+      final store = _MemStore();
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+
+      final s = await vm.createVault('alice', 'OldMaster#2026');
+      final expectedHex = s.dbSubkeyHex;
+      s.lock();
+
+      const serverBase = 'https://e2ee.asia';
+      final aliceSid = accountStorageId(serverBase, 'alice');
+      final bobSid = accountStorageId(serverBase, 'bob');
+
+      // 模拟在旧版本中已经迁移、没有 legacy_aad_owner_ 的用户数据
+      final migratedMeta =
+          jsonDecode(store.data.remove('vault_meta_alice')!) as Map<String, dynamic>;
+      migratedMeta['aad_name'] = 'alice';
+      store.data['vault_meta_$aliceSid'] = jsonEncode(migratedMeta);
+
+      // 尝试将 alice 的密文塞给 bob 的命名空间并伪造 aad_name=alice，必须失败
+      store.data['vault_meta_$bobSid'] = jsonEncode(migratedMeta);
+      await expectLater(
+        vm.unlock(bobSid, 'OldMaster#2026', serverBase: serverBase),
+        throwsA(isA<VaultWrongPasswordException>()),
+      );
+
+      // alice 本人传入 serverBase 时经 SHA-256 精确验证放行并自动重封装
+      final rescued = await vm.unlock(
+        aliceSid,
+        'OldMaster#2026',
+        serverBase: serverBase,
+      );
+      expect(rescued.dbSubkeyHex, expectedHex);
+      rescued.lock();
+    });
+  });
+
+  group('H-7: FFI legacy database migration aborts on corrupt row', () {
+    test('corrupt row rolls back transaction and throws instead of swallowing', () async {
+      final dir = await Directory.systemTemp.createTemp('e2ee_db_mig_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final dbPath = '${dir.path}/chat_legacy.db';
+      final oldKey = Uint8List.fromList(List.generate(32, (i) => i + 1));
+      final oldHex = oldKey.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      final newKey = Uint8List.fromList(List.generate(32, (i) => i + 50));
+      final newHex = newKey.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
+      final chatDb = await ChatDatabase.open(
+        'legacy',
+        dbSubkey: oldKey,
+        dbSubkeyHex: oldHex,
+        debugOverridePath: dbPath,
+        debugForceFfi: true,
+      );
+      await chatDb.insertMessage(peer: 'bob', outgoing: true, text: 'hello valid');
+      await chatDb.lock();
+
+      // 手动插入一条损坏密文行
+      sqfliteFfiInit();
+      final rawDb = await databaseFactoryFfi.openDatabase(dbPath);
+      await rawDb.insert('messages', {
+        'peer_id': 'bob',
+        'peer_tag': '',
+        'peer_enc': '',
+        'direction': 0,
+        'ciphertext': 'v2:AAAA_CORRUPTED_DATA',
+        'timestamp': 1700000000000,
+      });
+      await rawDb.close();
+
+      await expectLater(
+        ChatDatabase.migrateLegacyDatabase(
+          'legacy',
+          legacyKeyHex: oldHex,
+          newDbSubkey: newKey,
+          newDbSubkeyHex: newHex,
+          debugOverridePath: dbPath,
+          debugForceFfi: true,
+        ),
+        throwsStateError,
+      );
+
+      // 验证原有效消息因事务回滚仍可用旧密钥正常读出
+      final reopened = await ChatDatabase.open(
+        'legacy',
+        dbSubkey: oldKey,
+        dbSubkeyHex: oldHex,
+        debugOverridePath: dbPath,
+        debugForceFfi: true,
+      );
+      final msgs = await reopened.loadMessages('bob');
+      expect(msgs.any((m) => m.text == 'hello valid'), isTrue);
+      await reopened.lock();
+    });
+  });
+
+  group('H-8 / M-12 / L-10: Attachment crypto guards', () {
+    test('rejects invalid v2 chunkSize header', () {
+      final bad = BytesBuilder();
+      bad.add(kChunkedAttachmentMagic);
+      bad.add((ByteData(4)..setUint32(0, 16, Endian.big)).buffer.asUint8List());
+      bad.add(Uint8List(32));
+      expect(
+        () => decryptAttachmentBytesAuto(
+          ciphertext: bad.toBytes(),
+          keyBase64: base64Encode(Uint8List(32)),
+          nonceBase64: base64Encode(Uint8List(12)),
+        ),
+        throwsFormatException,
+      );
+    });
+  });
+
+  group('M-18: Double extension and macro file safety', () {
+    test('detects middle dangerous extensions and macro docs, clamps long ext', () {
+      expect(isDangerousExecutableFileName('invoice.exe.txt'), isTrue);
+      expect(isDangerousExecutableFileName('report.docm.zip'), isTrue);
+      expect(isDangerousExecutableFileName('sheet.xlsm'), isTrue);
+      expect(isDangerousExecutableFileName('help.chm'), isTrue);
+      expect(isDangerousExecutableFileName('notes.v1.pdf'), isFalse);
+
+      final longExt = sanitizeAttachmentFileName(
+        'file.thisextensioniswaytoolongtobekept',
+        fallbackExt: '.bin',
+      );
+      expect(longExt.endsWith('.bin'), isTrue);
+    });
+  });
+
+  group('M-19: SemVer prerelease comparison and strict GitHub URL validation', () {
+    test('SemVer treats prerelease as lower than final release', () {
+      expect(UpdateChecker.compareVersions('v1.4.0', '1.4.0-rc.3'), 1);
+      expect(UpdateChecker.compareVersions('1.4.0-rc.2', '1.4.0-rc.3'), -1);
+      expect(UpdateChecker.compareVersions('1.4.0-rc.10', '1.4.0-rc.2'), 1);
+      expect(UpdateChecker.compareVersions('1.4.0-alpha.1', '1.4.0-beta.1'), -1);
+    });
+
+    test('rejects non-github.com html_url and falls back safely', () async {
+      final client = _FakeHttpClient((_) async {
+        return http.Response.bytes(
+          utf8.encode(jsonEncode({
+            'tag_name': 'v2.0.0',
+            'draft': false,
+            'prerelease': false,
+            'html_url': 'https://evil-github.com/phishing/download',
+          })),
+          200,
+        );
+      });
+      final res = await UpdateChecker.checkLatestRelease(
+        currentVersion: '1.4.0',
+        httpClient: client,
+      );
+      expect(res.hasUpdate, isTrue);
+      expect(
+        res.latestRelease!.htmlUrl,
+        UpdateChecker.fallbackReleasesUrl(),
+      );
+    });
+  });
+
+  group('M-15 & Section 7: ScreenSecurity sync and ImplicitWatermarkOverlay', () {
+    test('normalizes default ports, syncs recording overlay, and toggles watermark lifecycle', () async {
+      expect(
+        ScreenSecurity.formatServerForWatermark('https://E2EE.ASIA:443/'),
+        'e2ee.asia',
+      );
+      expect(
+        ScreenSecurity.formatServerForWatermark('http://192.168.1.5:8000/'),
+        '192.168.1.5:8000',
+      );
+
+      // 解锁但未开启强制策略 -> 无水印
+      ScreenSecurity.setWatermarkSession(
+        username: 'alice',
+        serverBase: 'https://e2ee.asia:443',
+        unlocked: true,
+      );
+      expect(ScreenSecurity.watermarkIdentityNotifier.value, isNull);
+
+      // 服务器开启强制禁止截屏 -> 自动显示水印；用户关闭录屏偏好但系统正在录屏
+      await ScreenSecurity.update(preventScreenRecording: false);
+      ScreenSecurity.debugSetSystemRecordingActive(true);
+      expect(ScreenSecurity.showRecordingPrivacyOverlay.value, isFalse);
+
+      await ScreenSecurity.applyServerPolicy(
+        serverBase: 'https://e2ee.asia',
+        forceScreenshot: true,
+        forceScreenRecording: true,
+      );
+      // 强制防录屏生效 -> 录屏进行中立即拉起遮罩
+      expect(ScreenSecurity.showRecordingPrivacyOverlay.value, isTrue);
+      expect(
+        ScreenSecurity.watermarkIdentityNotifier.value,
+        const WatermarkIdentity(username: 'alice', serverDisplay: 'e2ee.asia'),
+      );
+
+      // 相同服务器不同默认端口写法不清除策略
+      await ScreenSecurity.clearServerPolicyIfDifferentServer(
+        'https://e2ee.asia:443/',
+      );
+      expect(ScreenSecurity.isServerForced, isTrue);
+      expect(ScreenSecurity.watermarkIdentityNotifier.value, isNotNull);
+
+      // 锁屏立即隐藏水印
+      ScreenSecurity.setWatermarkSession(unlocked: false);
+      expect(ScreenSecurity.watermarkIdentityNotifier.value, isNull);
+    });
+
+    testWidgets('ImplicitWatermarkOverlay renders IgnorePointer + CustomPaint without blocking taps', (tester) async {
+      var tapped = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Stack(
+            children: [
+              Center(
+                child: ElevatedButton(
+                  onPressed: () => tapped = true,
+                  child: const Text('Tap Me'),
+                ),
+              ),
+              const Positioned.fill(
+                child: ImplicitWatermarkOverlay(
+                  identity: WatermarkIdentity(
+                    username: 'alice',
+                    serverDisplay: 'e2ee.asia',
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(find.byType(ImplicitWatermarkOverlay), findsOneWidget);
+      await tester.tap(find.text('Tap Me'));
+      expect(tapped, isTrue);
+    });
+  });
+}

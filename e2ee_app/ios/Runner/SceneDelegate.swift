@@ -9,6 +9,7 @@ class SceneDelegate: FlutterSceneDelegate {
   private var privacyBlurView: UIVisualEffectView?
   private var recordingShieldWindow: UIWindow?
   private var secureTextField: UITextField?
+  private weak var secureLayer: CALayer?
   private var localNetworkBrowser: NWBrowser?
   private var hasTriggeredLocalNetworkProbe = false
 
@@ -42,8 +43,9 @@ class SceneDelegate: FlutterSceneDelegate {
     traitCollection previousTraitCollection: UITraitCollection
   ) {
     if let window = self.window {
-      secureTextField?.frame = window.bounds
+      syncSecureLayerFrames(for: window)
       recordingShieldWindow?.frame = window.bounds
+      privacyBlurView?.frame = window.bounds
     }
   }
 
@@ -100,10 +102,21 @@ class SceneDelegate: FlutterSceneDelegate {
     applyScreenSecurityState()
   }
 
+  private func syncSecureLayerFrames(for window: UIWindow) {
+    guard let field = secureTextField else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    field.frame = window.bounds
+    field.layoutIfNeeded()
+    field.layer.frame = window.bounds
+    secureLayer?.frame = window.bounds
+    CATransaction.commit()
+  }
+
   private func applyScreenSecurityState() {
     ensureSecureLayerAttached()
     if let window = self.window {
-      secureTextField?.frame = window.bounds
+      syncSecureLayerFrames(for: window)
     }
     secureTextField?.isSecureTextEntry = preventScreenshot
     updateRecordingShield()
@@ -134,6 +147,8 @@ class SceneDelegate: FlutterSceneDelegate {
     windowSuperlayer.addSublayer(field.layer)
     secureLayer.addSublayer(window.layer)
     secureTextField = field
+    self.secureLayer = secureLayer
+    syncSecureLayerFrames(for: window)
   }
 
   @objc private func handleScreenCaptureChanged() {

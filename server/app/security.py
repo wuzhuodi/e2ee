@@ -70,6 +70,18 @@ IDENTITY_CHECK_WINDOW_SECONDS = 300
 MAX_PRESENCE_QUERIES = 120
 PRESENCE_QUERY_WINDOW_SECONDS = 300
 
+# ---- 公钥包上传、群组写操作与 WebSocket 帧限流 ----
+MAX_KEY_UPLOADS = 30
+KEY_UPLOAD_WINDOW_SECONDS = 300
+MAX_GROUP_WRITES = 40
+GROUP_WRITE_WINDOW_SECONDS = 300
+WS_EVENT_LIMITS: dict[str, tuple[int, float]] = {
+    "message": (180, 60.0),
+    "sync_pending": (20, 60.0),
+    "ping": (90, 60.0),
+    "watch_presence": (30, 60.0),
+}
+
 # ---- WebSocket 未认证连接与认证失败限流 ----
 MAX_UNAUTH_WS_PER_IP = 10
 MAX_WS_AUTH_FAILS_PER_IP = 20
@@ -84,6 +96,9 @@ _attachment_downloads_user: dict[int, deque[float]] = {}
 _attachment_downloads_ip: dict[str, deque[float]] = {}
 _key_fetch_pair: dict[tuple[int, str], deque[float]] = {}
 _key_fetch_user: dict[int, deque[float]] = {}
+_key_uploads: dict[int, deque[float]] = {}
+_group_writes: dict[int, deque[float]] = {}
+_ws_events: dict[tuple[int, str], deque[float]] = {}
 _identity_checks: dict[int, deque[float]] = {}
 _presence_queries: dict[int, deque[float]] = {}
 _ws_auth_fails: dict[str, deque[float]] = {}
@@ -128,6 +143,9 @@ def _gc_if_needed(now: float) -> None:
     _prune_map(_attachment_downloads_ip, now, ATTACHMENT_DOWNLOAD_WINDOW_SECONDS)
     _prune_map(_key_fetch_pair, now, KEY_FETCH_WINDOW_SECONDS)
     _prune_map(_key_fetch_user, now, KEY_FETCH_WINDOW_SECONDS)
+    _prune_map(_key_uploads, now, KEY_UPLOAD_WINDOW_SECONDS)
+    _prune_map(_group_writes, now, GROUP_WRITE_WINDOW_SECONDS)
+    _prune_map(_ws_events, now, 60.0)
     _prune_map(_identity_checks, now, IDENTITY_CHECK_WINDOW_SECONDS)
     _prune_map(_presence_queries, now, PRESENCE_QUERY_WINDOW_SECONDS)
     _prune_map(_ws_auth_fails, now, WS_AUTH_WINDOW_SECONDS)
@@ -315,6 +333,50 @@ def check_and_record_presence_query(user_id: int) -> bool:
         return True
 
 
+def check_and_record_key_upload(user_id: int) -> bool:
+    """检查并记录一次公钥包上传，防止高频批量写入预钥池导致磁盘/CPU 放大。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _key_uploads.setdefault(user_id, deque())
+        _prune_deque(q, now, KEY_UPLOAD_WINDOW_SECONDS)
+        if len(q) >= MAX_KEY_UPLOADS:
+            return False
+        q.append(now)
+        return True
+
+
+def check_and_record_group_write(user_id: int) -> bool:
+    """检查并记录一次建群或拉人写操作，防止高频滥建群组。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _group_writes.setdefault(user_id, deque())
+        _prune_deque(q, now, GROUP_WRITE_WINDOW_SECONDS)
+        if len(q) >= MAX_GROUP_WRITES:
+            return False
+        q.append(now)
+        return True
+
+
+def check_and_record_ws_event(user_id: int, event_type: str) -> bool:
+    """按帧类型对单用户的 WebSocket 请求做滑动窗口限流。"""
+    limit_cfg = WS_EVENT_LIMITS.get(event_type)
+    if limit_cfg is None:
+        return True
+    max_count, window_s = limit_cfg
+    now = time.monotonic()
+    key = (user_id, event_type)
+    with _lock:
+        _gc_if_needed(now)
+        q = _ws_events.setdefault(key, deque())
+        _prune_deque(q, now, window_s)
+        if len(q) >= max_count:
+            return False
+        q.append(now)
+        return True
+
+
 def reset_all_rate_limits() -> None:
     """清空全部内存限流状态（供自动化测试使用）。"""
     global _last_gc_time
@@ -327,6 +389,9 @@ def reset_all_rate_limits() -> None:
         _attachment_downloads_ip.clear()
         _key_fetch_pair.clear()
         _key_fetch_user.clear()
+        _key_uploads.clear()
+        _group_writes.clear()
+        _ws_events.clear()
         _identity_checks.clear()
         _presence_queries.clear()
         _ws_auth_fails.clear()

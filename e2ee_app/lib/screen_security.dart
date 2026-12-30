@@ -5,6 +5,28 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'account_storage.dart';
+
+/// 强制屏幕保护激活期间显示的隐式防泄密水印身份信息。
+class WatermarkIdentity {
+  const WatermarkIdentity({
+    required this.username,
+    required this.serverDisplay,
+  });
+
+  final String username;
+  final String serverDisplay;
+
+  @override
+  bool operator ==(Object other) =>
+      other is WatermarkIdentity &&
+      other.username == username &&
+      other.serverDisplay == serverDisplay;
+
+  @override
+  int get hashCode => Object.hash(username, serverDisplay);
+}
+
 /// 跨平台（Android / iOS / Windows）防截屏与防录屏自主开关、服务器独立强制策略及防失效状态管理。
 ///
 /// 存储键约定：
@@ -37,6 +59,11 @@ class ScreenSecurity {
   static final ValueNotifier<bool> showRecordingPrivacyOverlay =
       ValueNotifier<bool>(false);
 
+  /// 当服务器开启强制防截屏或强制防录屏且本地会话处于已解锁状态时，提供全屏低可见度暗纹水印身份；
+  /// 锁屏、登出或切换至未开启强制策略的服务器时立即置为 null。
+  static final ValueNotifier<WatermarkIdentity?> watermarkIdentityNotifier =
+      ValueNotifier<WatermarkIdentity?>(null);
+
   /// 当前服务器是否强制开启禁止截屏（供设置页实时响应锁定/解锁开关）。
   static final ValueNotifier<bool> serverForcedScreenshotNotifier =
       ValueNotifier<bool>(false);
@@ -53,6 +80,10 @@ class ScreenSecurity {
   static bool _userPreventScreenRecording = _defaultPrevent;
   static bool _serverForcedScreenshot = false;
   static bool _serverForcedScreenRecording = false;
+  static bool _isSystemRecordingActive = false;
+  static bool _sessionUnlocked = false;
+  static String? _sessionUsername;
+  static String? _sessionServerBase;
 
   /// 串行化所有策略与开关的异步读写，避免切服清理与 WS 下发并发竞态。
   static Future<void> _opQueue = Future<void>.value();
@@ -83,12 +114,63 @@ class ScreenSecurity {
   static bool get isSystemCoupled =>
       !kIsWeb && (Platform.isAndroid || Platform.isWindows);
 
-  static String _normalizeBase(String base) {
-    var b = base.trim().toLowerCase();
-    while (b.endsWith('/')) {
-      b = b.substring(0, b.length - 1);
+  /// 与 account_storage.dart 保持一致的 URL 规范化（含协议/主机小写、默认端口补全与去尾斜杠）。
+  static String _normalizeBase(String base) => normalizeServerBase(base);
+
+  /// 提取用于水印展示的紧凑服务器标识（去掉协议及默认 `:80`/`:443`，非默认端口保留 `host:port`）。
+  static String formatServerForWatermark(String serverBase) {
+    final raw = serverBase.trim();
+    final uri = Uri.tryParse(raw);
+    if (uri == null || uri.host.isEmpty) {
+      return raw
+          .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '')
+          .replaceAll(RegExp(r'/+$'), '');
     }
-    return b;
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final isDefaultPort = !uri.hasPort ||
+        (scheme == 'https' && uri.port == 443) ||
+        (scheme == 'http' && uri.port == 80);
+    return isDefaultPort ? host : '$host:${uri.port}';
+  }
+
+  /// 更新当前已解锁会话身份；仅在「会话已解锁」且「服务器强制保护生效」时激活暗纹水印。
+  static void setWatermarkSession({
+    String? username,
+    String? serverBase,
+    required bool unlocked,
+  }) {
+    _sessionUnlocked = unlocked;
+    if (unlocked) {
+      if (username != null) _sessionUsername = username.trim();
+      if (serverBase != null) _sessionServerBase = serverBase.trim();
+    } else {
+      _sessionUsername = null;
+      _sessionServerBase = null;
+    }
+    _refreshWatermark();
+  }
+
+  static void _refreshWatermark() {
+    if (_sessionUnlocked &&
+        isServerForced &&
+        _sessionUsername != null &&
+        _sessionUsername!.isNotEmpty &&
+        _sessionServerBase != null &&
+        _sessionServerBase!.isNotEmpty) {
+      watermarkIdentityNotifier.value = WatermarkIdentity(
+        username: _sessionUsername!,
+        serverDisplay: formatServerForWatermark(_sessionServerBase!),
+      );
+    } else {
+      watermarkIdentityNotifier.value = null;
+    }
+  }
+
+  static void _syncRecordingOverlay() {
+    final effectiveSr =
+        _serverForcedScreenRecording || _userPreventScreenRecording;
+    showRecordingPrivacyOverlay.value = _isSystemRecordingActive && effectiveSr;
   }
 
   static void _syncNotifiers(bool forceSs, bool forceSr) {
@@ -97,6 +179,8 @@ class ScreenSecurity {
     serverForcedScreenshotNotifier.value = forceSs;
     serverForcedScreenRecordingNotifier.value = forceSr;
     serverForcedNotifier.value = forceSs || forceSr;
+    _syncRecordingOverlay();
+    _refreshWatermark();
   }
 
   static ({bool forceSs, bool forceSr}) _readForcedFromPrefs(
@@ -113,12 +197,49 @@ class ScreenSecurity {
     _handlerRegistered = true;
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onScreenRecordingChanged') {
-        final active = call.arguments == true;
-        final effectiveSr =
-            _serverForcedScreenRecording || _userPreventScreenRecording;
-        showRecordingPrivacyOverlay.value = active && effectiveSr;
+        _isSystemRecordingActive = call.arguments == true;
+        _syncRecordingOverlay();
       }
     });
+  }
+
+  /// 主动向原生层查询当前是否处于系统录屏状态（消除 Android 15+ 冷启动回调早于 Dart 注册的竞态）。
+  static Future<void> syncNativeRecordingState() async {
+    if (!isSupported) return;
+    try {
+      final active =
+          await _channel.invokeMethod<bool>('getScreenRecordingState');
+      if (active != null) {
+        _isSystemRecordingActive = active;
+        _syncRecordingOverlay();
+      }
+    } on MissingPluginException {
+      // 测试环境或不支持单独查询的平台静默跳过
+    } catch (_) {}
+  }
+
+  /// 仅供单元测试重置内存状态与模拟录屏状态。
+  @visibleForTesting
+  static void debugResetState({bool? systemRecordingActive}) {
+    _handlerRegistered = false;
+    _userPreventScreenRecording = _defaultPrevent;
+    _serverForcedScreenshot = false;
+    _serverForcedScreenRecording = false;
+    _isSystemRecordingActive = systemRecordingActive ?? false;
+    _sessionUnlocked = false;
+    _sessionUsername = null;
+    _sessionServerBase = null;
+    showRecordingPrivacyOverlay.value = false;
+    watermarkIdentityNotifier.value = null;
+    serverForcedScreenshotNotifier.value = false;
+    serverForcedScreenRecordingNotifier.value = false;
+    serverForcedNotifier.value = false;
+  }
+
+  @visibleForTesting
+  static void debugSetSystemRecordingActive(bool active) {
+    _isSystemRecordingActive = active;
+    _syncRecordingOverlay();
   }
 
   /// 读取当前配置（返回用户偏好、服务器独立强制状态及最终生效值）。
@@ -136,11 +257,13 @@ class ScreenSecurity {
       final prefs = await SharedPreferences.getInstance();
       final forced = _readForcedFromPrefs(prefs);
       final userSs = prefs.getBool(_keyUserScreenshot) ??
-          prefs.getBool(_keyEffectiveScreenshot) ??
-          _defaultPrevent;
+          (forced.forceSs
+              ? _defaultPrevent
+              : (prefs.getBool(_keyEffectiveScreenshot) ?? _defaultPrevent));
       final userSr = prefs.getBool(_keyUserRecording) ??
-          prefs.getBool(_keyEffectiveRecording) ??
-          _defaultPrevent;
+          (forced.forceSr
+              ? _defaultPrevent
+              : (prefs.getBool(_keyEffectiveRecording) ?? _defaultPrevent));
 
       _userPreventScreenRecording = userSr;
       _syncNotifiers(forced.forceSs, forced.forceSr);
@@ -157,14 +280,16 @@ class ScreenSecurity {
     });
   }
 
-  /// 应用启动时读取已保存的偏好（含当前服务器强制策略）并立即同步给原生层。
+  /// 应用启动时读取已保存的偏好（含当前服务器强制策略）并立即同步给原生层与录屏遮罩状态。
   static Future<bool> applySaved() async {
     _ensureMethodCallHandler();
     final saved = await readPreferences();
-    return _applyNative(
+    final ok = await _applyNative(
       preventScreenshot: saved.preventScreenshot,
       preventScreenRecording: saved.preventScreenRecording,
     );
+    await syncNativeRecordingState();
+    return ok;
   }
 
   /// 应用当前登录服务器下发的独立强制策略，并持久化绑定到该服务器地址（防断网冷启动绕过）。
@@ -177,16 +302,19 @@ class ScreenSecurity {
     return _serialized(() async {
       _ensureMethodCallHandler();
       final prefs = await SharedPreferences.getInstance();
+      final prevForced = _readForcedFromPrefs(prefs);
       final normBase = _normalizeBase(serverBase);
       final nextForceSs = forceScreenshot ?? forced ?? false;
       final nextForceSr = forceScreenRecording ?? forced ?? false;
 
       final userSs = prefs.getBool(_keyUserScreenshot) ??
-          prefs.getBool(_keyEffectiveScreenshot) ??
-          _defaultPrevent;
+          (prevForced.forceSs
+              ? _defaultPrevent
+              : (prefs.getBool(_keyEffectiveScreenshot) ?? _defaultPrevent));
       final userSr = prefs.getBool(_keyUserRecording) ??
-          prefs.getBool(_keyEffectiveRecording) ??
-          _defaultPrevent;
+          (prevForced.forceSr
+              ? _defaultPrevent
+              : (prefs.getBool(_keyEffectiveRecording) ?? _defaultPrevent));
 
       await prefs.setBool(_keyUserScreenshot, userSs);
       await prefs.setBool(_keyUserRecording, userSr);
@@ -206,9 +334,6 @@ class ScreenSecurity {
 
       _userPreventScreenRecording = userSr;
       _syncNotifiers(nextForceSs, nextForceSr);
-      if (!effSr) {
-        showRecordingPrivacyOverlay.value = false;
-      }
 
       return _applyNative(
         preventScreenshot: effSs,
@@ -227,7 +352,7 @@ class ScreenSecurity {
       if (!forced.forceSs && !forced.forceSr) return true;
       final savedBase = prefs.getString(_keyServerForcedBase);
       final normNew = _normalizeBase(newServerBase);
-      if (savedBase != null && savedBase == normNew) {
+      if (savedBase != null && _normalizeBase(savedBase) == normNew) {
         return true;
       }
       return _clearServerPolicyLocked(prefs);
@@ -244,8 +369,15 @@ class ScreenSecurity {
 
   static Future<bool> _clearServerPolicyLocked(SharedPreferences prefs) async {
     _ensureMethodCallHandler();
-    final userSs = prefs.getBool(_keyUserScreenshot) ?? _defaultPrevent;
-    final userSr = prefs.getBool(_keyUserRecording) ?? _defaultPrevent;
+    final prevForced = _readForcedFromPrefs(prefs);
+    final userSs = prefs.getBool(_keyUserScreenshot) ??
+        (prevForced.forceSs
+            ? _defaultPrevent
+            : (prefs.getBool(_keyEffectiveScreenshot) ?? _defaultPrevent));
+    final userSr = prefs.getBool(_keyUserRecording) ??
+        (prevForced.forceSr
+            ? _defaultPrevent
+            : (prefs.getBool(_keyEffectiveRecording) ?? _defaultPrevent));
 
     await prefs.setBool(_keyServerForcedScreenshot, false);
     await prefs.setBool(_keyServerForcedRecording, false);
@@ -256,9 +388,6 @@ class ScreenSecurity {
 
     _userPreventScreenRecording = userSr;
     _syncNotifiers(false, false);
-    if (!userSr) {
-      showRecordingPrivacyOverlay.value = false;
-    }
 
     return _applyNative(
       preventScreenshot: userSs,
@@ -276,13 +405,18 @@ class ScreenSecurity {
       _ensureMethodCallHandler();
       final prefs = await SharedPreferences.getInstance();
       final forced = _readForcedFromPrefs(prefs);
-      _syncNotifiers(forced.forceSs, forced.forceSr);
 
       final blockedSs = preventScreenshot == false && forced.forceSs;
       final blockedSr = preventScreenRecording == false && forced.forceSr;
 
-      final curUserSs = prefs.getBool(_keyUserScreenshot) ?? _defaultPrevent;
-      final curUserSr = prefs.getBool(_keyUserRecording) ?? _defaultPrevent;
+      final curUserSs = prefs.getBool(_keyUserScreenshot) ??
+          (forced.forceSs
+              ? _defaultPrevent
+              : (prefs.getBool(_keyEffectiveScreenshot) ?? _defaultPrevent));
+      final curUserSr = prefs.getBool(_keyUserRecording) ??
+          (forced.forceSr
+              ? _defaultPrevent
+              : (prefs.getBool(_keyEffectiveRecording) ?? _defaultPrevent));
 
       final nextUserSs = blockedSs
           ? curUserSs
@@ -300,9 +434,7 @@ class ScreenSecurity {
       await prefs.setBool(_keyEffectiveRecording, effSr);
 
       _userPreventScreenRecording = nextUserSr;
-      if (!effSr) {
-        showRecordingPrivacyOverlay.value = false;
-      }
+      _syncNotifiers(forced.forceSs, forced.forceSr);
 
       final nativeOk = await _applyNative(
         preventScreenshot: effSs,

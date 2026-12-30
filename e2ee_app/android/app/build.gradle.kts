@@ -1,5 +1,6 @@
 import java.io.FileInputStream
 import java.util.Properties
+import org.gradle.api.GradleException
 
 plugins {
     id("com.android.application")
@@ -13,12 +14,49 @@ if (keystorePropertiesFile.exists()) {
     FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
 }
 
+val releaseStoreFile =
+    keystoreProperties.getProperty("storeFile")?.trim()
+        ?: System.getenv("ANDROID_KEYSTORE_PATH")?.trim()
+val releaseStorePassword =
+    keystoreProperties.getProperty("storePassword")?.trim()
+        ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim()
+val releaseKeyAlias =
+    keystoreProperties.getProperty("keyAlias")?.trim()
+        ?: System.getenv("ANDROID_KEY_ALIAS")?.trim()
+val releaseKeyPassword =
+    keystoreProperties.getProperty("keyPassword")?.trim()
+        ?: System.getenv("ANDROID_KEY_PASSWORD")?.trim()
+
+if (keystorePropertiesFile.exists()) {
+    val missing = mutableListOf<String>()
+    if (releaseStoreFile.isNullOrBlank()) missing.add("storeFile")
+    if (releaseStorePassword.isNullOrBlank()) missing.add("storePassword")
+    if (releaseKeyAlias.isNullOrBlank()) missing.add("keyAlias")
+    if (releaseKeyPassword.isNullOrBlank()) missing.add("keyPassword")
+    if (missing.isNotEmpty()) {
+        throw GradleException(
+            "android/key.properties 缺少必填字段: ${missing.joinToString(", ")}"
+        )
+    }
+}
+
 val hasReleaseKeystore =
-    keystorePropertiesFile.exists() ||
-        (!System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank() &&
-            !System.getenv("ANDROID_KEYSTORE_PASSWORD").isNullOrBlank() &&
-            !System.getenv("ANDROID_KEY_ALIAS").isNullOrBlank() &&
-            !System.getenv("ANDROID_KEY_PASSWORD").isNullOrBlank())
+    !releaseStoreFile.isNullOrBlank() &&
+        !releaseStorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
+
+val allowDebugSigningFallback =
+    System.getenv("ALLOW_DEBUG_SIGNING_FOR_CI")?.equals("true", ignoreCase = true) == true
+val isReleaseBuildRequested =
+    gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+
+if (isReleaseBuildRequested && !hasReleaseKeystore && !allowDebugSigningFallback) {
+    throw GradleException(
+        "未检测到 Android 正式发布签名配置（key.properties 或 ANDROID_KEYSTORE_* 环境变量）。" +
+            "请先配置正式签名密钥库；若仅用于测试预发布流水线，请显式设置 ALLOW_DEBUG_SIGNING_FOR_CI=true。"
+    )
+}
 
 android {
     namespace = "io.github.wuzhuodi.e2ee"
@@ -42,19 +80,10 @@ android {
     signingConfigs {
         if (hasReleaseKeystore) {
             create("release") {
-                val storePath =
-                    keystoreProperties.getProperty("storeFile")
-                        ?: System.getenv("ANDROID_KEYSTORE_PATH")
-                storeFile = file(storePath)
-                storePassword =
-                    keystoreProperties.getProperty("storePassword")
-                        ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
-                keyAlias =
-                    keystoreProperties.getProperty("keyAlias")
-                        ?: System.getenv("ANDROID_KEY_ALIAS")
-                keyPassword =
-                    keystoreProperties.getProperty("keyPassword")
-                        ?: System.getenv("ANDROID_KEY_PASSWORD")
+                storeFile = file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -76,12 +105,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 若配置了正式发布签名（key.properties 或 CI 环境变量）则使用正式签名，否则回退 debug 便于本地开发
+            // 若配置了正式发布签名则使用正式签名；仅当显式设置 ALLOW_DEBUG_SIGNING_FOR_CI=true 时允许回退 debug 签名
             signingConfig =
                 if (hasReleaseKeystore) {
                     signingConfigs.getByName("release")
-                } else {
+                } else if (allowDebugSigningFallback) {
+                    logger.warn("WARNING: Using debug signing config for release build because ALLOW_DEBUG_SIGNING_FOR_CI=true")
                     signingConfigs.getByName("debug")
+                } else {
+                    null
                 }
         }
     }

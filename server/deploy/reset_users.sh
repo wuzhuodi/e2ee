@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 重置用户（测试/初始化专用）：按外键顺序清空旧数据并重建账号。
+# 重置用户（测试/初始化专用）：按外键顺序清空旧数据、同步清理磁盘附件并重建账号。
 # 用法：sudo bash reset_users.sh [域名] [用户名1 用户名2 ...]
 set -euo pipefail
 
@@ -10,22 +10,27 @@ if [ ${#USERS[@]} -eq 0 ]; then
     USERS=("alice" "bob")
 fi
 
+USERS_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${USERS[@]}")"
+
 umask 077
 TMP_DIR="$(mktemp -d /root/e2ee_reset.XXXXXX)"
 OUT_FILE="$TMP_DIR/accounts.txt"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 cd /opt/chat
-E2EE_RESET_DOMAIN="$DOMAIN" E2EE_RESET_OUT="$OUT_FILE" E2EE_RESET_USERS="${USERS[*]}" \
-sudo -u chat env E2EE_RESET_DOMAIN="$DOMAIN" E2EE_RESET_USERS="${USERS[*]}" venv/bin/python - <<'PYEOF' > "$OUT_FILE"
-import os, secrets, sqlite3, string, sys
+sudo -u chat env E2EE_RESET_DOMAIN="$DOMAIN" E2EE_RESET_USERS_JSON="$USERS_JSON" venv/bin/python - <<'PYEOF' > "$OUT_FILE"
+import json, os, secrets, sqlite3, string, sys
 sys.path.insert(0, '/opt/chat')
-from app.db import DB_PATH, init_db
+from app.db import ATTACHMENTS_DIR, DB_PATH, init_db
 from app.security import hash_password
 
 init_db()
 ALPHABET = string.ascii_letters + string.digits
-USERS = [u for u in os.environ.get('E2EE_RESET_USERS', '').split() if u]
+USERS = [
+    u.strip()
+    for u in json.loads(os.environ.get('E2EE_RESET_USERS_JSON', '[]'))
+    if isinstance(u, str) and u.strip()
+]
 DOMAIN = os.environ.get('E2EE_RESET_DOMAIN', 'chat.example.com')
 
 def gen_password(n=16):
@@ -52,8 +57,19 @@ for tbl in (
     conn.execute(f'DELETE FROM {tbl}')
 conn.commit()
 
+# 同步清理磁盘残留加密附件文件
+if ATTACHMENTS_DIR.is_dir():
+    for pattern in ('*.bin', '*.tmp'):
+        for f in ATTACHMENTS_DIR.glob(pattern):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 results = []
 for name in USERS:
+    if len(name) > 64 or any(c.isspace() or ord(c) < 32 for c in name):
+        raise SystemExit(f'非法用户名: {name!r}')
     pwd = gen_password()
     conn.execute(
         'INSERT INTO users (username, password_hash) VALUES (?, ?)',

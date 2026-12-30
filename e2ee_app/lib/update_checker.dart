@@ -139,7 +139,23 @@ class UpdateChecker {
     return parts.join('.');
   }
 
-  /// 语义化版本比较：`a > b` 返回 `1`，`a < b` 返回 `-1`，相等返回 `0`。
+  /// 提取预发布标识段（剥离前导 `v` 与 `+build` 后 `-` 右侧部分），无预发布标识返回 null。
+  static List<String>? _parsePrereleaseParts(String raw) {
+    var s = raw.trim();
+    if (s.startsWith('v') || s.startsWith('V')) {
+      s = s.substring(1).trim();
+    }
+    final plusIdx = s.indexOf('+');
+    if (plusIdx >= 0) s = s.substring(0, plusIdx);
+    final dashIdx = s.indexOf('-');
+    if (dashIdx < 0) return null;
+    final pre = s.substring(dashIdx + 1).trim();
+    if (pre.isEmpty) return null;
+    return pre.split('.').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+  }
+
+  /// 语义化版本比较（遵循 SemVer 2.0 预发布优先级：`1.4.0-rc.2 < 1.4.0-rc.3 < 1.4.0`）：
+  /// `a > b` 返回 `1`，`a < b` 返回 `-1`，相等返回 `0`。
   static int compareVersions(String a, String b) {
     final pa = parseVersionParts(a);
     final pb = parseVersionParts(b);
@@ -151,7 +167,38 @@ class UpdateChecker {
       if (va > vb) return 1;
       if (va < vb) return -1;
     }
-    return 0;
+    final preA = _parsePrereleaseParts(a);
+    final preB = _parsePrereleaseParts(b);
+    if (preA == null && preB == null) return 0;
+    if (preA == null) return 1; // 正式版大于同版本号预发布版
+    if (preB == null) return -1;
+    final preLen = min(preA.length, preB.length);
+    for (var i = 0; i < preLen; i++) {
+      final sa = preA[i];
+      final sb = preB[i];
+      if (sa == sb) continue;
+      final na = int.tryParse(sa);
+      final nb = int.tryParse(sb);
+      if (na != null && nb != null) {
+        return na > nb ? 1 : -1;
+      }
+      if (na != null) return -1; // SemVer: 纯数字段优先级低于非数字段
+      if (nb != null) return 1;
+      return sa.compareTo(sb) > 0 ? 1 : -1;
+    }
+    if (preA.length == preB.length) return 0;
+    return preA.length > preB.length ? 1 : -1;
+  }
+
+  /// 严格校验 GitHub Release 跳转地址，防范恶意重定向或非 GitHub 钓鱼域名。
+  static bool _isTrustedGitHubReleaseUrl(String rawUrl, String repo) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null) return false;
+    if (uri.scheme.toLowerCase() != 'https') return false;
+    if (uri.host.toLowerCase() != 'github.com') return false;
+    final expectedPrefix = '/${repo.toLowerCase()}/releases';
+    final path = uri.path.toLowerCase();
+    return path == expectedPrefix || path.startsWith('$expectedPrefix/');
   }
 
   /// 查询 GitHub `Latest` 正式版（严格排除 Draft 草稿与 Pre-release）。
@@ -222,7 +269,7 @@ class UpdateChecker {
 
       final normalized = parts.join('.');
       final rawUrl = (decoded['html_url'] as String? ?? '').trim();
-      final safeUrl = rawUrl.startsWith('https://')
+      final safeUrl = _isTrustedGitHubReleaseUrl(rawUrl, repo)
           ? rawUrl
           : fallbackReleasesUrl(repo);
       final rawName = (decoded['name'] as String? ?? '').trim();
@@ -337,7 +384,8 @@ class UpdateChecker {
 
     final normalized = parts.join('.');
     final hasNewer = compareVersions(tagName, currentVersion) > 0;
-    final tagUrl = 'https://github.com/$repo/releases/tag/$tagName';
+    final tagUrl =
+        'https://github.com/$repo/releases/tag/${Uri.encodeComponent(tagName)}';
 
     String title = 'v$normalized';
     String notes = '';
@@ -544,10 +592,12 @@ class UpdateChecker {
     );
   }
 
-  /// 调用系统默认浏览器打开 GitHub Release 页面；若系统不支持直接唤起则回退为复制链接。
+  /// 调用系统默认浏览器打开 GitHub Release 页面（仅允许 https://）；若系统不支持直接唤起则回退为复制链接。
   static Future<void> openReleaseUrl(BuildContext context, String url) async {
-    final uri = Uri.tryParse(url);
-    if (uri != null) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri != null &&
+        uri.scheme.toLowerCase() == 'https' &&
+        uri.host.isNotEmpty) {
       try {
         final ok = await launchUrl(
           uri,

@@ -37,6 +37,8 @@ class MainActivity : FlutterFragmentActivity() {
     private var preventScreenshot: Boolean = true
     @Volatile
     private var preventScreenRecording: Boolean = true
+    @Volatile
+    private var isScreenRecordingActive: Boolean = false
     private var screenSecurityChannel: MethodChannel? = null
     private var recordingCallback: Consumer<Int>? = null
 
@@ -94,6 +96,7 @@ class MainActivity : FlutterFragmentActivity() {
         try {
             val cb = Consumer<Int> { state ->
                 val isVisible = state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+                isScreenRecordingActive = isVisible
                 runOnUiThread {
                     screenSecurityChannel?.invokeMethod("onScreenRecordingChanged", isVisible)
                 }
@@ -101,6 +104,7 @@ class MainActivity : FlutterFragmentActivity() {
             val initialState = windowManager.addScreenRecordingCallback(mainExecutor, cb)
             recordingCallback = cb
             val isVisible = initialState == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+            isScreenRecordingActive = isVisible
             screenSecurityChannel?.invokeMethod("onScreenRecordingChanged", isVisible)
         } catch (_: Throwable) {
         }
@@ -130,6 +134,9 @@ class MainActivity : FlutterFragmentActivity() {
                     preventScreenRecording = call.argument<Boolean>("preventScreenRecording") ?: true
                     applyFlagSecure()
                     result.success(true)
+                }
+                "getScreenRecordingState" -> {
+                    result.success(isScreenRecordingActive)
                 }
                 else -> result.notImplemented()
             }
@@ -334,7 +341,7 @@ class MainActivity : FlutterFragmentActivity() {
             result.error("KEY_INVALIDATED", "检测到设备生物特征变更，硬件密钥已自动失效", null)
             return
         } catch (e: Exception) {
-            result.error("KEY_INVALIDATED", "生物验证密钥已失效，请使用本地主密码解锁", e.message)
+            result.error("CRYPTO_ERROR", "初始化生物验证密钥失败，请重试或改用主密码", null)
             return
         }
 

@@ -10,6 +10,7 @@
 import base64
 import io
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -508,7 +509,7 @@ def test_security_hardening_v130(isolated_env, monkeypatch):
 
     new_hdr = {
         "Authorization": f"Bearer {tok_alice}",
-        "X-E2EE-Client-Caps": "split_force_screen_security",
+        "X-E2EE-Client-Caps": "split_force_screen_security,implicit_watermark",
     }
 
     # 仅开启强制禁止截屏
@@ -546,7 +547,7 @@ def test_security_hardening_v130(isolated_env, monkeypatch):
                 {
                     "type": "auth",
                     "token": tok_alice,
-                    "client_caps": ["split_force_screen_security"],
+                    "client_caps": ["split_force_screen_security", "implicit_watermark"],
                 }
             )
         )
@@ -717,10 +718,22 @@ def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
                 ws_old_bob.receive_text()
         assert ws_up_exc.value.code == 4426
 
-        # bob 带新版能力标记的客户端：/api/login、/api/server-config、/api/users 与 WS 均正常通过
+        # bob 仅带旧版 split_force_screen_security 但缺少 implicit_watermark 同样被 426 拒绝
+        assert (
+            client.get(
+                "/api/server-config",
+                headers={
+                    "Authorization": f"Bearer {tok_bob}",
+                    "X-E2EE-Client-Caps": "split_force_screen_security",
+                },
+            ).status_code
+            == 426
+        )
+
+        # bob 带新版完整能力标记（含暗纹水印）的客户端：/api/login、/api/server-config、/api/users 与 WS 均正常通过
         bob_new_hdr = {
             "Authorization": f"Bearer {tok_bob}",
-            "X-E2EE-Client-Caps": "split_force_screen_security",
+            "X-E2EE-Client-Caps": "split_force_screen_security,implicit_watermark",
         }
         assert (
             client.post(
@@ -729,7 +742,10 @@ def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
                     "username": "bob",
                     "password": "StrongPass123!",
                     "client_version": "1.4.0",
-                    "client_caps": ["split_force_screen_security"],
+                    "client_caps": [
+                        "split_force_screen_security",
+                        "implicit_watermark",
+                    ],
                 },
             ).status_code
             == 200
@@ -746,7 +762,10 @@ def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
                     {
                         "type": "auth",
                         "token": tok_bob,
-                        "client_caps": ["split_force_screen_security"],
+                        "client_caps": [
+                            "split_force_screen_security",
+                            "implicit_watermark",
+                        ],
                     }
                 )
             )
@@ -761,7 +780,7 @@ def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
         )
         alice_new_hdr = {
             "Authorization": f"Bearer {tok_a1}",
-            "X-E2EE-Client-Caps": "split_force_screen_security",
+            "X-E2EE-Client-Caps": "split_force_screen_security,implicit_watermark",
         }
         assert (
             client.get(
@@ -776,3 +795,135 @@ def test_v140_rc2_security_hardening(tmp_path, monkeypatch):
         cfg_alice2 = client.get("/api/server-config", headers=alice_new_hdr).json()
         assert cfg_alice2["force_prevent_screenshot"] is False
         assert cfg_alice2["force_prevent_screen_recording"] is True
+
+
+def test_full_audit_remediation_server(isolated_env, tmp_path):
+    """回归验证全量审计服务端修复：H-1/H-2/H-3/H-5、M-1~M-4、L-2/L-3/L-4。"""
+    client, _, _ = isolated_env
+    tok_alice = _login(client, "alice")
+    tok_bob = _login(client, "bob")
+    tok_charlie = _login(client, "charlie")
+
+    # 准备 alice 的公钥包并验证 L-3 (device_id 范围校验)
+    bad_bundle = {
+        "registration_id": 1001,
+        "device_id": 0,
+        "identity_pub": _b64_bytes(33, 1),
+        "signed_prekey_id": 1,
+        "signed_prekey_pub": _b64_bytes(33, 2),
+        "signed_prekey_sig": _b64_bytes(64, 3),
+        "kyber_prekey_id": 1,
+        "kyber_prekey_pub": _b64_bytes(1184, 4),
+        "kyber_prekey_sig": _b64_bytes(64, 5),
+    }
+    assert (
+        client.post(
+            "/api/keys",
+            headers={"Authorization": f"Bearer {tok_alice}"},
+            json=bad_bundle,
+        ).status_code
+        == 400
+    )
+    good_bundle = {**bad_bundle, "device_id": 1}
+    assert (
+        client.post(
+            "/api/keys",
+            headers={"Authorization": f"Bearer {tok_alice}"},
+            json=good_bundle,
+        ).status_code
+        == 200
+    )
+
+    # H-1: GET /api/keys/alice 不得单方面写入 user_contacts（show_users=false 时不可窥探在线或下附件）
+    manage_mod.handle_admin_json_request(
+        {"action": "set_features", "show_users": False, "show_online": True}
+    )
+    assert (
+        client.get(
+            "/api/keys/alice?v=2",
+            headers={"Authorization": f"Bearer {tok_charlie}"},
+        ).status_code
+        == 200
+    )
+    up_unscoped = client.post(
+        "/api/attachments",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        content=b"private-bytes",
+    )
+    assert up_unscoped.status_code == 200
+    att_id = up_unscoped.json()["id"]
+    # charlie 仅拉取过 alice 公钥，并未通信或同群，必须 403 且看不到在线状态
+    assert (
+        client.get(
+            f"/api/attachments/{att_id}",
+            headers={"Authorization": f"Bearer {tok_charlie}"},
+        ).status_code
+        == 403
+    )
+    with client.websocket_connect("/ws") as ws_a:
+        ws_a.send_text(json.dumps({"type": "auth", "token": tok_alice}))
+        assert json.loads(ws_a.receive_text())["type"] == "auth_ok"
+        pres = client.post(
+            "/api/users/presence",
+            headers={"Authorization": f"Bearer {tok_charlie}"},
+            json={"usernames": ["alice"]},
+        ).json()
+        assert pres["presence"]["alice"] is False
+
+    # H-3: 无效 X-Attachment-Target-User / 非成员 Target-Group 必须 fail-closed（404 / 403），且清理磁盘与配额
+    r_bad_user = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-User": "nonexistent_ghost_user",
+        },
+        content=b"should-not-persist",
+    )
+    assert r_bad_user.status_code == 404
+    r_bad_grp = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-Group": "nonexistent-group-id",
+        },
+        content=b"should-not-persist",
+    )
+    assert r_bad_grp.status_code == 403
+    assert len(main_mod._inflight_upload_bytes) == 0
+    # 磁盘仅保留前面合法上传的 1 个 .bin，无泄漏 .tmp/.bin
+    assert len(list(db_mod.ATTACHMENTS_DIR.glob("*.tmp"))) == 0
+    assert len(list(db_mod.ATTACHMENTS_DIR.glob("*.bin"))) == 1
+
+    # H-5: POST /api/logout 立即踢下该令牌对应的活跃 WS 连接
+    with client.websocket_connect("/ws") as ws_bob:
+        ws_bob.send_text(json.dumps({"type": "auth", "token": tok_bob}))
+        assert json.loads(ws_bob.receive_text())["type"] == "auth_ok"
+        lo = client.post(
+            "/api/logout", headers={"Authorization": f"Bearer {tok_bob}"}
+        )
+        assert lo.status_code == 200
+        with pytest.raises(Exception):
+            ws_bob.receive_text()
+
+    # L-4: _parse_client_caps 接受 set 不抛 TypeError
+    parsed_caps = main_mod._parse_client_caps({}, {"a", "b"})
+    assert parsed_caps == {"a", "b"}
+
+    # M-4: manage.py cleanup 尊重修改时间宽限期，不误删刚刚落盘的孤儿 .bin/.tmp，但会清理陈旧孤儿文件
+    fresh_orphan = db_mod.ATTACHMENTS_DIR / "fresh_uploading.bin"
+    fresh_orphan.write_bytes(b"fresh")
+    stale_orphan = db_mod.ATTACHMENTS_DIR / "stale_orphan.tmp"
+    stale_orphan.write_bytes(b"stale")
+    old_ts = os.path.getmtime(stale_orphan) - 3600
+    os.utime(stale_orphan, (old_ts, old_ts))
+    c_res = manage_mod._perform_cleanup_counts()
+    assert fresh_orphan.exists()
+    assert not stale_orphan.exists()
+    assert c_res["removed_orphan_files"] == 1
+
+    # L-2: backup_database 原子写入且不破坏已有备份
+    bak = tmp_path / "safe_backup.db"
+    bak.write_bytes(b"previous-backup")
+    size = db_mod.backup_database(bak)
+    assert size > 0 and bak.exists()
+    assert len(list(tmp_path.glob(".*.tmp"))) == 0

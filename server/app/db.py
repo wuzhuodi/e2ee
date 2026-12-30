@@ -1,8 +1,10 @@
 """数据库连接、表结构迁移、多一次性预钥池与管理事务操作（SQLite 单文件）。"""
 import base64
 import json
+import os
 import re
 import sqlite3
+import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -140,16 +142,33 @@ CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
 
 
 @contextmanager
-def get_conn() -> sqlite3.Connection:
-    """返回一个已开启外键约束、WAL 与超时设置、提交后自动关闭的连接。"""
+def get_conn(*, immediate: bool = False) -> sqlite3.Connection:
+    """返回一个已开启外键约束、WAL 与超时设置、提交后自动关闭的连接。
+    设置 immediate=True 时显式使用 BEGIN IMMEDIATE 事务，防止并发读后写 TOCTOU 竞态。
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=8.0)
+    if immediate:
+        conn = sqlite3.connect(DB_PATH, timeout=8.0, isolation_level=None)
+    else:
+        conn = sqlite3.connect(DB_PATH, timeout=8.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 8000")
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
+        if immediate:
+            conn.execute("COMMIT")
+        else:
+            conn.commit()
+    except BaseException:
+        if immediate and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
     finally:
         conn.close()
 
@@ -1077,14 +1096,25 @@ def dissolve_group_by_id(group_id: str) -> dict:
 
 
 def backup_database(dest_path: Path) -> int:
-    """使用 SQLite 在线备份 API 生成一致性单文件快照，返回备份文件字节大小。"""
+    """使用 SQLite 在线备份 API 先写入同目录临时文件并收紧权限，成功后原子替换目标文件，防止失败时破坏旧备份。"""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if dest_path.exists():
-        dest_path.unlink()
-    with closing(sqlite3.connect(DB_PATH, timeout=10.0)) as src:
-        with closing(sqlite3.connect(dest_path)) as dst:
-            src.backup(dst)
-    return dest_path.stat().st_size
+    tmp_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex[:10]}.tmp")
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=10.0)) as src:
+            with closing(sqlite3.connect(tmp_path)) as dst:
+                src.backup(dst)
+        try:
+            os.chmod(tmp_path, 0o640)
+        except OSError:
+            pass
+        os.replace(tmp_path, dest_path)
+        return dest_path.stat().st_size
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def get_user_identity_only(username: str) -> dict | None:

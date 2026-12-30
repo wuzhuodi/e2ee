@@ -36,8 +36,12 @@ class _ConnectPageState extends State<ConnectPage> {
   bool _showAdvanced = false;
   String? _errorText;
 
-  static String _newId() =>
-      '${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(99999)}';
+  static String _newId() {
+    final rng = Random.secure();
+    final randHex =
+        List.generate(8, (_) => rng.nextInt(16).toRadixString(16)).join();
+    return '${DateTime.now().millisecondsSinceEpoch}_$randHex';
+  }
 
   @override
   void initState() {
@@ -59,7 +63,16 @@ class _ConnectPageState extends State<ConnectPage> {
   }
 
   Future<void> _selectProfile(ServerProfile p) async {
-    final savedSecret = await widget.controller.readRememberedSecret(p.id);
+    String? savedSecret;
+    try {
+      savedSecret = await widget.controller.readRememberedSecret(p.id);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(friendlyAdminError(e))),
+        );
+      }
+    }
     if (!mounted) return;
     setState(() {
       _editingId = p.id;
@@ -168,10 +181,12 @@ class _ConnectPageState extends State<ConnectPage> {
                   style: const TextStyle(fontFamily: 'Consolas', fontSize: 13),
                 ),
               ),
-              if (info.isChanged && info.previousFingerprint != null) ...[
+              if (info.isChanged &&
+                  (info.previousFingerprint != null ||
+                      info.previousKeyType != null)) ...[
                 const SizedBox(height: 10),
                 Text(
-                  '此前保存的指纹：',
+                  '此前保存的算法与指纹：',
                   style: Theme.of(ctx)
                       .textTheme
                       .labelMedium
@@ -179,7 +194,7 @@ class _ConnectPageState extends State<ConnectPage> {
                 ),
                 const SizedBox(height: 4),
                 SelectableText(
-                  info.previousFingerprint!,
+                  '${info.previousKeyType ?? ''} ${info.previousFingerprint ?? ''}'.trim(),
                   style: TextStyle(
                     fontFamily: 'Consolas',
                     fontSize: 12,
@@ -364,10 +379,24 @@ class _ConnectPageState extends State<ConnectPage> {
                                     onPressed: connecting
                                         ? null
                                         : () async {
-                                            await widget.controller
-                                                .deleteProfile(p.id);
-                                            if (p.id == _editingId) {
-                                              _resetNewForm();
+                                            final messenger =
+                                                ScaffoldMessenger.of(context);
+                                            try {
+                                              await widget.controller
+                                                  .deleteProfile(p.id);
+                                              if (!mounted) return;
+                                              if (p.id == _editingId) {
+                                                _resetNewForm();
+                                              }
+                                            } catch (e) {
+                                              if (!mounted) return;
+                                              messenger.showSnackBar(
+                                                SnackBar(
+                                                  content: Text(
+                                                    friendlyAdminError(e),
+                                                  ),
+                                                ),
+                                              );
                                             }
                                           },
                                   ),

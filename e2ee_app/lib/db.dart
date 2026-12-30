@@ -41,15 +41,24 @@ class ChatDatabase {
   static bool get _usesFfi =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
 
+  static String _safeDbFileStem(String username) {
+    final sanitized = username
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), '_')
+        .replaceAll('..', '_')
+        .trim();
+    return sanitized.isEmpty ? 'default' : sanitized;
+  }
+
   static Future<String> _dbPath(String username) async {
+    final safeName = _safeDbFileStem(username);
     if (_usesFfi) {
       sqfliteFfiInit();
       return p.join(
         await databaseFactoryFfi.getDatabasesPath(),
-        'chat_$username.db',
+        'chat_$safeName.db',
       );
     }
-    return p.join(await sqlcipher.getDatabasesPath(), 'chat_$username.db');
+    return p.join(await sqlcipher.getDatabasesPath(), 'chat_$safeName.db');
   }
 
   /// 使用解锁态派生的 db_subkey 打开（或创建）加密数据库。
@@ -149,16 +158,19 @@ class ChatDatabase {
   }
 
   /// 将旧版明文 db_key 加密的数据库平滑重加密到新的 HKDF 派生 db_subkey。
+  /// 若任意一条消息解密失败，则自动回滚整个事务并抛出异常，确保调用方保留旧密钥防止历史消息丢失。
   static Future<void> migrateLegacyDatabase(
     String username, {
     required String legacyKeyHex,
     required Uint8List newDbSubkey,
     required String newDbSubkeyHex,
+    @visibleForTesting String? debugOverridePath,
+    @visibleForTesting bool debugForceFfi = false,
   }) async {
-    final path = await _dbPath(username);
+    final path = debugOverridePath ?? await _dbPath(username);
     if (!await File(path).exists()) return;
 
-    if (_usesFfi) {
+    if (debugForceFfi || _usesFfi) {
       sqfliteFfiInit();
       final db = await databaseFactoryFfi.openDatabase(path);
       final oldKey = _hexToBytes(legacyKeyHex);
@@ -171,6 +183,7 @@ class ChatDatabase {
         await _ensureFfiV2Columns(db);
         final rows = await db.query('messages');
         await db.transaction((txn) async {
+          final failedIds = <int>[];
           for (final r in rows) {
             final id = r['id'] as int;
             final rawPeerId = r['peer_id'] as String? ?? '';
@@ -228,7 +241,13 @@ class ChatDatabase {
               );
             } catch (e) {
               debugPrint('迁移单条消息失败(id=$id): $e');
+              failedIds.add(id);
             }
+          }
+          if (failedIds.isNotEmpty) {
+            throw StateError(
+              '旧版聊天记录重加密中断（${failedIds.length} 条记录解密失败），已回滚并保留原密钥',
+            );
           }
         });
         await db.execute('VACUUM');
@@ -254,6 +273,7 @@ class ChatDatabase {
   /// 物理删除该用户的聊天数据库文件（含 -wal 与 -shm 附属文件）。
   static Future<void> deleteDatabaseFiles(String username) async {
     final basePath = await _dbPath(username);
+    Object? primaryError;
     for (final suffix in const ['', '-wal', '-shm', '-journal']) {
       final file = File('$basePath$suffix');
       try {
@@ -262,7 +282,13 @@ class ChatDatabase {
         }
       } catch (e) {
         debugPrint('删除数据库文件失败($basePath$suffix): $e');
+        if (suffix.isEmpty) {
+          primaryError = e;
+        }
       }
+    }
+    if (primaryError != null) {
+      throw primaryError;
     }
   }
 
@@ -602,14 +628,14 @@ class _FfiImpl implements _ChatDbImpl {
   @override
   Future<List<String>> getPeers() async {
     final cipher = _activeCipher;
-    // 取每个 peer_tag 最新的一条消息以解密对应的 peer_enc 并按最新消息时间倒序排列
+    // 取每个 peer_tag（或未迁移行按 peer_id）最新的一条消息以解密对应的 peer_enc 并按最新消息时间倒序排列
     final rows = await _db.rawQuery('''
       SELECT m.peer_tag, m.peer_enc, m.peer_id, m.direction, m.timestamp
       FROM messages m
       INNER JOIN (
-        SELECT peer_tag, MAX(id) AS max_id
+        SELECT MAX(id) AS max_id
         FROM messages
-        GROUP BY peer_tag
+        GROUP BY CASE WHEN peer_tag != '' THEN peer_tag ELSE 'legacy:' || peer_id END
       ) latest ON m.id = latest.max_id
       ORDER BY m.timestamp DESC, m.id DESC
     ''');
@@ -644,7 +670,11 @@ class _FfiImpl implements _ChatDbImpl {
   Future<void> deletePeerMessages(String peer) async {
     if (_closed) throw StateError('数据库已锁定');
     final tag = _tagFor(peer);
-    await _db.delete('messages', where: 'peer_tag = ?', whereArgs: [tag]);
+    await _db.delete(
+      'messages',
+      where: "peer_tag = ? OR (peer_tag = '' AND peer_id = ?)",
+      whereArgs: [tag, peer],
+    );
   }
 
   @override

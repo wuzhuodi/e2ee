@@ -30,9 +30,13 @@ on:
     tags:
       - 'v*'
 
-# 创建 Release 与上传产物需要写权限
+# 顶层严格遵循最小权限原则：所有测试/构建 Job 仅读权限，仅 publish-release 授予 contents: write
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test-gate:
@@ -79,12 +83,16 @@ jobs:
         run: flutter pub get
 
       - name: Configure Android Release Keystore (if Secrets set)
-        if: env.ANDROID_KEYSTORE_BASE64 != ''
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
-          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64 Secret，当前 CI 将显式启用 debug 签名回退（请尽快配置正式 Keystore Secrets）"
+            echo "ALLOW_DEBUG_SIGNING_FOR_CI=true" >> "$GITHUB_ENV"
+          fi
 
       - name: Build APK (split per ABI)
         working-directory: e2ee_app
@@ -261,6 +269,8 @@ jobs:
   # 仅在 test-gate 通过后统一发布 Release 与 SHA256SUMS.txt，兼顾并行提速与质量门禁
   publish-release:
     needs: [test-gate, android, windows, ios]
+    permissions:
+      contents: write
     if: >-
       always() && !cancelled()
       && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
@@ -284,11 +294,13 @@ jobs:
           fi
 
       - name: Guard stable tag belongs to main
-        if: startsWith(github.ref, 'refs/tags/') && steps.vars.outputs.is_prerelease == 'false'
+        if: steps.vars.outputs.is_prerelease == 'false'
+        env:
+          TARGET_TAG: ${{ steps.vars.outputs.tag }}
         run: |
-          git fetch origin main --depth=100 || git fetch origin main
+          git fetch --no-tags origin main
           if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::正式版本标签 ${GITHUB_REF_NAME} 必须基于已合并到 main 分支的提交！测试阶段请使用预发布标签（如 ${GITHUB_REF_NAME}-rc.1）。"
+            echo "::error::正式版本标签 ${TARGET_TAG} 必须基于已合并到 main 分支的提交！测试阶段请使用预发布标签（如 ${TARGET_TAG}-rc.1）。"
             exit 1
           fi
 
@@ -323,6 +335,23 @@ jobs:
           ls -lh flat/
           if [ "$ALL_PLATFORMS_OK" = "true" ]; then
             (cd flat && sha256sum * > SHA256SUMS.txt)
-            cat flat/SHA256SUMS.txt
+          else
+            # 局部平台重构建时，合并更新既有 SHA256SUMS.txt，避免校验和过期或丢失其他平台条目
+            mkdir -p prev-sums
+            if gh release download "${TARGET_TAG}" --repo "${{ github.repository }}" -p "SHA256SUMS.txt" -D prev-sums >/dev/null 2>&1 && [ -f prev-sums/SHA256SUMS.txt ]; then
+              cp prev-sums/SHA256SUMS.txt flat/SHA256SUMS.txt.prev
+              for f in flat/*; do
+                bn="$(basename "$f")"
+                [ "$bn" = "SHA256SUMS.txt.prev" ] && continue
+                grep -v -F "  ${bn}" flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt.tmp || true
+                mv flat/SHA256SUMS.txt.tmp flat/SHA256SUMS.txt.prev
+              done
+              (cd flat && sha256sum *.apk *.ipa *.zip 2>/dev/null || true) >> flat/SHA256SUMS.txt.prev
+              LC_ALL=C sort -k2 flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt
+              rm -f flat/SHA256SUMS.txt.prev
+            else
+              (cd flat && sha256sum * > SHA256SUMS.txt)
+            fi
           fi
+          cat flat/SHA256SUMS.txt
           gh release upload "${TARGET_TAG}" flat/* --repo "${{ github.repository }}" --clobber

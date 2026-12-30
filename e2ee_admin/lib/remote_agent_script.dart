@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
@@ -47,7 +48,12 @@ def respond(ok: bool, data=None, error: str | None = None) -> None:
     sys.stdout.flush()
 
 
-def open_db(db_path: Path) -> sqlite3.Connection:
+def open_db(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only and db_path.is_file():
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=8.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 8000")
+        return conn
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=8.0)
     conn.row_factory = sqlite3.Row
@@ -96,6 +102,22 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     )
     conn.commit()
     return conn
+
+
+def _detect_live_features_supported(app_dir: Path) -> bool:
+    """优先通过模块反射检测服务端是否支持实时管理事件，避免依赖内部私有函数名文本扫描。"""
+    app_str = str(app_dir)
+    if app_str not in sys.path:
+        sys.path.insert(0, app_str)
+    try:
+        import importlib
+        db_mod = importlib.import_module("app.db")
+        msg_mod = importlib.import_module("app.messaging")
+        return callable(getattr(db_mod, "pop_admin_events", None)) and callable(
+            getattr(msg_mod, "broadcast_server_config", None)
+        )
+    except Exception:
+        return False
 
 
 def enqueue_event(conn: sqlite3.Connection, ev_type: str, payload: dict) -> None:
@@ -196,18 +218,41 @@ def check_unit(unit: str) -> tuple[bool, str, str]:
         return False, "unknown", ""
 
 
+def _open_snapshot_db(db_path: Path) -> sqlite3.Connection:
+    """只读打开快照连接（避免每 10 秒轮询争抢写锁），仅当旧库缺表/缺列时自动降级补齐结构。"""
+    if db_path.is_file():
+        conn = open_db(db_path, read_only=True)
+        try:
+            tables = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            user_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if (
+                {"server_settings", "online_presence", "admin_events"}.issubset(tables)
+                and "force_prevent_screenshot" in user_cols
+                and "force_prevent_screen_recording" in user_cols
+            ):
+                return conn
+        except sqlite3.OperationalError:
+            pass
+        conn.close()
+    return open_db(db_path, read_only=False)
+
+
 def collect_snapshot(app_dir: Path, service_name: str) -> dict:
     db_path = app_dir / "data" / "chat.db"
     att_dir = app_dir / "data" / "attachments"
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    main_py = app_dir / "app" / "main.py"
-    live_supported = False
-    if main_py.is_file():
-        txt = main_py.read_text(encoding="utf-8", errors="ignore")
-        live_supported = ("_config_watch_loop" in txt) and ("pop_admin_events" in txt)
+    live_supported = _detect_live_features_supported(app_dir)
 
-    with closing(open_db(db_path)) as conn:
+    with closing(_open_snapshot_db(db_path)) as conn:
         features = read_features(conn)
         user_rows = conn.execute(
             """
@@ -481,15 +526,17 @@ def main() -> None:
                 for extra_tbl in ("one_time_prekeys", "one_time_kyber_prekeys"):
                     try:
                         conn.execute(f"DELETE FROM {extra_tbl} WHERE user_id = ?", (uid,))
-                    except Exception:
-                        pass
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" not in str(exc).lower():
+                            raise
                 try:
                     conn.execute(
                         "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
                         (uid, uid),
                     )
-                except Exception:
-                    pass
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).lower():
+                        raise
                 conn.execute("DELETE FROM online_presence WHERE user_id = ?", (uid,))
 
                 gids = {
@@ -694,9 +741,15 @@ def main() -> None:
 
             orphan_files = 0
             if att_dir.is_dir():
-                for f in att_dir.glob("*.bin"):
-                    if f.stem not in valid_ids:
+                now_ts = time.time()
+                grace_seconds = 600.0
+                for pattern in ("*.bin", "*.tmp"):
+                    for f in att_dir.glob(pattern):
+                        if pattern == "*.bin" and f.stem in valid_ids:
+                            continue
                         try:
+                            if now_ts - f.stat().st_mtime < grace_seconds:
+                                continue
                             f.unlink(missing_ok=True)
                             orphan_files += 1
                         except OSError:
@@ -719,11 +772,26 @@ def main() -> None:
                 os.chmod(str(bak_dir), 0o750)
             except OSError:
                 pass
+            # 清扫 1 小时前残留的历史临时快照
+            now_ts = time.time()
+            for old in bak_dir.glob("chat_backup_*.db"):
+                try:
+                    if now_ts - old.stat().st_mtime > 3600.0:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
             tmp_file = bak_dir / f"chat_backup_{uuid.uuid4().hex}.db"
-            with closing(sqlite3.connect(str(db_path), timeout=10.0)) as src:
-                with closing(sqlite3.connect(str(tmp_file))) as dst:
-                    src.backup(dst)
-            os.chmod(str(tmp_file), 0o640)
+            try:
+                with closing(sqlite3.connect(str(db_path), timeout=10.0)) as src:
+                    with closing(sqlite3.connect(str(tmp_file))) as dst:
+                        src.backup(dst)
+                os.chmod(str(tmp_file), 0o640)
+            except BaseException:
+                try:
+                    tmp_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             respond(
                 True,
                 data={
