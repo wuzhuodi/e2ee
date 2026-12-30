@@ -376,6 +376,9 @@ class ChatDatabase {
   /// 清空本地数据库中的全部聊天记录（含所有单聊与群聊会话名称）。
   Future<void> clearAllMessages() => _impl.clearAllMessages();
 
+  /// 最近一次桌面库明文 `peer_id` 自动迁移中因损坏而保留未迁移的记录条数（0 表示无异常）。
+  int get plaintextMigrationFailureCount => _impl.plaintextMigrationFailureCount;
+
   /// 锁定数据库：关闭连接并清零内存中的密钥副本。
   Future<void> lock() => _impl.lock();
 
@@ -383,6 +386,8 @@ class ChatDatabase {
 }
 
 abstract class _ChatDbImpl {
+  int get plaintextMigrationFailureCount => 0;
+
   Future<int> insertMessage({
     required String peer,
     required bool outgoing,
@@ -414,6 +419,9 @@ class _SqlCipherImpl implements _ChatDbImpl {
 
   final sqlcipher.Database _db;
   bool _closed = false;
+
+  @override
+  int get plaintextMigrationFailureCount => 0;
 
   @override
   Future<int> insertMessage({
@@ -515,6 +523,9 @@ class _FfiImpl implements _ChatDbImpl {
   }
 
   int lastPlaintextMigrationFailureCount = 0;
+
+  @override
+  int get plaintextMigrationFailureCount => lastPlaintextMigrationFailureCount;
 
   /// 打开现有 v1 桌面库时，自动将遗留的明文 `peer_id` 行就地迁移为 `peer_tag + peer_enc` 并执行 `VACUUM` 擦除旧页。
   Future<void> migratePlaintextPeersIfNeeded() async {

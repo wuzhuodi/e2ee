@@ -51,7 +51,7 @@ Future<void> main() async {
           if (msg['type'] != 'message') return;
           final from = msg['from'] as String?;
           final ct = msg['ciphertext'] as String?;
-          final fromDeviceId = msg['from_device_id'] as int?;
+          final fromDeviceId = (msg['from_device_id'] as num?)?.toInt();
           if (from == null || from.isEmpty || ct == null || ct.isEmpty) return;
 
           String plaintext;

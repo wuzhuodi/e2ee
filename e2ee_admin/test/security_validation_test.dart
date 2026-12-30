@@ -260,5 +260,15 @@ void main() {
       ),
       throwsA(isA<AdminOperationException>()),
     );
+
+    // Round 7 H-1: 断连状态下调用 _runMutation 抛错后不得死锁 _mutationQueue，后续调用必须在超时内正常完成/抛错
+    await expectLater(
+      ctrl.createUser('alice', 'Password123').timeout(const Duration(seconds: 2)),
+      throwsA(isA<AdminOperationException>()),
+    );
+    await expectLater(
+      ctrl.kickUser('alice').timeout(const Duration(seconds: 2)),
+      throwsA(isA<AdminOperationException>()),
+    );
   });
 }

@@ -1039,6 +1039,7 @@ def download_attachment(
         _stream_attachment(),
         media_type="application/octet-stream",
         headers={
+            "Accept-Ranges": "none",
             "Content-Length": str(file_size),
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": f'attachment; filename="{attachment_id}.bin"',

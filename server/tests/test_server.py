@@ -1084,6 +1084,7 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
     )
     assert ok_dl.status_code == 200 and ok_dl.content == b"stream-bytes"
     assert ok_dl.headers.get("content-length") == str(len(b"stream-bytes"))
+    assert ok_dl.headers.get("accept-ranges") == "none"
     (db_mod.ATTACHMENTS_DIR / f"{att_id}.bin").unlink()
     missing_dl = client.get(
         f"/api/attachments/{att_id}",
@@ -1180,6 +1181,9 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
                 err_frame = json.loads(ws_a.receive_text())
             assert err_frame["type"] == "error"
             assert "冲突" in err_frame["detail"]
+
+    # Round 7 M-1: WS 全部断开后，_presence_locks 必须自动回收归零（无内存泄漏）
+    assert len(main_mod.messaging.manager._presence_locks) == 0
 
     # M-3: DELETE /api/me/conversations 同步清除 user_contacts
     with db_mod.get_conn() as conn:

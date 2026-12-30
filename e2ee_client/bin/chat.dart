@@ -82,7 +82,7 @@ Future<void> main(List<String> args) async {
             if (msg['type'] == 'message') {
               final from = msg['from'] as String?;
               final ct = msg['ciphertext'] as String?;
-              final fromDeviceId = msg['from_device_id'] as int?;
+              final fromDeviceId = (msg['from_device_id'] as num?)?.toInt();
               if (from == null || ct == null) return;
               try {
                 final plaintext = await crypto.decrypt(

@@ -757,6 +757,8 @@ class ChatClient extends ChangeNotifier {
       return;
     }
     final runner = () async {
+      Object? lastFullError;
+      StackTrace? lastFullStack;
       while (!_disposed &&
           !_isLocked &&
           (_keySyncPendingFull || _keySyncPendingReplenish)) {
@@ -764,15 +766,28 @@ class ChatClient extends ChangeNotifier {
         _keySyncPendingFull = false;
         _keySyncPendingReplenish = false;
         if (runFull) {
-          await _syncKeysOnce();
+          try {
+            await _syncKeysOnce();
+            lastFullError = null;
+            lastFullStack = null;
+          } catch (e, st) {
+            lastFullError = e;
+            lastFullStack = st;
+            debugPrint('密钥同步失败: $e');
+          }
         } else {
           await _replenishPreKeyOnce();
         }
+      }
+      if (full && lastFullError != null) {
+        Error.throwWithStackTrace(lastFullError, lastFullStack!);
       }
     }();
     _keySyncInFlight = runner;
     try {
       await runner;
+    } catch (_) {
+      if (full) rethrow;
     } finally {
       if (identical(_keySyncInFlight, runner)) {
         _keySyncInFlight = null;
@@ -1217,10 +1232,7 @@ class ChatClient extends ChangeNotifier {
       final id = msg['id'] as String?;
       final detail = msg['detail']?.toString() ?? '服务端错误';
       if (code == 'upgrade_required') {
-        _upgradeRequired = true;
-        _reconnecting = false;
-        _error = detail;
-        notifyListeners();
+        _handleUpgradeRequired(detail);
         return;
       }
       if (id != null) {
@@ -1239,7 +1251,11 @@ class ChatClient extends ChangeNotifier {
     }
     if (type == 'prekeys_low') {
       if (!_isLocked) {
-        unawaited(_replenishPreKeyIfNeeded());
+        unawaited(
+          _replenishPreKeyIfNeeded().catchError((Object e) {
+            debugPrint('收到 prekeys_low 后补充预钥失败: $e');
+          }),
+        );
       }
       return;
     }
@@ -1437,7 +1453,11 @@ class ChatClient extends ChangeNotifier {
         _sendAck(raw['id']);
       }
       // 若一次性预钥被消费，后台补充上传新预钥
-      unawaited(_replenishPreKeyIfNeeded());
+      unawaited(
+        _replenishPreKeyIfNeeded().catchError((Object e) {
+          debugPrint('后台补充预钥失败: $e');
+        }),
+      );
     } on LibSignalException catch (e) {
       debugPrint('解密失败 code=${e.code}: ${e.message}');
       if (e.code == LibSignalErrorCode.duplicatedMessage) {
@@ -2104,6 +2124,8 @@ class ChatClient extends ChangeNotifier {
     } on IdentityChangedException {
       rethrow;
     } catch (_) {
+      // 群聊大附件已成功加密上传至服务端，故意保留群缓存以便弱网重试时复用已上传的 50MB 密文与已送达记录；
+      // 单聊且尚未送达时可直接清理缓存。
       if (group == null && cached.delivered.isEmpty) {
         _pendingGroupDeliveries.remove(cacheKey);
       }

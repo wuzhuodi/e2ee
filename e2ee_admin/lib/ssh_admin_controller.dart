@@ -574,21 +574,26 @@ class SshAdminController extends ChangeNotifier {
     final done = Completer<void>();
     _mutationQueue = prev.then((_) => done.future);
     return prev.then((_) async {
-      final client = _ssh;
-      if (_disposed || client == null || client.isClosed) {
-        throw const AdminOperationException('当前未连接到服务器，请先建立 SSH 连接');
-      }
-      final seq = ++_snapshotSeq;
-      _busyCount++;
-      notifyListeners();
       try {
-        return await fn(client, seq);
-      } finally {
-        if (_busyCount > 0) {
-          _busyCount--;
+        final client = _ssh;
+        if (_disposed || client == null || client.isClosed) {
+          throw const AdminOperationException('当前未连接到服务器，请先建立 SSH 连接');
         }
-        done.complete();
+        final seq = ++_snapshotSeq;
+        _busyCount++;
         notifyListeners();
+        try {
+          return await fn(client, seq);
+        } finally {
+          if (_busyCount > 0) {
+            _busyCount--;
+          }
+          notifyListeners();
+        }
+      } finally {
+        if (!done.isCompleted) {
+          done.complete();
+        }
       }
     });
   }
@@ -853,11 +858,16 @@ class SshAdminController extends ChangeNotifier {
         } finally {
           await remoteFile.close();
         }
-        final targetFile = File(localSavePath);
-        if (await targetFile.exists()) {
-          await targetFile.delete();
+        try {
+          // POSIX 支持原子覆盖重命名；仅在 Windows 目标已存在导致 rename 失败时回退删后重命名
+          await partFile.rename(localSavePath);
+        } on FileSystemException {
+          final targetFile = File(localSavePath);
+          if (await targetFile.exists()) {
+            await targetFile.delete();
+          }
+          await partFile.rename(localSavePath);
         }
-        await partFile.rename(localSavePath);
         committedLocal = true;
       } finally {
         if (!committedLocal) {

@@ -333,7 +333,7 @@
             <button class="copy-btn" type="button">复制</button>
             <pre><code># 1. 上传 server/ 并运行一键部署脚本
 scp -r server/ root@你的服务器IP:/tmp/chat-server
-ssh root@你的服务器IP "cd /tmp/chat-server/server && sudo bash deploy/deploy.sh chat.example.com"
+ssh root@你的服务器IP "cd /tmp/chat-server && sudo bash deploy/deploy.sh chat.example.com"
 
 # 2. 创建第一个账号并启动 systemd 服务
 cd /opt/chat
@@ -341,7 +341,7 @@ sudo -u chat venv/bin/python manage.py create_user alice
 sudo systemctl start chat && sudo systemctl status chat
 
 # 3. 一键配置 Nginx + Let's Encrypt HTTPS 证书（内置 ACME 首次签发引导）
-sudo bash /tmp/chat-server/server/deploy/setup_nginx.sh chat.example.com</code></pre>
+sudo bash /tmp/chat-server/deploy/setup_nginx.sh chat.example.com</code></pre>
           </div>
         </div>
 

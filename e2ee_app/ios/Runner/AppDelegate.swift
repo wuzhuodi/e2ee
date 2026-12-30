@@ -130,17 +130,18 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
             return
           }
           let safeName = self.sanitizeExportFileName(requestedFileName)
-          let staged = self.stageFileForExport(
+          guard let staged = self.stageFileForExport(
             sourceUrl: resolved.fileUrl,
             fileName: safeName
-          )
-          let exportUrl = staged?.exportUrl ?? resolved.fileUrl
-          let stagingDir = staged?.stagingDir
+          ) else {
+            result(FlutterError(code: "IO_ERROR", message: "无法准备安全导出文件，请重试", details: nil))
+            return
+          }
+          let exportUrl = staged.exportUrl
+          let stagingDir = staged.stagingDir
           let picker = UIDocumentPickerViewController(forExporting: [exportUrl], asCopy: true)
           let coordinator = FileExportCoordinator { [weak self] saved in
-            if let dir = stagingDir {
-              try? FileManager.default.removeItem(at: dir)
-            }
+            try? FileManager.default.removeItem(at: stagingDir)
             self?.activeFileExport = nil
             result(saved)
           }

@@ -1,6 +1,7 @@
 """WebSocket 消息通道：在线管理、非阻塞数据库访问、消息转发、离线暂存与 ACK 删除。"""
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import json
 import logging
 
@@ -54,14 +55,26 @@ class ConnectionManager:
         self.usernames: dict[int, str] = {}
         self.token_hashes: dict[int, str] = {}
         self.client_caps: dict[int, set[str]] = {}
-        self._presence_locks: dict[int, asyncio.Lock] = {}
+        self._announced_online: set[int] = set()
+        self._presence_locks: dict[int, list] = {}
 
-    def presence_lock(self, user_id: int) -> asyncio.Lock:
-        lock = self._presence_locks.get(user_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._presence_locks[user_id] = lock
-        return lock
+    @asynccontextmanager
+    async def acquire_presence(self, user_id: int):
+        """按 user_id 引用计数串行化上下线状态变更，引用归零自动回收锁避免内存泄漏。"""
+        entry = self._presence_locks.get(user_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._presence_locks[user_id] = entry
+        entry[1] += 1
+        lock: asyncio.Lock = entry[0]
+        try:
+            async with lock:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and not lock.locked():
+                if self._presence_locks.get(user_id) is entry:
+                    self._presence_locks.pop(user_id, None)
 
     async def connect(
         self,
@@ -72,7 +85,8 @@ class ConnectionManager:
         token_hash: str = "",
         client_caps: set[str] | None = None,
         already_accepted: bool = False,
-    ) -> None:
+    ) -> WebSocket | None:
+        """登记新活跃连接并返回被顶掉的旧连接（由调用方在释放 presence 锁后关闭，避免慢关闭阻塞锁）。"""
         if not already_accepted:
             await ws.accept()
         old = self.active.get(user_id)
@@ -81,21 +95,26 @@ class ConnectionManager:
             self.usernames[user_id] = username
         self.token_hashes[user_id] = token_hash
         self.client_caps[user_id] = set(client_caps or ())
-        if old is not None and old is not ws:
-            try:
-                await old.close(code=4000)
-            except Exception:
-                pass
+        self._announced_online.discard(user_id)
+        return old if (old is not None and old is not ws) else None
 
-    def disconnect(self, user_id: int, ws: WebSocket) -> bool:
-        """仅当活跃连接仍是当前对象时才移除；返回该用户是否因此真正离线。"""
+    def mark_announced_online(self, user_id: int, ws: WebSocket) -> bool:
+        if self.active.get(user_id) is ws:
+            self._announced_online.add(user_id)
+            return True
+        return False
+
+    def disconnect(self, user_id: int, ws: WebSocket) -> tuple[bool, bool]:
+        """仅当活跃连接仍是当前对象时才移除；返回 `(went_offline, was_announced_online)`。"""
         if self.active.get(user_id) is ws:
             self.active.pop(user_id, None)
             self.usernames.pop(user_id, None)
             self.token_hashes.pop(user_id, None)
             self.client_caps.pop(user_id, None)
-            return True
-        return False
+            was_announced = user_id in self._announced_online
+            self._announced_online.discard(user_id)
+            return True, was_announced
+        return False, False
 
     def supports_screen_security_policy(self, user_id: int) -> bool:
         return REQUIRED_SCREEN_SECURITY_CAPS.issubset(
@@ -163,7 +182,10 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
         ws = manager.get(uid)
         if ws is None:
             continue
-        await _safe_send(ws, payload)
+        try:
+            await asyncio.wait_for(_safe_send(ws, payload), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
@@ -270,7 +292,7 @@ async def notify_prekeys_low(
 async def kick_live_user(user_id: int, username: str = "") -> None:
     """强制断开指定用户的活跃 WebSocket 连接，并按用户串行同步离线状态。"""
     ws: WebSocket | None = None
-    async with manager.presence_lock(user_id):
+    async with manager.acquire_presence(user_id):
         ws = manager.get(user_id)
         uname = username or manager.usernames.get(user_id, "")
         if ws is None:
@@ -280,16 +302,17 @@ async def kick_live_user(user_id: int, username: str = "") -> None:
                 except Exception:
                     pass
             return
-        went_offline = manager.disconnect(user_id, ws)
+        went_offline, was_announced = manager.disconnect(user_id, ws)
         if went_offline and not manager.is_online(user_id):
             try:
                 await asyncio.to_thread(set_user_online_db, user_id, False)
             except Exception:
                 pass
-            try:
-                await broadcast_presence(user_id, uname, False)
-            except Exception:
-                pass
+            if was_announced:
+                try:
+                    await broadcast_presence(user_id, uname, False)
+                except Exception:
+                    pass
     try:
         await ws.close(code=4401)
     except Exception:
@@ -299,21 +322,22 @@ async def kick_live_user(user_id: int, username: str = "") -> None:
 async def kick_upgrade_required(user_id: int, username: str = "") -> None:
     """当强制屏幕保护策略开启而在线客户端版本过低时，发送升级提示并以 4426 关闭连接。"""
     ws: WebSocket | None = None
-    async with manager.presence_lock(user_id):
+    async with manager.acquire_presence(user_id):
         ws = manager.get(user_id)
         uname = username or manager.usernames.get(user_id, "")
         if ws is None:
             return
-        went_offline = manager.disconnect(user_id, ws)
+        went_offline, was_announced = manager.disconnect(user_id, ws)
         if went_offline and not manager.is_online(user_id):
             try:
                 await asyncio.to_thread(set_user_online_db, user_id, False)
             except Exception:
                 pass
-            try:
-                await broadcast_presence(user_id, uname, False)
-            except Exception:
-                pass
+            if was_announced:
+                try:
+                    await broadcast_presence(user_id, uname, False)
+                except Exception:
+                    pass
     try:
         await ws.send_text(
             json.dumps(
@@ -349,8 +373,9 @@ async def handle_ws(
     already_accepted: bool = False,
 ) -> None:
     """单个 WebSocket 连接的生命周期。"""
-    async with manager.presence_lock(user_id):
-        await manager.connect(
+    old_ws: WebSocket | None = None
+    async with manager.acquire_presence(user_id):
+        old_ws = await manager.connect(
             user_id,
             ws,
             username=username,
@@ -363,7 +388,11 @@ async def handle_ws(
                 await asyncio.to_thread(set_user_online_db, user_id, True)
             except Exception:
                 pass
-    announced_online = False
+    if old_ws is not None:
+        try:
+            await old_ws.close(code=4000)
+        except Exception:
+            pass
     try:
         features = await asyncio.to_thread(
             get_effective_server_features_for_user, user_id
@@ -386,10 +415,9 @@ async def handle_ws(
             )
             if not sent_ok:
                 return
-        async with manager.presence_lock(user_id):
-            if manager.get(user_id) is ws:
+        async with manager.acquire_presence(user_id):
+            if manager.mark_announced_online(user_id, ws):
                 await broadcast_presence(user_id, username, True)
-                announced_online = True
         # 上线先推送离线密文
         await _deliver_pending(user_id, ws)
         while True:
@@ -420,14 +448,14 @@ async def handle_ws(
     except Exception:
         logger.exception("websocket error for user=%s", username)
     finally:
-        async with manager.presence_lock(user_id):
-            went_offline = manager.disconnect(user_id, ws)
+        async with manager.acquire_presence(user_id):
+            went_offline, was_announced = manager.disconnect(user_id, ws)
             if went_offline and not manager.is_online(user_id):
                 try:
                     await asyncio.to_thread(set_user_online_db, user_id, False)
                 except Exception:
                     pass
-                if announced_online:
+                if was_announced:
                     try:
                         await broadcast_presence(user_id, username, False)
                     except Exception:
@@ -476,10 +504,10 @@ def _validate_and_store_send_sync(
     to_username: str,
     ciphertext: bytes,
     group_id: str | None,
-) -> tuple[str, int | None, bytes | None]:
+) -> tuple[str, int | None, bytes | None, int]:
     """在工作线程中使用 BEGIN IMMEDIATE 事务一次性完成目标校验、群权限校验、队列上限检查与幂等持久化。
 
-    返回 `(status, to_user_id, canonical_ciphertext)`。
+    返回 `(status, to_user_id, canonical_ciphertext, sender_device_id)`。
     """
     with get_conn(immediate=True) as conn:
         to_row = conn.execute(

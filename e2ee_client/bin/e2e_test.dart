@@ -135,7 +135,7 @@ Future<void> main() async {
     final p1 = await bob.decrypt(
       got1['from'] as String,
       got1['ciphertext'] as String,
-      peerDeviceId: got1['from_device_id'] as int?,
+      peerDeviceId: (got1['from_device_id'] as num?)?.toInt(),
     );
     final ok1 = p1 == msg1;
     print('3. $userB 解密得到: "$p1"  ${ok1 ? 'OK' : 'MISMATCH'}');
@@ -153,7 +153,7 @@ Future<void> main() async {
     final p2 = await alice.decrypt(
       got2['from'] as String,
       got2['ciphertext'] as String,
-      peerDeviceId: got2['from_device_id'] as int?,
+      peerDeviceId: (got2['from_device_id'] as num?)?.toInt(),
     );
     final ok2 = p2 == msg2;
     print('4. $userA 解密回复: "$p2"  ${ok2 ? 'OK' : 'MISMATCH'}');
