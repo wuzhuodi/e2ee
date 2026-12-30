@@ -132,8 +132,11 @@ Future<void> main() async {
       'ciphertext': c1,
     }));
     final got1 = await waitForMsg(id1, bobInbox, bobWaiters);
-    final p1 =
-        await bob.decrypt(got1['from'] as String, got1['ciphertext'] as String);
+    final p1 = await bob.decrypt(
+      got1['from'] as String,
+      got1['ciphertext'] as String,
+      peerDeviceId: got1['from_device_id'] as int?,
+    );
     final ok1 = p1 == msg1;
     print('3. $userB 解密得到: "$p1"  ${ok1 ? 'OK' : 'MISMATCH'}');
 
@@ -148,7 +151,10 @@ Future<void> main() async {
     }));
     final got2 = await waitForMsg(id2, aliceInbox, aliceWaiters);
     final p2 = await alice.decrypt(
-        got2['from'] as String, got2['ciphertext'] as String);
+      got2['from'] as String,
+      got2['ciphertext'] as String,
+      peerDeviceId: got2['from_device_id'] as int?,
+    );
     final ok2 = p2 == msg2;
     print('4. $userA 解密回复: "$p2"  ${ok2 ? 'OK' : 'MISMATCH'}');
 

@@ -1059,3 +1059,143 @@ def test_round4_audit_regressions(isolated_env, monkeypatch, caplog):
             break
         assert r_probe.status_code == 404
     assert hit_429 is True
+
+
+def test_round6_concurrency_and_state_regressions(isolated_env):
+    """验证第六轮深层逻辑与并发修复：H-1/M-2/M-3/M-16/L-1/L-2。"""
+    client, _, _ = isolated_env
+    tok_alice = _login(client, "alice")
+    tok_bob = _login(client, "bob")
+
+    # M-2: 磁盘附件文件被清理/缺失时下载返回 404（StreamingResponse 消除 FileResponse 500 竞态）
+    up = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-User": "bob",
+        },
+        content=b"stream-bytes",
+    )
+    assert up.status_code == 200
+    att_id = up.json()["id"]
+    ok_dl = client.get(
+        f"/api/attachments/{att_id}",
+        headers={"Authorization": f"Bearer {tok_bob}"},
+    )
+    assert ok_dl.status_code == 200 and ok_dl.content == b"stream-bytes"
+    assert ok_dl.headers.get("content-length") == str(len(b"stream-bytes"))
+    (db_mod.ATTACHMENTS_DIR / f"{att_id}.bin").unlink()
+    missing_dl = client.get(
+        f"/api/attachments/{att_id}",
+        headers={"Authorization": f"Bearer {tok_bob}"},
+    )
+    assert missing_dl.status_code == 404
+
+    # L-2: 群解散/最后成员退群同步删除 attachments 表记录与磁盘 .bin
+    grp = client.post(
+        "/api/groups",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        json={"name": "临时群", "members": ["alice", "bob"]},
+    ).json()
+    gid = grp["id"]
+    up_grp = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-Group": gid,
+        },
+        content=b"group-attachment",
+    )
+    assert up_grp.status_code == 200
+    grp_att_id = up_grp.json()["id"]
+    assert (db_mod.ATTACHMENTS_DIR / f"{grp_att_id}.bin").is_file()
+    assert (
+        client.delete(
+            f"/api/groups/{gid}/members/me",
+            headers={"Authorization": f"Bearer {tok_bob}"},
+        ).status_code
+        == 200
+    )
+    leave_r = client.delete(
+        f"/api/groups/{gid}/members/me",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+    )
+    assert leave_r.status_code == 200
+    assert not (db_mod.ATTACHMENTS_DIR / f"{grp_att_id}.bin").exists()
+    with db_mod.get_conn() as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM attachments WHERE id = ?", (grp_att_id,)
+            ).fetchone()
+            is None
+        )
+
+    # L-1 & M-16: 跨私聊/群聊复用相同 msg_id 必须返回 duplicate_conflict，且信封携带 from_device_id
+    grp2 = client.post(
+        "/api/groups",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        json={"name": "群2", "members": ["alice", "bob"]},
+    ).json()
+    gid2 = grp2["id"]
+    with client.websocket_connect("/ws") as ws_a:
+        ws_a.send_text(json.dumps({"type": "auth", "token": tok_alice}))
+        assert json.loads(ws_a.receive_text())["type"] == "auth_ok"
+        with client.websocket_connect("/ws") as ws_b:
+            ws_b.send_text(json.dumps({"type": "auth", "token": tok_bob}))
+            assert json.loads(ws_b.receive_text())["type"] == "auth_ok"
+            # 先发一条私聊消息（跳过 Bob 上线触发的 presence 广播帧）
+            ws_a.send_text(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "to": "bob",
+                        "id": "same-msg-id-cross-scope",
+                        "ciphertext": base64.b64encode(b"dm-ct").decode(),
+                    }
+                )
+            )
+            ack_frame = json.loads(ws_a.receive_text())
+            while ack_frame["type"] == "presence":
+                ack_frame = json.loads(ws_a.receive_text())
+            assert ack_frame["type"] == "sent"
+            delivered = json.loads(ws_b.receive_text())
+            while delivered["type"] == "presence":
+                delivered = json.loads(ws_b.receive_text())
+            assert delivered["type"] == "message"
+            assert delivered["from_device_id"] == 1
+            # 复用同一 msg_id 发到群聊 -> 必须报错 duplicate_conflict
+            ws_a.send_text(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "to": "bob",
+                        "group_id": gid2,
+                        "id": "same-msg-id-cross-scope",
+                        "ciphertext": base64.b64encode(b"grp-ct").decode(),
+                    }
+                )
+            )
+            err_frame = json.loads(ws_a.receive_text())
+            while err_frame["type"] == "presence":
+                err_frame = json.loads(ws_a.receive_text())
+            assert err_frame["type"] == "error"
+            assert "冲突" in err_frame["detail"]
+
+    # M-3: DELETE /api/me/conversations 同步清除 user_contacts
+    with db_mod.get_conn() as conn:
+        before_contacts = conn.execute("SELECT COUNT(*) FROM user_contacts").fetchone()[0]
+        assert before_contacts >= 1
+    clr = client.delete(
+        "/api/me/conversations",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+    )
+    assert clr.status_code == 200
+    with db_mod.get_conn() as conn:
+        alice_uid = conn.execute(
+            "SELECT id FROM users WHERE username = 'alice'"
+        ).fetchone()["id"]
+        after_contacts = conn.execute(
+            "SELECT COUNT(*) FROM user_contacts WHERE user_a = ? OR user_b = ?",
+            (alice_uid, alice_uid),
+        ).fetchone()[0]
+        assert after_contacts == 0

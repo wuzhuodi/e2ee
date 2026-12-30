@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:cryptography/dart.dart' as crypto_dart;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
@@ -22,6 +23,23 @@ import 'screen_security.dart';
 import 'stores.dart';
 import 'temp_cleanup.dart';
 import 'vault.dart';
+
+class _PendingGroupDelivery {
+  _PendingGroupDelivery({
+    this.attId,
+    this.key,
+    this.nonce,
+    this.size,
+    this.encVersion,
+  });
+
+  final String? attId;
+  final String? key;
+  final String? nonce;
+  final int? size;
+  final int? encVersion;
+  final Set<String> delivered = <String>{};
+}
 
 /// 已持久化的服务端登录凭据（不含本地解密密钥，冷启动先据此进入解锁页）。
 class SavedSessionInfo {
@@ -160,9 +178,13 @@ class ChatClient extends ChangeNotifier {
   int _sessionGeneration = 0;
   int _directoryRefreshSeq = 0;
   final Map<String, Future<void>> _inboundQueues = {};
-  /// 群发附件与部分成员重发复用缓存（避免单成员触发安全码变更后重复上传 50MB 附件或向已达成员重复投递）。
-  final Map<String, ({String attId, String key, String nonce, int size, int encVersion, Set<String> delivered})>
-      _pendingGroupDeliveries = {};
+  /// 群发消息/附件部分成员重发复用缓存（防止身份变更或弱网重试向已送达成员重复发送或重复加密上传 50MB 附件）。
+  final LinkedHashMap<String, _PendingGroupDelivery> _pendingGroupDeliveries =
+      LinkedHashMap<String, _PendingGroupDelivery>();
+  static const int _maxPendingGroupDeliveries = 32;
+  Future<void>? _keySyncInFlight;
+  bool _keySyncPendingFull = false;
+  bool _keySyncPendingReplenish = false;
   int _reconnectAttempt = 0;
   bool _disposed = false;
   bool _isLocked = false;
@@ -462,13 +484,20 @@ class ChatClient extends ChangeNotifier {
   Future<void> _drainLockedPendingMessages() async {
     if (_isLocked) return;
     if (_lockedPendingMessages.isNotEmpty) {
-      final pending = _lockedPendingMessages.values.toList();
-      _lockedPendingMessages.clear();
+      final entries = _lockedPendingMessages.entries.toList();
       final futures = <Future<void>>[];
-      for (final msg in pending) {
+      var interruptedByLock = false;
+      for (final entry in entries) {
+        if (_isLocked || _disposed) {
+          interruptedByLock = true;
+          break;
+        }
+        final msgKey = entry.key;
+        final msg = entry.value;
         final from = msg['from'];
         final ct = msg['ciphertext'];
         if (from is! String || ct is! String || from.isEmpty || ct.isEmpty) {
+          _lockedPendingMessages.remove(msgKey);
           continue;
         }
         final queueKey = (msg['group_id'] is String &&
@@ -476,14 +505,26 @@ class ChatClient extends ChangeNotifier {
             ? 'group:${msg['group_id']}'
             : from;
         futures.add(
-          _enqueueInbound(
-            queueKey,
-            () => _decryptAndStore(from, ct, msg, suppressNotification: true),
-          ),
+          _enqueueInbound(queueKey, () async {
+            if (_isLocked || _disposed) {
+              interruptedByLock = true;
+              return;
+            }
+            await _decryptAndStore(from, ct, msg, suppressNotification: true);
+            if (!_isLocked && !_disposed) {
+              _lockedPendingMessages.remove(msgKey);
+            } else {
+              interruptedByLock = true;
+            }
+          }),
         );
       }
       if (futures.isNotEmpty) {
         await Future.wait(futures);
+      }
+      if (interruptedByLock || _isLocked) {
+        _lockedPendingOverflow = true;
+        return;
       }
     }
     if (_lockedPendingOverflow) {
@@ -510,10 +551,7 @@ class ChatClient extends ChangeNotifier {
         return;
       }
       if (e.statusCode == 426) {
-        _upgradeRequired = true;
-        _reconnecting = false;
-        _error = e.serverDetail ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用';
-        notifyListeners();
+        _handleUpgradeRequired(e.serverDetail);
         return;
       }
       debugPrint('后台同步公钥/群组失败（重连后将自动重试）: $e');
@@ -542,6 +580,8 @@ class ChatClient extends ChangeNotifier {
     ScreenSecurity.setWatermarkSession(unlocked: false);
     _autoLockTimer?.cancel();
     _pendingGroupDeliveries.clear();
+    _keySyncPendingFull = false;
+    _keySyncPendingReplenish = false;
 
     if (disconnectWs) {
       _heartbeatTimer?.cancel();
@@ -703,7 +743,46 @@ class ChatClient extends ChangeNotifier {
     });
   }
 
-  Future<void> _syncKeys() async {
+  /// 串行单飞执行密钥同步/预钥补充，杜绝并发 `generateBundle()` 竞态覆写本地预钥元数据。
+  Future<void> _runSerializedKeySync({required bool full}) async {
+    if (_disposed || _isLocked || _crypto == null || _api == null) return;
+    if (full) {
+      _keySyncPendingFull = true;
+    } else {
+      _keySyncPendingReplenish = true;
+    }
+    final existing = _keySyncInFlight;
+    if (existing != null) {
+      await existing;
+      return;
+    }
+    final runner = () async {
+      while (!_disposed &&
+          !_isLocked &&
+          (_keySyncPendingFull || _keySyncPendingReplenish)) {
+        final runFull = _keySyncPendingFull;
+        _keySyncPendingFull = false;
+        _keySyncPendingReplenish = false;
+        if (runFull) {
+          await _syncKeysOnce();
+        } else {
+          await _replenishPreKeyOnce();
+        }
+      }
+    }();
+    _keySyncInFlight = runner;
+    try {
+      await runner;
+    } finally {
+      if (identical(_keySyncInFlight, runner)) {
+        _keySyncInFlight = null;
+      }
+    }
+  }
+
+  Future<void> _syncKeys() => _runSerializedKeySync(full: true);
+
+  Future<void> _syncKeysOnce() async {
     final startGen = _sessionGeneration;
     final api = _api;
     final crypto = _crypto;
@@ -840,16 +919,40 @@ class ChatClient extends ChangeNotifier {
     await _storage.delete(key: _baseKey);
   }
 
+  /// HTTP 426 或 WS 4426/upgrade_required 统一收口：停止重连并断开现有 WS，防止半状态不一致。
+  void _handleUpgradeRequired(String? detail) {
+    _upgradeRequired = true;
+    _reconnecting = false;
+    _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _connected = false;
+    _error = detail ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用';
+    final sub = _wsSub;
+    _wsSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel().catchError((_) {}));
+    }
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      unawaited(ch.sink.close().catchError((_) {}));
+    }
+    notifyListeners();
+  }
+
   /// 立即触发重连（UI 手动重试、切回前台恢复或重新接管用）。
+  /// 注意：不预先清零 `_upgradeRequired`，仅当新连接真正收到服务端 `auth_ok` 时才清除。
   Future<void> reconnectNow() async {
     if (_disposed || _connected) return;
     _reconnectTimer?.cancel();
     _resumeProbeTimer?.cancel();
     _reconnectAttempt = 0;
     _kickedByOtherDevice = false;
-    _upgradeRequired = false;
     _reconnecting = true;
-    _error = null;
+    if (!_upgradeRequired) {
+      _error = null;
+    }
     notifyListeners();
     await _connectWs();
   }
@@ -1374,7 +1477,10 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  Future<void> _replenishPreKeyIfNeeded() async {
+  Future<void> _replenishPreKeyIfNeeded() =>
+      _runSerializedKeySync(full: false);
+
+  Future<void> _replenishPreKeyOnce() async {
     final startGen = _sessionGeneration;
     final api = _api;
     final crypto = _crypto;
@@ -1470,8 +1576,10 @@ class ChatClient extends ChangeNotifier {
 
   /// 刷新当前用户所在的群组列表，并移除已退出或已解散的本地群聊记录。
   Future<void> refreshGroups() async {
-    if (_disposed || _api == null) return;
+    final startGen = _sessionGeneration;
+    if (_disposed || _isLocked || _api == null) return;
     final list = await _api!.listGroups();
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     final activeIds = <String>{};
     for (final g in list) {
       activeIds.add(g.id);
@@ -1756,8 +1864,25 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  /// 发送文本消息（支持单聊与群聊）。
-  Future<void> send(String target, String text) {
+  String _shortBytesHash(List<int> bytes) {
+    final digest = const crypto_dart.DartSha256().hashSync(bytes).bytes;
+    final buf = StringBuffer();
+    for (final b in digest.take(12)) {
+      buf.write(b.toRadixString(16).padLeft(2, '0'));
+    }
+    return buf.toString();
+  }
+
+  void _putPendingGroupDelivery(String key, _PendingGroupDelivery entry) {
+    _pendingGroupDeliveries.remove(key);
+    _pendingGroupDeliveries[key] = entry;
+    while (_pendingGroupDeliveries.length > _maxPendingGroupDeliveries) {
+      _pendingGroupDeliveries.remove(_pendingGroupDeliveries.keys.first);
+    }
+  }
+
+  /// 发送文本消息（支持单聊与群聊，群聊重试自动跳过已送达成员）。
+  Future<void> send(String target, String text) async {
     final group = groupOf(target);
     final wire = MessagePayload.encodeText(
       text,
@@ -1775,16 +1900,39 @@ class ChatClient extends ChangeNotifier {
       kind: MessageKind.text,
       sender: username,
     );
-    return _encryptAndSend(target, wire, localRaw, msg);
+    if (group == null) {
+      await _encryptAndSend(target, wire, localRaw, msg);
+      return;
+    }
+    final cacheKey = '$target|text|${_shortBytesHash(utf8.encode(text))}';
+    final cached = _pendingGroupDeliveries[cacheKey] ?? _PendingGroupDelivery();
+    _putPendingGroupDelivery(cacheKey, cached);
+    try {
+      await _encryptAndSend(
+        target,
+        wire,
+        localRaw,
+        msg,
+        deliveredMembers: cached.delivered,
+      );
+      _pendingGroupDeliveries.remove(cacheKey);
+    } on IdentityChangedException {
+      rethrow;
+    } catch (_) {
+      if (cached.delivered.isEmpty) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+      rethrow;
+    }
   }
 
-  /// 发送图片消息（支持单聊与群聊）。
+  /// 发送图片消息（支持单聊与群聊，群聊重试自动跳过已送达成员）。
   Future<void> sendImage(
     String target,
     Uint8List imageBytes, {
     String mime = 'image/jpeg',
     String? name,
-  }) {
+  }) async {
     final group = groupOf(target);
     final wire = MessagePayload.encodeImage(
       bytes: imageBytes,
@@ -1807,7 +1955,31 @@ class ChatClient extends ChangeNotifier {
       imageMime: mime,
       imageName: name,
     );
-    return _encryptAndSend(target, wire, localRaw, msg);
+    if (group == null) {
+      await _encryptAndSend(target, wire, localRaw, msg);
+      return;
+    }
+    final cacheKey =
+        '$target|img|${imageBytes.length}|${_shortBytesHash(imageBytes)}';
+    final cached = _pendingGroupDeliveries[cacheKey] ?? _PendingGroupDelivery();
+    _putPendingGroupDelivery(cacheKey, cached);
+    try {
+      await _encryptAndSend(
+        target,
+        wire,
+        localRaw,
+        msg,
+        deliveredMembers: cached.delivered,
+      );
+      _pendingGroupDeliveries.remove(cacheKey);
+    } on IdentityChangedException {
+      rethrow;
+    } catch (_) {
+      if (cached.delivered.isEmpty) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+      rethrow;
+    }
   }
 
   /// 发送视频消息（先在本地 AES-256-GCM-SIV 加密上传密文，再经 Signal 发送密钥与指针）。
@@ -1842,7 +2014,7 @@ class ChatClient extends ChangeNotifier {
     );
   }
 
-  /// 流式加密并发送视频/文件（v2 推荐路径：不把 50MB 大文件整块读入内存，且群发重试自动复用已上传密文）。
+  /// 流式加密并发送视频/文件（v2 推荐路径：不把 50MB 大文件整块读入内存，且群发重试自动复用已上传密文与已送达记录）。
   Future<void> sendAttachmentFile(
     String target, {
     required String filePath,
@@ -1864,7 +2036,7 @@ class ChatClient extends ChangeNotifier {
     final cacheKey = '$target|file|$filePath|$fileSize|$mtimeUs';
     final group = groupOf(target);
     var cached = _pendingGroupDeliveries[cacheKey];
-    if (cached == null) {
+    if (cached == null || cached.attId == null) {
       final encTmp = await TempPreviewCleaner.createTempFile(
         'up_${DateTime.now().microsecondsSinceEpoch}.bin',
       );
@@ -1878,15 +2050,14 @@ class ChatClient extends ChangeNotifier {
           targetUsername: group == null ? target : null,
           targetGroupId: group?.id,
         );
-        cached = (
+        cached = _PendingGroupDelivery(
           attId: attId,
           key: enc.keyBase64,
           nonce: enc.nonceBase64,
           size: fileSize,
           encVersion: enc.encVersion,
-          delivered: <String>{},
         );
-        _pendingGroupDeliveries[cacheKey] = cached;
+        _putPendingGroupDelivery(cacheKey, cached);
       } finally {
         await TempPreviewCleaner.deleteFileQuietly(encTmp);
       }
@@ -1894,13 +2065,13 @@ class ChatClient extends ChangeNotifier {
 
     final wire = MessagePayload.encodeAttachment(
       isVideo: isVideo,
-      attachmentId: cached.attId,
-      key: cached.key,
-      nonce: cached.nonce,
-      encVersion: cached.encVersion,
+      attachmentId: cached.attId!,
+      key: cached.key!,
+      nonce: cached.nonce!,
+      encVersion: cached.encVersion ?? 2,
       name: name,
       mime: mime,
-      size: cached.size,
+      size: cached.size ?? fileSize,
       groupId: group?.id,
       groupName: group?.name,
     );
@@ -1933,7 +2104,9 @@ class ChatClient extends ChangeNotifier {
     } on IdentityChangedException {
       rethrow;
     } catch (_) {
-      _pendingGroupDeliveries.remove(cacheKey);
+      if (group == null && cached.delivered.isEmpty) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
       rethrow;
     }
   }
@@ -1958,24 +2131,40 @@ class ChatClient extends ChangeNotifier {
       throw Exception('应用已锁定，请先解锁');
     }
     final group = groupOf(target);
-    final enc = await encryptAttachmentBytesAsync(bytes);
-    if (_disposed || _isLocked) {
-      throw Exception('应用已锁定，请先解锁');
+    final cacheKey =
+        '$target|bytes|${isVideo ? "v" : "f"}|$name|${bytes.length}|${_shortBytesHash(bytes)}';
+    var cached = group != null ? _pendingGroupDeliveries[cacheKey] : null;
+    if (cached == null || cached.attId == null) {
+      final enc = await encryptAttachmentBytesAsync(bytes);
+      if (_disposed || _isLocked) {
+        throw Exception('应用已锁定，请先解锁');
+      }
+      final attId = await api.uploadAttachment(
+        enc.ciphertext,
+        targetUsername: group == null ? target : null,
+        targetGroupId: group?.id,
+      );
+      _attachmentCache.put(attId, bytes);
+      cached = _PendingGroupDelivery(
+        attId: attId,
+        key: enc.keyBase64,
+        nonce: enc.nonceBase64,
+        size: bytes.length,
+        encVersion: 1,
+      );
+      if (group != null) {
+        _putPendingGroupDelivery(cacheKey, cached);
+      }
     }
-    final attId = await api.uploadAttachment(
-      enc.ciphertext,
-      targetUsername: group == null ? target : null,
-      targetGroupId: group?.id,
-    );
-    _attachmentCache.put(attId, bytes);
     final wire = MessagePayload.encodeAttachment(
       isVideo: isVideo,
-      attachmentId: attId,
-      key: enc.keyBase64,
-      nonce: enc.nonceBase64,
+      attachmentId: cached.attId!,
+      key: cached.key!,
+      nonce: cached.nonce!,
+      encVersion: cached.encVersion ?? 1,
       name: name,
       mime: mime,
-      size: bytes.length,
+      size: cached.size ?? bytes.length,
       groupId: group?.id,
       groupName: group?.name,
     );
@@ -1991,12 +2180,30 @@ class ChatClient extends ChangeNotifier {
       sender: username,
       imageMime: mime,
       imageName: name,
-      attachmentId: attId,
-      attachmentKey: enc.keyBase64,
-      attachmentNonce: enc.nonceBase64,
-      fileSize: bytes.length,
+      attachmentId: cached.attId,
+      attachmentKey: cached.key,
+      attachmentNonce: cached.nonce,
+      fileSize: cached.size,
     );
-    await _encryptAndSend(target, wire, localRaw, msg);
+    try {
+      await _encryptAndSend(
+        target,
+        wire,
+        localRaw,
+        msg,
+        deliveredMembers: group != null ? cached.delivered : null,
+      );
+      if (group != null) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+    } on IdentityChangedException {
+      rethrow;
+    } catch (_) {
+      if (group != null && cached.delivered.isEmpty) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+      rethrow;
+    }
   }
 
   Future<void> _encryptAndSend(

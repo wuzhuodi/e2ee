@@ -17,7 +17,7 @@ import sys
 import time
 import unicodedata
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -132,6 +132,34 @@ def open_db(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     )
     conn.commit()
     return conn
+
+
+@contextmanager
+def db_tx(db_path: Path, *, immediate: bool = False):
+    """写操作统一支持 BEGIN IMMEDIATE 事务锁，与服务端 FastAPI 并发时正确等待 busy_timeout 并杜绝 TOCTOU。"""
+    conn = open_db(db_path)
+    try:
+        if immediate:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        if immediate:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        else:
+            conn.commit()
+    except BaseException:
+        try:
+            if immediate:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            else:
+                conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def _detect_live_features_supported(app_dir: Path) -> bool:
@@ -468,13 +496,12 @@ def main() -> None:
                 respond(False, error="密码长度至少需要 8 位")
                 return
             from app.security import hash_password
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 try:
                     conn.execute(
                         "INSERT INTO users (username, password_hash) VALUES (?, ?)",
                         (username, hash_password(password)),
                     )
-                    conn.commit()
                 except sqlite3.IntegrityError:
                     respond(False, error=f"用户 {username} 已存在")
                     return
@@ -490,7 +517,7 @@ def main() -> None:
             if len(password) < 8:
                 respond(False, error="新密码长度至少需要 8 位")
                 return
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
                     (username,),
@@ -506,14 +533,13 @@ def main() -> None:
                 if revoke:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
                     enqueue_event(conn, "kick_user", {"user_id": uid, "username": username})
-                conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
         if action == "kick_user":
             username = str(req.get("username") or "").strip()
             revoke = req.get("revoke_tokens") is not False
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
                     (username,),
@@ -525,14 +551,13 @@ def main() -> None:
                 if revoke:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
                 enqueue_event(conn, "kick_user", {"user_id": uid, "username": username})
-                conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
         if action == "delete_user":
             username = str(req.get("username") or "").strip()
             att_ids = []
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
                     (username,),
@@ -596,6 +621,21 @@ def main() -> None:
                         ).fetchall()
                     ]
                     if not remain:
+                        try:
+                            att_ids.extend(
+                                r["id"]
+                                for r in conn.execute(
+                                    "SELECT id FROM attachments WHERE target_group_id = ?",
+                                    (gid,),
+                                ).fetchall()
+                            )
+                            conn.execute(
+                                "DELETE FROM attachments WHERE target_group_id = ?",
+                                (gid,),
+                            )
+                        except sqlite3.OperationalError as exc:
+                            if "no such column" not in str(exc).lower():
+                                raise
                         conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (gid,))
                         conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
                     else:
@@ -615,7 +655,6 @@ def main() -> None:
                         "affected_groups": affected_groups,
                     },
                 )
-                conn.commit()
 
             for aid in att_ids:
                 try:
@@ -631,7 +670,7 @@ def main() -> None:
             force_screen = req.get("force_screen_security")
             force_ss = req.get("force_prevent_screenshot")
             force_sr = req.get("force_prevent_screen_recording")
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 if isinstance(show_users, bool):
                     conn.execute(
                         """
@@ -677,7 +716,6 @@ def main() -> None:
                     """,
                     ("1" if (cur["force_prevent_screenshot"] and cur["force_prevent_screen_recording"]) else "0",),
                 )
-                conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
@@ -685,7 +723,7 @@ def main() -> None:
             username = str(req.get("username") or "").strip()
             force_ss = req.get("force_prevent_screenshot")
             force_sr = req.get("force_prevent_screen_recording")
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE username = ?",
                     (username,),
@@ -701,13 +739,13 @@ def main() -> None:
                     (1 if next_ss else 0, 1 if next_sr else 0, uid),
                 )
                 enqueue_event(conn, "user_config_updated", {"user_id": uid, "username": username})
-                conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
         if action == "dissolve_group":
             gid = str(req.get("group_id") or "").strip()
-            with closing(open_db(db_path)) as conn:
+            grp_att_ids = []
+            with db_tx(db_path, immediate=True) as conn:
                 g = conn.execute("SELECT id FROM groups WHERE id = ?", (gid,)).fetchone()
                 if g is None:
                     respond(False, error="该群组不存在或已被解散")
@@ -719,6 +757,21 @@ def main() -> None:
                         (gid,),
                     ).fetchall()
                 ]
+                try:
+                    grp_att_ids = [
+                        r["id"]
+                        for r in conn.execute(
+                            "SELECT id FROM attachments WHERE target_group_id = ?",
+                            (gid,),
+                        ).fetchall()
+                    ]
+                    conn.execute(
+                        "DELETE FROM attachments WHERE target_group_id = ?",
+                        (gid,),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such column" not in str(exc).lower():
+                        raise
                 conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (gid,))
                 conn.execute("DELETE FROM group_members WHERE group_id = ?", (gid,))
                 conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
@@ -727,7 +780,11 @@ def main() -> None:
                     "group_dissolved",
                     {"group_id": gid, "member_ids": member_ids},
                 )
-                conn.commit()
+            for aid in grp_att_ids:
+                try:
+                    (att_dir / f"{aid}.bin").unlink(missing_ok=True)
+                except OSError:
+                    pass
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
@@ -736,7 +793,7 @@ def main() -> None:
             clear_all_attachments = req.get("clear_all_attachments") is True
             now_iso = datetime.now(timezone.utc).isoformat()
             removed_att_ids = []
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 removed_sess = conn.execute(
                     "DELETE FROM sessions WHERE expires_at < ?",
                     (now_iso,),
@@ -763,7 +820,6 @@ def main() -> None:
                 valid_ids = {
                     r["id"] for r in conn.execute("SELECT id FROM attachments").fetchall()
                 }
-                conn.commit()
 
             for aid in removed_att_ids:
                 try:

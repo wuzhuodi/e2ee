@@ -54,6 +54,14 @@ class ConnectionManager:
         self.usernames: dict[int, str] = {}
         self.token_hashes: dict[int, str] = {}
         self.client_caps: dict[int, set[str]] = {}
+        self._presence_locks: dict[int, asyncio.Lock] = {}
+
+    def presence_lock(self, user_id: int) -> asyncio.Lock:
+        lock = self._presence_locks.get(user_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._presence_locks[user_id] = lock
+        return lock
 
     async def connect(
         self,
@@ -260,44 +268,52 @@ async def notify_prekeys_low(
 
 
 async def kick_live_user(user_id: int, username: str = "") -> None:
-    """强制断开指定用户的活跃 WebSocket 连接，并同步离线状态。"""
-    ws = manager.get(user_id)
-    uname = username or manager.usernames.get(user_id, "")
-    if ws is None:
-        try:
-            await asyncio.to_thread(set_user_online_db, user_id, False)
-        except Exception:
-            pass
-        return
-    went_offline = manager.disconnect(user_id, ws)
-    if went_offline:
-        try:
-            await asyncio.to_thread(set_user_online_db, user_id, False)
-        except Exception:
-            pass
+    """强制断开指定用户的活跃 WebSocket 连接，并按用户串行同步离线状态。"""
+    ws: WebSocket | None = None
+    async with manager.presence_lock(user_id):
+        ws = manager.get(user_id)
+        uname = username or manager.usernames.get(user_id, "")
+        if ws is None:
+            if not manager.is_online(user_id):
+                try:
+                    await asyncio.to_thread(set_user_online_db, user_id, False)
+                except Exception:
+                    pass
+            return
+        went_offline = manager.disconnect(user_id, ws)
+        if went_offline and not manager.is_online(user_id):
+            try:
+                await asyncio.to_thread(set_user_online_db, user_id, False)
+            except Exception:
+                pass
+            try:
+                await broadcast_presence(user_id, uname, False)
+            except Exception:
+                pass
     try:
         await ws.close(code=4401)
     except Exception:
         pass
-    if went_offline:
-        try:
-            await broadcast_presence(user_id, uname, False)
-        except Exception:
-            pass
 
 
 async def kick_upgrade_required(user_id: int, username: str = "") -> None:
     """当强制屏幕保护策略开启而在线客户端版本过低时，发送升级提示并以 4426 关闭连接。"""
-    ws = manager.get(user_id)
-    uname = username or manager.usernames.get(user_id, "")
-    if ws is None:
-        return
-    went_offline = manager.disconnect(user_id, ws)
-    if went_offline:
-        try:
-            await asyncio.to_thread(set_user_online_db, user_id, False)
-        except Exception:
-            pass
+    ws: WebSocket | None = None
+    async with manager.presence_lock(user_id):
+        ws = manager.get(user_id)
+        uname = username or manager.usernames.get(user_id, "")
+        if ws is None:
+            return
+        went_offline = manager.disconnect(user_id, ws)
+        if went_offline and not manager.is_online(user_id):
+            try:
+                await asyncio.to_thread(set_user_online_db, user_id, False)
+            except Exception:
+                pass
+            try:
+                await broadcast_presence(user_id, uname, False)
+            except Exception:
+                pass
     try:
         await ws.send_text(
             json.dumps(
@@ -314,11 +330,6 @@ async def kick_upgrade_required(user_id: int, username: str = "") -> None:
         await ws.close(code=WS_CLOSE_UPGRADE_REQUIRED)
     except Exception:
         pass
-    if went_offline:
-        try:
-            await broadcast_presence(user_id, uname, False)
-        except Exception:
-            pass
 
 
 async def kick_live_session(user_id: int, token_hash: str) -> None:
@@ -338,18 +349,20 @@ async def handle_ws(
     already_accepted: bool = False,
 ) -> None:
     """单个 WebSocket 连接的生命周期。"""
-    await manager.connect(
-        user_id,
-        ws,
-        username=username,
-        token_hash=token_hash,
-        client_caps=client_caps,
-        already_accepted=already_accepted,
-    )
-    try:
-        await asyncio.to_thread(set_user_online_db, user_id, True)
-    except Exception:
-        pass
+    async with manager.presence_lock(user_id):
+        await manager.connect(
+            user_id,
+            ws,
+            username=username,
+            token_hash=token_hash,
+            client_caps=client_caps,
+            already_accepted=already_accepted,
+        )
+        if manager.get(user_id) is ws:
+            try:
+                await asyncio.to_thread(set_user_online_db, user_id, True)
+            except Exception:
+                pass
     announced_online = False
     try:
         features = await asyncio.to_thread(
@@ -373,8 +386,10 @@ async def handle_ws(
             )
             if not sent_ok:
                 return
-        await broadcast_presence(user_id, username, True)
-        announced_online = True
+        async with manager.presence_lock(user_id):
+            if manager.get(user_id) is ws:
+                await broadcast_presence(user_id, username, True)
+                announced_online = True
         # 上线先推送离线密文
         await _deliver_pending(user_id, ws)
         while True:
@@ -405,17 +420,18 @@ async def handle_ws(
     except Exception:
         logger.exception("websocket error for user=%s", username)
     finally:
-        went_offline = manager.disconnect(user_id, ws)
-        if went_offline:
-            try:
-                await asyncio.to_thread(set_user_online_db, user_id, False)
-            except Exception:
-                pass
-            if announced_online:
+        async with manager.presence_lock(user_id):
+            went_offline = manager.disconnect(user_id, ws)
+            if went_offline and not manager.is_online(user_id):
                 try:
-                    await broadcast_presence(user_id, username, False)
+                    await asyncio.to_thread(set_user_online_db, user_id, False)
                 except Exception:
                     pass
+                if announced_online:
+                    try:
+                        await broadcast_presence(user_id, username, False)
+                    except Exception:
+                        pass
 
 
 async def _handle_client_message(
@@ -470,7 +486,7 @@ def _validate_and_store_send_sync(
             "SELECT id FROM users WHERE username = ?", (to_username,)
         ).fetchone()
         if to_row is None:
-            return "no_target", None, None
+            return "no_target", None, None, 1
         to_user_id = int(to_row["id"])
 
         if group_id is not None:
@@ -479,35 +495,44 @@ def _validate_and_store_send_sync(
                 (group_id, from_user_id),
             ).fetchone()
             if sender_in_group is None:
-                return "sender_not_in_group", to_user_id, None
+                return "sender_not_in_group", to_user_id, None, 1
             target_in_group = conn.execute(
                 "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
                 (group_id, to_user_id),
             ).fetchone()
             if target_in_group is None:
-                return "target_left_group", to_user_id, None
+                return "target_left_group", to_user_id, None, 1
+
+        sender_dev_row = conn.execute(
+            "SELECT device_id FROM key_bundles WHERE user_id = ?",
+            (from_user_id,),
+        ).fetchone()
+        sender_device_id = int(sender_dev_row["device_id"]) if sender_dev_row else 1
 
         existing = conn.execute(
             """
-            SELECT from_user_id, ciphertext
+            SELECT from_user_id, ciphertext, group_id
             FROM pending_messages
             WHERE msg_id = ? AND to_user_id = ?
             """,
             (msg_id, to_user_id),
         ).fetchone()
         if existing is not None:
-            # 同 msg_id 幂等保护：保证 DB 与实时投递密文完全一致
-            if int(existing["from_user_id"]) != from_user_id:
-                return "duplicate_conflict", to_user_id, None
+            # 同 msg_id 幂等保护：同时核验发送方与 group_id，杜绝跨私聊/群聊复用 msg_id 贴错标签
+            if (
+                int(existing["from_user_id"]) != from_user_id
+                or existing["group_id"] != group_id
+            ):
+                return "duplicate_conflict", to_user_id, None, sender_device_id
             record_user_contact(from_user_id, to_user_id, conn=conn)
-            return "ok", to_user_id, bytes(existing["ciphertext"])
+            return "ok", to_user_id, bytes(existing["ciphertext"]), sender_device_id
 
         count = conn.execute(
             "SELECT COUNT(*) FROM pending_messages WHERE to_user_id = ?",
             (to_user_id,),
         ).fetchone()[0]
         if count >= MAX_PENDING_PER_USER:
-            return "queue_full", to_user_id, None
+            return "queue_full", to_user_id, None, sender_device_id
         cur = conn.execute(
             """
             INSERT OR IGNORE INTO pending_messages
@@ -519,21 +544,24 @@ def _validate_and_store_send_sync(
         if cur.rowcount == 0:
             reread = conn.execute(
                 """
-                SELECT from_user_id, ciphertext
+                SELECT from_user_id, ciphertext, group_id
                 FROM pending_messages
                 WHERE msg_id = ? AND to_user_id = ?
                 """,
                 (msg_id, to_user_id),
             ).fetchone()
             if reread is None:
-                return "duplicate_conflict", to_user_id, None
-            if int(reread["from_user_id"]) != from_user_id:
-                return "duplicate_conflict", to_user_id, None
+                return "duplicate_conflict", to_user_id, None, sender_device_id
+            if (
+                int(reread["from_user_id"]) != from_user_id
+                or reread["group_id"] != group_id
+            ):
+                return "duplicate_conflict", to_user_id, None, sender_device_id
             record_user_contact(from_user_id, to_user_id, conn=conn)
-            return "ok", to_user_id, bytes(reread["ciphertext"])
+            return "ok", to_user_id, bytes(reread["ciphertext"]), sender_device_id
 
         record_user_contact(from_user_id, to_user_id, conn=conn)
-        return "ok", to_user_id, ciphertext
+        return "ok", to_user_id, ciphertext, sender_device_id
 
 
 async def _handle_send(
@@ -570,7 +598,7 @@ async def _handle_send(
     if not ciphertext or len(ciphertext) > MAX_WS_MESSAGE_BYTES:
         return
 
-    status, to_user_id, canonical_ct = await asyncio.to_thread(
+    status, to_user_id, canonical_ct, sender_device_id = await asyncio.to_thread(
         _validate_and_store_send_sync,
         msg_id=msg_id,
         from_user_id=from_user_id,
@@ -621,6 +649,7 @@ async def _handle_send(
         payload = {
             "type": "message",
             "from": from_username,
+            "from_device_id": sender_device_id,
             "id": msg_id,
             "ciphertext": out_ct_b64,
             "offline": False,
@@ -658,8 +687,11 @@ def _fetch_pending_batch_sync(
             )
         rows = conn.execute(
             """
-            SELECT pm.id, pm.msg_id, pm.ciphertext, pm.group_id, u.username AS from_username
-            FROM pending_messages pm JOIN users u ON u.id = pm.from_user_id
+            SELECT pm.id, pm.msg_id, pm.ciphertext, pm.group_id, u.username AS from_username,
+                   COALESCE(kb.device_id, 1) AS from_device_id
+            FROM pending_messages pm
+            JOIN users u ON u.id = pm.from_user_id
+            LEFT JOIN key_bundles kb ON kb.user_id = pm.from_user_id
             WHERE pm.to_user_id = ? AND pm.id > ?
             ORDER BY pm.id
             LIMIT ?
@@ -671,6 +703,7 @@ def _fetch_pending_batch_sync(
         item = {
             "type": "message",
             "from": row["from_username"],
+            "from_device_id": int(row["from_device_id"]),
             "id": row["msg_id"],
             "ciphertext": base64.b64encode(row["ciphertext"]).decode(),
             "offline": True,

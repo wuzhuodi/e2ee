@@ -35,68 +35,91 @@ Future<void> main() async {
 
   final done = Completer<void>();
   var n = 0;
+  var inboundQueue = Future<void>.value();
   ws.listen(
-    (data) async {
-      try {
-        final decoded = jsonDecode(data as String);
-        if (decoded is! Map<String, dynamic>) return;
-        final msg = decoded;
-        if (msg['type'] == 'error') {
-          stderr.writeln('[$username] 服务端错误: ${msg['detail'] ?? msg}');
-          return;
-        }
-        if (msg['type'] != 'message') return;
-        final from = msg['from'] as String?;
-        final ct = msg['ciphertext'] as String?;
-        if (from == null || from.isEmpty || ct == null || ct.isEmpty) return;
-
-        String plaintext;
+    (data) {
+      // 串行化入站消息处理，防止批量离线消息并发触发 untrustedIdentity 会话重置与 OPK 误耗
+      inboundQueue = inboundQueue.then((_) async {
         try {
-          plaintext = await crypto.decrypt(from, ct);
-        } on LibSignalException catch (e) {
-          if (e.code == LibSignalErrorCode.untrustedIdentity) {
-            print('[$username] 警告: $from 身份钥已变化，重置本地会话并用最新公钥重建后重试解密');
-            await crypto.resetSession(from);
-            final bundle = await api.fetchKeys(from);
-            await crypto.establishSession(from, bundle);
-            try {
-              plaintext = await crypto.decrypt(from, ct);
-            } catch (retryErr) {
-              print('[$username] 重建会话后重试解密仍失败，确认跳过该旧消息: $retryErr');
+          final decoded = jsonDecode(data as String);
+          if (decoded is! Map<String, dynamic>) return;
+          final msg = decoded;
+          if (msg['type'] == 'error') {
+            stderr.writeln('[$username] 服务端错误: ${msg['detail'] ?? msg}');
+            return;
+          }
+          if (msg['type'] != 'message') return;
+          final from = msg['from'] as String?;
+          final ct = msg['ciphertext'] as String?;
+          final fromDeviceId = msg['from_device_id'] as int?;
+          if (from == null || from.isEmpty || ct == null || ct.isEmpty) return;
+
+          String plaintext;
+          try {
+            plaintext = await crypto.decrypt(
+              from,
+              ct,
+              peerDeviceId: fromDeviceId,
+            );
+          } on LibSignalException catch (e) {
+            if (e.code == LibSignalErrorCode.untrustedIdentity) {
+              print('[$username] 警告: $from 身份钥已变化，重置本地会话并用最新公钥重建后重试解密');
+              await crypto.resetSession(from);
+              final bundle = await api.fetchKeys(from);
+              await crypto.establishSession(from, bundle);
+              try {
+                plaintext = await crypto.decrypt(
+                  from,
+                  ct,
+                  peerDeviceId: fromDeviceId,
+                );
+              } catch (retryErr) {
+                print('[$username] 重建会话后重试解密仍失败，确认跳过该旧消息: $retryErr');
+                if (msg['id'] != null) {
+                  ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+                }
+                return;
+              }
+            } else {
+              print('[$username] 不可恢复解密失败(${e.code})，确认丢弃毒丸消息');
               if (msg['id'] != null) {
                 ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
               }
               return;
             }
-          } else {
-            print('[$username] 解密失败已忽略: ${e.code}');
+          } catch (e) {
+            print('[$username] 不可恢复解密异常($e)，确认丢弃毒丸消息');
+            if (msg['id'] != null) {
+              ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+            }
             return;
           }
+
+          print('[$username] 收到 $from: $plaintext');
+          if (msg['id'] != null) {
+            ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+          }
+
+          n++;
+          if (!await crypto.hasSession(from, peerDeviceId: fromDeviceId)) {
+            final bundle = await api.fetchKeys(from);
+            await crypto.establishSession(from, bundle);
+          }
+          final reply = await crypto.encrypt(
+            from,
+            '收到！这是自动回复 #$n',
+            peerDeviceId: fromDeviceId,
+          );
+          ws.add(jsonEncode({
+            'type': 'message',
+            'to': from,
+            'id': 'auto-${DateTime.now().microsecondsSinceEpoch}',
+            'ciphertext': reply,
+          }));
         } catch (e) {
-          print('[$username] 解密异常已忽略: $e');
-          return;
+          stderr.writeln('[$username] 处理入站帧异常已忽略: $e');
         }
-
-        print('[$username] 收到 $from: $plaintext');
-        if (msg['id'] != null) {
-          ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
-        }
-
-        n++;
-        if (!await crypto.hasSession(from)) {
-          final bundle = await api.fetchKeys(from);
-          await crypto.establishSession(from, bundle);
-        }
-        final reply = await crypto.encrypt(from, '收到！这是自动回复 #$n');
-        ws.add(jsonEncode({
-          'type': 'message',
-          'to': from,
-          'id': 'auto-${DateTime.now().microsecondsSinceEpoch}',
-          'ciphertext': reply,
-        }));
-      } catch (e) {
-        stderr.writeln('[$username] 处理入站帧异常已忽略: $e');
-      }
+      });
     },
     onError: (Object err) {
       stderr.writeln('[$username] WebSocket 连接错误: $err');

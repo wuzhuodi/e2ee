@@ -227,4 +227,38 @@ void main() {
     expect(res.hasUpdate, isFalse);
     expect(res.latestRelease, isNull);
   });
+
+  test('Round 6 M-14 & L-8: explicit empty secret clears keychain and corrupted known_hosts entry is rejected', () async {
+    final mem = _MemSecretStorage();
+    final store = ProfileStore(secretStorage: mem);
+    final ctrl = SshAdminController(profileStore: store);
+
+    const p1 = ServerProfile(
+      id: 'srv-clear',
+      name: 'Key Clear Test',
+      host: '203.0.113.10',
+      rememberSecret: true,
+    );
+    await ctrl.upsertProfile(p1, secret: 'old-passphrase');
+    expect(await ctrl.readRememberedSecret('srv-clear'), 'old-passphrase');
+
+    // secret == null 表示未修改，保留旧值
+    await ctrl.upsertProfile(p1.copyWith(name: 'Renamed'));
+    expect(await ctrl.readRememberedSecret('srv-clear'), 'old-passphrase');
+
+    // 显式传入空字符串 '' 必须清除钥匙串旧密码
+    await ctrl.upsertProfile(p1, secret: '');
+    expect(await ctrl.readRememberedSecret('srv-clear'), isNull);
+
+    // L-8: 损坏的 known_hosts 条目（缺少 '|'）必须直接拒绝连接，而非降级为首次 TOFU
+    mem.data['admin_known_hosts_v1'] = '{"203.0.113.10:22":"corrupted_entry_without_pipe"}';
+    await expectLater(
+      ctrl.connect(
+        profile: p1,
+        secret: 'pw',
+        onVerifyHostKey: (_) async => true,
+      ),
+      throwsA(isA<AdminOperationException>()),
+    );
+  });
 }

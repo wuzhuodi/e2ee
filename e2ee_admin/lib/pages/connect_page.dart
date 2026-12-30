@@ -35,6 +35,7 @@ class _ConnectPageState extends State<ConnectPage> {
   bool _obscureSecret = true;
   bool _showAdvanced = false;
   String? _errorText;
+  int _profileLoadSeq = 0;
 
   static String _newId() {
     final rng = Random.secure();
@@ -50,11 +51,13 @@ class _ConnectPageState extends State<ConnectPage> {
   }
 
   Future<void> _loadInitialProfile() async {
+    final seq = ++_profileLoadSeq;
     await widget.controller.init();
-    if (!mounted) return;
+    if (!mounted || seq != _profileLoadSeq) return;
     final list = widget.controller.profiles;
     if (list.isEmpty) return;
     final lastId = await widget.controller.loadLastProfileId();
+    if (!mounted || seq != _profileLoadSeq) return;
     final target = list.firstWhere(
       (p) => p.id == lastId,
       orElse: () => list.first,
@@ -63,17 +66,18 @@ class _ConnectPageState extends State<ConnectPage> {
   }
 
   Future<void> _selectProfile(ServerProfile p) async {
+    final seq = ++_profileLoadSeq;
     String? savedSecret;
     try {
       savedSecret = await widget.controller.readRememberedSecret(p.id);
     } catch (e) {
-      if (mounted) {
+      if (mounted && seq == _profileLoadSeq) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(friendlyAdminError(e))),
         );
       }
     }
-    if (!mounted) return;
+    if (!mounted || seq != _profileLoadSeq) return;
     setState(() {
       _editingId = p.id;
       _nameCtrl.text = p.name;
@@ -91,6 +95,7 @@ class _ConnectPageState extends State<ConnectPage> {
   }
 
   void _resetNewForm() {
+    _profileLoadSeq++;
     setState(() {
       _editingId = _newId();
       _nameCtrl.clear();

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -655,7 +656,27 @@ class VaultManager {
     return await _buildSession(username, res.dek);
   }
 
-  /// 重新包裹 DEK 并自动失效旧的 PIN / 生物快捷解锁槽位，防止旧快捷槽位绕过改密。
+  /// 按用户串行化 PIN 校验与启停操作，杜绝并发修改 pin_fail_count 弱化 5 次锁定限制。
+  final Map<String, Future<void>> _pinLocks = {};
+
+  Future<T> _withPinLock<T>(String username, Future<T> Function() fn) {
+    final prev = _pinLocks[username] ?? Future<void>.value();
+    final done = Completer<void>();
+    final next = prev.then((_) => done.future);
+    _pinLocks[username] = next;
+    return prev.then((_) async {
+      try {
+        return await fn();
+      } finally {
+        done.complete();
+        if (identical(_pinLocks[username], next)) {
+          _pinLocks.remove(username);
+        }
+      }
+    });
+  }
+
+  /// 重新包裹 DEK 并先失效旧的 PIN / 生物快捷解锁槽位，防止中途崩溃残留旧快捷槽位。
   Future<void> changePassword(
     String username,
     String oldPassword,
@@ -671,10 +692,10 @@ class VaultManager {
       serverBase: serverBase,
     );
     try {
-      await _writeVaultMeta(username, dek, newPassword);
-      // 改密后强制失效旧的 PIN 与生物识别快捷解锁槽位，要求用户按需重新绑定
+      // 先失效旧的 PIN 与生物识别快捷解锁槽位，再写入新主密码信封，杜绝改密中途崩溃残留旧槽位
       await disablePinUnlock(username);
       await disableBiometricUnlock(username);
+      await _writeVaultMeta(username, dek, newPassword);
       await _cleanupLegacyAadOwnerIfDone(username);
     } finally {
       dek.fillRange(0, dek.length, 0);
@@ -687,50 +708,50 @@ class VaultManager {
     String masterPassword,
     String pin, {
     String? serverBase,
-  }) async {
-    if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
-      throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
-    }
-    final dek = await _unwrapDekWithPasswordGuarded(
-      username,
-      masterPassword,
-      serverBase: serverBase,
-    );
-    final deviceSecret = _randomBytes(32);
-    final salt = _randomBytes(16);
-    final nonce = _randomBytes(12);
-    final kdf = _kdfParams;
-    Uint8List? pinKdfKey;
-    Uint8List? wrapKey;
-    try {
-      pinKdfKey = await _deriveArgon2id(pin, salt, kdf);
-      wrapKey = await _hkdfCombine(pinKdfKey, deviceSecret, _pinCombineInfo);
-      final aad = _aadFor(username, 'pin', _currentEnvelopeVersion);
-      final wrapped = _aesWrap(wrapKey, nonce, dek, aad: aad);
+  }) =>
+      _withPinLock(username, () async {
+        if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
+          throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
+        }
+        final dek = await _unwrapDekWithPasswordGuarded(
+          username,
+          masterPassword,
+          serverBase: serverBase,
+        );
+        final deviceSecret = _randomBytes(32);
+        final salt = _randomBytes(16);
+        final nonce = _randomBytes(12);
+        final kdf = _kdfParams;
+        Uint8List? pinKdfKey;
+        Uint8List? wrapKey;
+        try {
+          pinKdfKey = await _deriveArgon2id(pin, salt, kdf);
+          wrapKey = await _hkdfCombine(pinKdfKey, deviceSecret, _pinCombineInfo);
+          final aad = _aadFor(username, 'pin', _currentEnvelopeVersion);
+          final wrapped = _aesWrap(wrapKey, nonce, dek, aad: aad);
 
-      await _store.write(_pinDeviceKey(username), base64Encode(deviceSecret));
-      await _store.write(
-        _pinWrappedKey(username),
-        jsonEncode({
-          'version': _currentEnvelopeVersion,
-          'kdf': 'argon2id',
-          'salt': base64Encode(salt),
-          'kdf_params': kdf.toJson(),
-          'nonce': base64Encode(nonce),
-          'wrapped_dek': base64Encode(wrapped),
-        }),
-      );
-      await _store.delete(_pinFailCountKey(username));
-    } finally {
-      dek.fillRange(0, dek.length, 0);
-      deviceSecret.fillRange(0, deviceSecret.length, 0);
-      pinKdfKey?.fillRange(0, pinKdfKey.length, 0);
-      wrapKey?.fillRange(0, wrapKey.length, 0);
-    }
-  }
+          await _store.write(_pinDeviceKey(username), base64Encode(deviceSecret));
+          await _store.write(
+            _pinWrappedKey(username),
+            jsonEncode({
+              'version': _currentEnvelopeVersion,
+              'kdf': 'argon2id',
+              'salt': base64Encode(salt),
+              'kdf_params': kdf.toJson(),
+              'nonce': base64Encode(nonce),
+              'wrapped_dek': base64Encode(wrapped),
+            }),
+          );
+          await _store.delete(_pinFailCountKey(username));
+        } finally {
+          dek.fillRange(0, dek.length, 0);
+          deviceSecret.fillRange(0, deviceSecret.length, 0);
+          pinKdfKey?.fillRange(0, pinKdfKey.length, 0);
+          wrapKey?.fillRange(0, wrapKey.length, 0);
+        }
+      });
 
-  /// 关闭 PIN 码快捷解锁并删除相关槽位。
-  Future<void> disablePinUnlock(String username) async {
+  Future<void> _disablePinUnlockInternal(String username) async {
     await _store.delete(_pinWrappedKey(username));
     await _store.delete(_pinDeviceKey(username));
     await _store.delete(_pinFailCountKey(username));
@@ -743,10 +764,21 @@ class VaultManager {
     }
   }
 
+  /// 关闭 PIN 码快捷解锁并删除相关槽位。
+  Future<void> disablePinUnlock(String username) =>
+      _withPinLock(username, () => _disablePinUnlockInternal(username));
+
   /// 使用 PIN 码解锁；仅在明确的密文认证失败（LibSignalException）时递增失败计数，
   /// 连续失败达 5 次时自动删除 pin_wrapped_dek 并强制回退主密码；
   /// JSON 损坏、IO 或 Isolate 异常将独立抛出而不误扣尝试次数。
   Future<VaultSession> unlockWithPin(
+    String username,
+    String pin, {
+    String? serverBase,
+  }) =>
+      _withPinLock(username, () => _unlockWithPinUnlocked(username, pin, serverBase: serverBase));
+
+  Future<VaultSession> _unlockWithPinUnlocked(
     String username,
     String pin, {
     String? serverBase,
@@ -802,7 +834,7 @@ class VaultManager {
                     0) +
                 1;
         if (currentFails >= maxPinAttempts) {
-          await disablePinUnlock(username);
+          await _disablePinUnlockInternal(username);
           throw const VaultPinLockedException();
         }
         await _store.write(_pinFailCountKey(username), '$currentFails');

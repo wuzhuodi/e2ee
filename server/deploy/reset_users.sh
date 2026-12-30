@@ -15,7 +15,20 @@ USERS_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${
 umask 077
 TMP_DIR="$(mktemp -d /root/e2ee_reset.XXXXXX)"
 OUT_FILE="$TMP_DIR/accounts.txt"
-trap 'rm -rf "$TMP_DIR"' EXIT
+CHAT_WAS_ACTIVE=0
+cleanup() {
+    rm -rf "$TMP_DIR"
+    if [ "$CHAT_WAS_ACTIVE" -eq 1 ]; then
+        systemctl start chat || true
+    fi
+}
+trap cleanup EXIT
+
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet chat; then
+    CHAT_WAS_ACTIVE=1
+    echo "==> 暂停 chat 服务以切断旧 WebSocket 内存连接..."
+    systemctl stop chat
+fi
 
 cd /opt/chat
 sudo -u chat env E2EE_RESET_DOMAIN="$DOMAIN" E2EE_RESET_USERS_JSON="$USERS_JSON" venv/bin/python - <<'PYEOF' > "$OUT_FILE"

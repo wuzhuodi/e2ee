@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import messaging, security
@@ -1011,14 +1011,35 @@ def download_attachment(
         raise HTTPException(status_code=400, detail="无效的附件 ID")
     exists, allowed = can_user_access_attachment(user["user_id"], attachment_id)
     target = ATTACHMENTS_DIR / f"{attachment_id}.bin"
-    if not exists or not target.is_file():
+    if not exists:
         raise HTTPException(status_code=404, detail="附件不存在或已过期")
     if not allowed:
         raise HTTPException(status_code=403, detail="无权访问该附件")
-    return FileResponse(
-        target,
+    try:
+        fh = target.open("rb")
+    except (FileNotFoundError, IsADirectoryError):
+        raise HTTPException(status_code=404, detail="附件不存在或已过期")
+    try:
+        file_size = os.fstat(fh.fileno()).st_size
+    except OSError:
+        fh.close()
+        raise HTTPException(status_code=404, detail="附件不存在或已过期")
+
+    def _stream_attachment():
+        try:
+            while True:
+                chunk = fh.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            fh.close()
+
+    return StreamingResponse(
+        _stream_attachment(),
         media_type="application/octet-stream",
         headers={
+            "Content-Length": str(file_size),
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": f'attachment; filename="{attachment_id}.bin"',
         },
@@ -1241,7 +1262,8 @@ async def add_group_member(
 
 
 def _leave_group_sync(user_id: int, group_id: str) -> list[int]:
-    with get_conn() as conn:
+    removed_att_ids: list[str] = []
+    with get_conn(immediate=True) as conn:
         conn.execute(
             "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
             (group_id, user_id),
@@ -1262,6 +1284,14 @@ def _leave_group_sync(user_id: int, group_id: str) -> list[int]:
             ).fetchall()
         ]
         if not remain_ids:
+            removed_att_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM attachments WHERE target_group_id = ?",
+                    (group_id,),
+                ).fetchall()
+            ]
+            conn.execute("DELETE FROM attachments WHERE target_group_id = ?", (group_id,))
             conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (group_id,))
             conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
         else:
@@ -1269,7 +1299,12 @@ def _leave_group_sync(user_id: int, group_id: str) -> list[int]:
                 "UPDATE groups SET created_by = ? WHERE id = ? AND created_by = ?",
                 (remain_ids[0], group_id, user_id),
             )
-        return remain_ids
+    for att_id in removed_att_ids:
+        try:
+            (ATTACHMENTS_DIR / f"{att_id}.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
+    return remain_ids
 
 
 @app.delete("/api/groups/{group_id}/members/me")
@@ -1284,7 +1319,8 @@ async def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> 
 
 def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, int]:
     notify_map: dict[str, list[int]] = {}
-    with get_conn() as conn:
+    removed_att_ids: list[str] = []
+    with get_conn(immediate=True) as conn:
         gids = [
             r["group_id"]
             for r in conn.execute(
@@ -1309,6 +1345,14 @@ def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, 
                 ).fetchall()
             ]
             if not remain_ids:
+                removed_att_ids.extend(
+                    r["id"]
+                    for r in conn.execute(
+                        "SELECT id FROM attachments WHERE target_group_id = ?",
+                        (gid,),
+                    ).fetchall()
+                )
+                conn.execute("DELETE FROM attachments WHERE target_group_id = ?", (gid,))
                 conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (gid,))
                 conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
             else:
@@ -1318,11 +1362,21 @@ def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, 
                 )
                 notify_map[gid] = remain_ids
 
+        conn.execute(
+            "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+            (user_id, user_id),
+        )
         cur = conn.execute(
             "DELETE FROM pending_messages WHERE to_user_id = ?",
             (user_id,),
         )
-        return notify_map, len(gids), cur.rowcount
+        cleared_pending = cur.rowcount
+    for att_id in removed_att_ids:
+        try:
+            (ATTACHMENTS_DIR / f"{att_id}.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
+    return notify_map, len(gids), cleared_pending
 
 
 @app.delete("/api/me/conversations")

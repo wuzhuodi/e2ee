@@ -598,7 +598,12 @@ class _SettingsPageState extends State<SettingsPage> {
     confirmCtrl.dispose();
 
     if (ok == true) {
-      _snack('本地主密码已修改');
+      await _loadCapabilities();
+      final latestPrefs = await VaultManager.instance.loadPrefs(_user);
+      await widget.client.updatePrefs(latestPrefs);
+      if (mounted) {
+        _snack('本地主密码已修改，原 PIN/生物快捷解锁已自动重置');
+      }
     }
   }
 

@@ -466,4 +466,100 @@ void main() {
       expect(UpdateChecker.compareVersions('v1.4.0', kAppVersion), 0);
     });
   });
+
+  group('Round 6 H-2, M-5, M-6, L-6: Migration resumability, PIN serialization & truncation check', () {
+    test('H-2: interrupted legacy migration resumes and completes DB rename on next launch', () async {
+      final store = _MemStore();
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+      final s = await vm.createVault('alice', 'ResumePass#2026');
+      s.lock();
+      await vm.enablePinUnlock('alice', 'ResumePass#2026', '135790');
+
+      final sid = accountStorageId('https://e2ee.asia', 'alice');
+      var renameCalls = 0;
+
+      // 首次迁移模拟数据库重命名抛错中断（发生在 vault_meta_ 搬移之前）
+      await AccountStorageMigrator.adoptLegacyIfNeeded(
+        username: 'alice',
+        storageId: sid,
+        debugMemoryStore: store.data,
+        debugHasLegacyDbFile: true,
+        debugRenameDb: (fromId, toId) async {
+          renameCalls++;
+          throw const FileSystemException('simulated crash during db rename');
+        },
+      );
+      expect(renameCalls, 1);
+      // 因为 vault_meta_ 与 migration_done 均在最后写入，此时尚未写入完成标记
+      expect(store.data.containsKey(AccountStorageMigrator.legacyMigrationDoneKey(sid)), isFalse);
+      expect(store.data.containsKey('vault_meta_alice'), isTrue);
+
+      // 重启后再次调用应完整续迁，完成数据库重命名并最终搬移 vault_meta_ 与写入完成标记
+      await AccountStorageMigrator.adoptLegacyIfNeeded(
+        username: 'alice',
+        storageId: sid,
+        debugMemoryStore: store.data,
+        debugHasLegacyDbFile: true,
+        debugRenameDb: (fromId, toId) async {
+          renameCalls++;
+        },
+      );
+      expect(renameCalls, 2);
+      expect(store.data.containsKey(AccountStorageMigrator.legacyMigrationDoneKey(sid)), isTrue);
+      expect(store.data.containsKey('vault_meta_$sid'), isTrue);
+      expect(store.data.containsKey('vault_meta_alice'), isFalse);
+
+      final unlocked = await vm.unlock(sid, 'ResumePass#2026');
+      unlocked.lock();
+    });
+
+    test('M-6: concurrent wrong unlockWithPin calls serialize and lock accurately at 5 attempts', () async {
+      final store = _MemStore();
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+      final s = await vm.createVault('bob', 'MasterPass#2026');
+      s.lock();
+      await vm.enablePinUnlock('bob', 'MasterPass#2026', '246810');
+
+      final errors = await Future.wait(
+        List.generate(5, (_) async {
+          try {
+            await vm.unlockWithPin('bob', '999999');
+            return null;
+          } catch (e) {
+            return e;
+          }
+        }),
+      );
+      expect(errors.whereType<VaultWrongPinException>().length, 4);
+      expect(errors.whereType<VaultPinLockedException>().length, 1);
+      expect(await vm.hasPinUnlock('bob'), isFalse);
+    });
+
+    test('L-6: decryptAttachmentFileToFile throws FormatException on truncated chunk', () async {
+      final dir = await Directory.systemTemp.createTemp('e2ee_trunc_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final src = File('${dir.path}/plain.bin');
+      final enc = File('${dir.path}/enc.bin');
+      final out = File('${dir.path}/out.bin');
+      await src.writeAsBytes(Uint8List.fromList(List.generate(1024, (i) => i & 0xFF)));
+      final meta = await encryptAttachmentFileToTemp(
+        inputPath: src.path,
+        outputPath: enc.path,
+      );
+      // 截断最后 10 字节
+      final fullBytes = await enc.readAsBytes();
+      await enc.writeAsBytes(fullBytes.sublist(0, fullBytes.length - 10));
+      await expectLater(
+        decryptAttachmentFileToFile(
+          encryptedPath: enc.path,
+          outputPath: out.path,
+          keyBase64: meta.keyBase64,
+          nonceBase64: meta.nonceBase64,
+        ),
+        throwsFormatException,
+      );
+    });
+  });
 }

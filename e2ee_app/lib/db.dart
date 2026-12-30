@@ -514,8 +514,11 @@ class _FfiImpl implements _ChatDbImpl {
     return _hmacPeerTag(_peerIndexKey, peer);
   }
 
+  int lastPlaintextMigrationFailureCount = 0;
+
   /// 打开现有 v1 桌面库时，自动将遗留的明文 `peer_id` 行就地迁移为 `peer_tag + peer_enc` 并执行 `VACUUM` 擦除旧页。
   Future<void> migratePlaintextPeersIfNeeded() async {
+    lastPlaintextMigrationFailureCount = 0;
     final cipher = _activeCipher;
     final legacyRows = await _db.query(
       'messages',
@@ -524,6 +527,7 @@ class _FfiImpl implements _ChatDbImpl {
     if (legacyRows.isEmpty) return;
 
     var migratedCount = 0;
+    var failedCount = 0;
     await _db.transaction((txn) async {
       for (final r in legacyRows) {
         final id = r['id'] as int;
@@ -555,6 +559,7 @@ class _FfiImpl implements _ChatDbImpl {
             );
           } catch (e) {
             rowFailed = true;
+            failedCount++;
             debugPrint('迁移桌面库单条记录失败(id=$id)，保留原行不破坏密文: $e');
           }
         }
@@ -573,6 +578,12 @@ class _FfiImpl implements _ChatDbImpl {
         migratedCount++;
       }
     });
+    lastPlaintextMigrationFailureCount = failedCount;
+    if (failedCount > 0) {
+      debugPrint(
+        '警告：桌面库明文 peer_id 迁移完成 $migratedCount 条，仍有 $failedCount 条损坏行未能迁移',
+      );
+    }
     if (migratedCount > 0) {
       await _db.execute('VACUUM');
     }

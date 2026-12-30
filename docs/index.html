@@ -340,11 +340,8 @@ cd /opt/chat
 sudo -u chat venv/bin/python manage.py create_user alice
 sudo systemctl start chat && sudo systemctl status chat
 
-# 3. 配置 Nginx + Let's Encrypt HTTPS 证书
-sudo apt-get install -y nginx certbot python3-certbot-nginx
-sudo sed 's/&lt;你的域名&gt;/chat.example.com/g' /tmp/chat-server/server/deploy/nginx-chat.conf | sudo tee /etc/nginx/sites-available/chat > /dev/null
-sudo ln -s /etc/nginx/sites-available/chat /etc/nginx/sites-enabled/chat
-sudo certbot --nginx -d chat.example.com && sudo systemctl reload nginx</code></pre>
+# 3. 一键配置 Nginx + Let's Encrypt HTTPS 证书（内置 ACME 首次签发引导）
+sudo bash /tmp/chat-server/server/deploy/setup_nginx.sh chat.example.com</code></pre>
           </div>
         </div>
 

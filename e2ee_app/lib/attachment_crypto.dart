@@ -407,6 +407,9 @@ Future<void> decryptAttachmentFileToFile({
           throw const FormatException('分块附件密文长度非法或截断');
         }
         final ct = inFile.readSync(ctLen);
+        if (ct.length != ctLen) {
+          throw const FormatException('分块附件密文截断');
+        }
         offset += ct.length;
         final isFinal = offset >= totalLen;
         final pt = cipher.decrypt(

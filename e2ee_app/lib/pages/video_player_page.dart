@@ -3,7 +3,9 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
-/// 移动端内置全屏视频播放页（支持播放/暂停、进度拖动与保存到相册）。
+import '../chat_client.dart';
+
+/// 移动端内置全屏视频播放页（支持播放/暂停、进度拖动、保存到相册及锁屏自动停播退出）。
 class VideoPlayerPage extends StatefulWidget {
   const VideoPlayerPage({
     super.key,
@@ -11,12 +13,14 @@ class VideoPlayerPage extends StatefulWidget {
     required this.title,
     this.onSave,
     this.deleteFileOnDispose = false,
+    this.client,
   });
 
   final File file;
   final String title;
   final Future<void> Function(BuildContext feedbackContext)? onSave;
   final bool deleteFileOnDispose;
+  final ChatClient? client;
 
   @override
   State<VideoPlayerPage> createState() => _VideoPlayerPageState();
@@ -26,6 +30,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
   late final VideoPlayerController _controller;
   bool _initialized = false;
   bool _saving = false;
+  bool _closedOnLock = false;
   String? _error;
 
   @override
@@ -33,7 +38,20 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
     super.initState();
     _controller = VideoPlayerController.file(widget.file);
     _controller.addListener(_onTick);
+    widget.client?.addListener(_onClientChanged);
     _init();
+  }
+
+  void _onClientChanged() {
+    final c = widget.client;
+    if (c == null || !c.isLocked || _closedOnLock) return;
+    _closedOnLock = true;
+    try {
+      _controller.pause();
+    } catch (_) {}
+    if (mounted) {
+      Navigator.of(context).maybePop();
+    }
   }
 
   Future<void> _init() async {
@@ -55,6 +73,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
 
   @override
   void dispose() {
+    widget.client?.removeListener(_onClientChanged);
     _controller.removeListener(_onTick);
     final fileToDelete = widget.deleteFileOnDispose ? widget.file : null;
     _controller.dispose().whenComplete(() async {

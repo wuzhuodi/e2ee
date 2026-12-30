@@ -6,9 +6,16 @@ import UserNotifications
 
 private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
   private var onFinish: ((Bool) -> Void)?
+  weak var picker: UIDocumentPickerViewController?
 
   init(onFinish: @escaping (Bool) -> Void) {
     self.onFinish = onFinish
+  }
+
+  /// 若极端情况下承载 picker 的控制器已被销毁而未触发任何 delegate，允许回收替换避免永久 BUSY。
+  var isStale: Bool {
+    guard let p = picker else { return true }
+    return p.presentingViewController == nil && !p.isBeingPresented
   }
 
   func finish(_ saved: Bool) {
@@ -54,6 +61,7 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    cleanupStaleExportStaging()
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "BiometricKeyChannel") {
       let channel = FlutterMethodChannel(
         name: "com.example.e2ee_app/biometric_key",
@@ -107,9 +115,13 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
         }
         let requestedFileName = args["fileName"] as? String
         DispatchQueue.main.async {
-          if self.activeFileExport != nil {
-            result(FlutterError(code: "BUSY", message: "当前已有正在进行的文件导出操作", details: nil))
-            return
+          if let existing = self.activeFileExport {
+            if existing.isStale {
+              existing.finish(false)
+            } else {
+              result(FlutterError(code: "BUSY", message: "当前已有正在进行的文件导出操作", details: nil))
+              return
+            }
           }
           guard let presenter = self.topViewController(),
                 presenter.presentedViewController == nil,
@@ -120,7 +132,6 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
           let safeName = self.sanitizeExportFileName(requestedFileName)
           let staged = self.stageFileForExport(
             sourceUrl: resolved.fileUrl,
-            previewDir: resolved.previewDir,
             fileName: safeName
           )
           let exportUrl = staged?.exportUrl ?? resolved.fileUrl
@@ -133,6 +144,7 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
             self?.activeFileExport = nil
             result(saved)
           }
+          coordinator.picker = picker
           self.activeFileExport = coordinator
           picker.delegate = coordinator
           picker.presentationController?.delegate = coordinator
@@ -210,9 +222,35 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
     return cleaned
   }
 
-  private func stageFileForExport(sourceUrl: URL, previewDir: URL, fileName: String) -> (exportUrl: URL, stagingDir: URL)? {
+  private func exportStagingRootDir() -> URL {
     let fm = FileManager.default
-    let stagingDir = previewDir.appendingPathComponent("export_\(UUID().uuidString)", isDirectory: true)
+    let base = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+    return base.appendingPathComponent("e2ee_export_staging", isDirectory: true)
+  }
+
+  /// 清扫超过 1 小时的陈旧导出暂存目录（独立于 e2ee_preview，避免锁屏 purgeAll 误删正在导出的文件）。
+  private func cleanupStaleExportStaging() {
+    let fm = FileManager.default
+    let root = exportStagingRootDir()
+    guard let entries = try? fm.contentsOfDirectory(
+      at: root,
+      includingPropertiesForKeys: [.contentModificationDateKey],
+      options: [.skipsHiddenFiles]
+    ) else { return }
+    let cutoff = Date().addingTimeInterval(-3600)
+    for url in entries {
+      let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+      if let mtime = vals?.contentModificationDate, mtime < cutoff {
+        try? fm.removeItem(at: url)
+      }
+    }
+  }
+
+  private func stageFileForExport(sourceUrl: URL, fileName: String) -> (exportUrl: URL, stagingDir: URL)? {
+    let fm = FileManager.default
+    cleanupStaleExportStaging()
+    let stagingDir = exportStagingRootDir()
+      .appendingPathComponent("export_\(UUID().uuidString)", isDirectory: true)
     let exportUrl = stagingDir.appendingPathComponent(fileName, isDirectory: false)
     do {
       try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true, attributes: nil)

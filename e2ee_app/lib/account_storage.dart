@@ -54,6 +54,10 @@ class AccountStorageMigrator {
   static String legacyAadOwnerKey(String storageId) =>
       'legacy_aad_owner_$storageId';
 
+  /// 独立迁移完成标记：仅当所有旧键、数据库文件与 Signal 归属均迁移完成后才写入。
+  static String legacyMigrationDoneKey(String storageId) =>
+      'legacy_migration_done_$storageId';
+
   /// 解锁前调用（幂等且并发串行）：原样搬迁无需密钥即可移动的条目，Signal 密钥待解锁后再重加密迁移。
   static Future<void> adoptLegacyIfNeeded({
     required String username,
@@ -122,21 +126,40 @@ class AccountStorageMigrator {
     }
 
     try {
-      if (await containsKey('vault_meta_$storageId') ||
-          await containsKey('db_key_$storageId')) {
+      if (await containsKey(legacyMigrationDoneKey(storageId))) {
         return;
       }
       final all = await readAll();
       final hasLegacyVault = all.containsKey('vault_meta_$username');
       final hasLegacyDbKey = all.containsKey('db_key_$username');
+      final hasLegacyAuxKeys = all.containsKey('pin_wrapped_dek_$username') ||
+          all.containsKey('pin_device_key_$username') ||
+          all.containsKey('pin_fail_count_$username') ||
+          all.containsKey('master_fail_state_$username') ||
+          all.containsKey('bio_wrapped_dek_$username') ||
+          all.containsKey('bio_wrap_secret_$username') ||
+          all.containsKey('vault_prefs_$username') ||
+          all.containsKey('onboarding_done_$username');
       final signalPrefix = '$username/';
-      final hasLegacySignal = all.keys.any((k) => k.startsWith(signalPrefix));
+      final hasLegacySignal = all.keys.any((k) => k.startsWith(signalPrefix)) &&
+          !all.containsKey(legacySignalOwnerKey(username));
       final hasLegacyDbFile = debugHasLegacyDbFile ??
           await ChatDatabase.databaseExists(username);
-      if (!hasLegacyVault &&
-          !hasLegacyDbKey &&
-          !hasLegacySignal &&
-          !hasLegacyDbFile) {
+      final hasAnyLegacy = hasLegacyVault ||
+          hasLegacyDbKey ||
+          hasLegacyAuxKeys ||
+          hasLegacySignal ||
+          hasLegacyDbFile;
+      final alreadyHasTargetVault = all.containsKey('vault_meta_$storageId') ||
+          all.containsKey('db_key_$storageId');
+      if (!hasAnyLegacy) {
+        if (alreadyHasTargetVault) {
+          await writeKey(legacyMigrationDoneKey(storageId), '1');
+        }
+        return;
+      }
+      // 若新槽位已存在且旧 vault_meta 仍健在，说明是另一台服务器上的同名新账号，不得覆盖已有新槽位
+      if (alreadyHasTargetVault && hasLegacyVault) {
         return;
       }
 
@@ -169,7 +192,8 @@ class AccountStorageMigrator {
         await deleteKey(oldKey);
       }
 
-      await moveEnvelope('vault_meta_$username', 'vault_meta_$storageId');
+      // 先迁移所有附属槽位、数据库文件与 Signal 归属，最后再提交 vault_meta_ / db_key_ 与完成标记，
+      // 保证中途崩溃重启时能够无损续迁而不永久跳过数据库重命名与快捷解锁配置。
       await moveEnvelope('pin_wrapped_dek_$username', 'pin_wrapped_dek_$storageId');
       await moveRaw('pin_device_key_$username', 'pin_device_key_$storageId');
       await moveRaw('pin_fail_count_$username', 'pin_fail_count_$storageId');
@@ -181,7 +205,6 @@ class AccountStorageMigrator {
       }
       await moveRaw('vault_prefs_$username', 'vault_prefs_$storageId');
       await moveRaw('onboarding_done_$username', 'onboarding_done_$storageId');
-      await moveRaw('db_key_$username', 'db_key_$storageId');
 
       if (hasLegacyDbFile) {
         if (debugRenameDb != null) {
@@ -190,10 +213,13 @@ class AccountStorageMigrator {
           await ChatDatabase.renameDatabaseFiles(username, storageId);
         }
       }
-      if (hasLegacySignal &&
-          !all.containsKey(legacySignalOwnerKey(username))) {
+      if (hasLegacySignal) {
         await writeKey(legacySignalOwnerKey(username), storageId);
       }
+
+      await moveEnvelope('vault_meta_$username', 'vault_meta_$storageId');
+      await moveRaw('db_key_$username', 'db_key_$storageId');
+      await writeKey(legacyMigrationDoneKey(storageId), '1');
     } catch (e) {
       debugPrint('迁移旧版本地账号数据失败: $e');
     }

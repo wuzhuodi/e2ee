@@ -67,29 +67,50 @@ Future<void> main(List<String> args) async {
     stdout.writeln('输入 "@<用户名> <消息>" 发送，例如 "@bob 你好"；输入 quit 退出');
 
     var wsClosed = false;
+    var inboundQueue = Future<void>.value();
     ws.listen(
-      (data) async {
-        try {
-          final decoded = jsonDecode(data as String);
-          if (decoded is! Map<String, dynamic>) return;
-          final msg = decoded;
-          if (msg['type'] == 'error') {
-            stdout.writeln('\n[服务端提示] ${msg['detail'] ?? msg}');
-            return;
-          }
-          if (msg['type'] == 'message') {
-            final from = msg['from'] as String?;
-            final ct = msg['ciphertext'] as String?;
-            if (from == null || ct == null) return;
-            final plaintext = await crypto.decrypt(from, ct);
-            stdout.writeln('\n[$from] $plaintext');
-            if (msg['id'] != null) {
-              ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+      (data) {
+        inboundQueue = inboundQueue.then((_) async {
+          try {
+            final decoded = jsonDecode(data as String);
+            if (decoded is! Map<String, dynamic>) return;
+            final msg = decoded;
+            if (msg['type'] == 'error') {
+              stdout.writeln('\n[服务端提示] ${msg['detail'] ?? msg}');
+              return;
             }
+            if (msg['type'] == 'message') {
+              final from = msg['from'] as String?;
+              final ct = msg['ciphertext'] as String?;
+              final fromDeviceId = msg['from_device_id'] as int?;
+              if (from == null || ct == null) return;
+              try {
+                final plaintext = await crypto.decrypt(
+                  from,
+                  ct,
+                  peerDeviceId: fromDeviceId,
+                );
+                stdout.writeln('\n[$from] $plaintext');
+                if (msg['id'] != null) {
+                  ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+                }
+              } on LibSignalException catch (e) {
+                stdout.writeln('\n[解密失败(${e.code})，已跳过损坏或过期消息]');
+                if (e.code != LibSignalErrorCode.untrustedIdentity &&
+                    msg['id'] != null) {
+                  ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+                }
+              } catch (e) {
+                stdout.writeln('\n[处理消息失败，已确认跳过] $e');
+                if (msg['id'] != null) {
+                  ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+                }
+              }
+            }
+          } catch (e) {
+            stdout.writeln('\n[处理消息失败] $e');
           }
-        } catch (e) {
-          stdout.writeln('\n[处理消息失败] $e');
-        }
+        });
       },
       onError: (Object err) {
         wsClosed = true;

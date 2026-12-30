@@ -27,13 +27,16 @@ class SshAdminController extends ChangeNotifier {
   String _serviceLogs = '';
   bool _connecting = false;
   bool _ready = false;
-  bool _busy = false;
+  int _busyCount = 0;
+  int _logsSeq = 0;
+  int _preferredLogLines = 120;
   bool _loadingLogs = false;
   String? _statusMessage;
   Timer? _autoRefreshTimer;
   bool _autoRefreshEnabled = true;
   bool _disposed = false;
   int _snapshotSeq = 0;
+  Future<void> _mutationQueue = Future<void>.value();
 
   @override
   void notifyListeners() {
@@ -49,7 +52,7 @@ class SshAdminController extends ChangeNotifier {
   /// 仅当首帧快照与配置持久化均成功后才切入控制台页，防止初始化失败提前销毁连接页报错提示。
   bool get isReady => isConnected && _ready;
   bool get isConnecting => _connecting;
-  bool get isBusy => _busy;
+  bool get isBusy => _busyCount > 0;
   bool get isLoadingLogs => _loadingLogs;
   String? get statusMessage => _statusMessage;
   bool get autoRefreshEnabled => _autoRefreshEnabled;
@@ -74,12 +77,26 @@ class SshAdminController extends ChangeNotifier {
     } else {
       next.insert(0, profile);
     }
+    String? previousSecret;
+    var secretMutated = false;
     try {
-      // 先执行易受系统钥匙串状态影响的安全存储操作，再写入 SharedPreferences，避免失败后磁盘与内存状态分裂
-      if (profile.rememberSecret && secret != null && secret.isNotEmpty) {
-        await _profileStore.writeRememberedSecret(profile.id, secret);
-      } else if (!profile.rememberSecret) {
+      try {
+        previousSecret = await _profileStore.readRememberedSecret(profile.id);
+      } catch (_) {}
+      // 先执行易受系统钥匙串状态影响的安全存储操作，再写入 SharedPreferences；
+      // 显式传入空字符串时同步清理钥匙串旧值（仅 secret == null 表示未修改）。
+      if (profile.rememberSecret) {
+        if (secret != null) {
+          if (secret.isNotEmpty) {
+            await _profileStore.writeRememberedSecret(profile.id, secret);
+          } else {
+            await _profileStore.deleteRememberedSecret(profile.id);
+          }
+          secretMutated = true;
+        }
+      } else {
         await _profileStore.deleteRememberedSecret(profile.id);
+        secretMutated = true;
       }
       await _profileStore.saveProfiles(next);
       await _profileStore.saveLastProfileId(profile.id);
@@ -90,6 +107,15 @@ class SshAdminController extends ChangeNotifier {
     } catch (_) {
       _profiles = previousProfiles;
       _activeProfile = previousActive;
+      if (secretMutated) {
+        try {
+          if (previousSecret != null && previousSecret.isNotEmpty) {
+            await _profileStore.writeRememberedSecret(profile.id, previousSecret);
+          } else {
+            await _profileStore.deleteRememberedSecret(profile.id);
+          }
+        } catch (_) {}
+      }
       try {
         await _profileStore.saveProfiles(previousProfiles);
       } catch (_) {}
@@ -102,13 +128,24 @@ class SshAdminController extends ChangeNotifier {
   Future<void> deleteProfile(String profileId) async {
     final previousProfiles = _profiles;
     final next = _profiles.where((p) => p.id != profileId).toList();
+    String? previousSecret;
+    var secretDeleted = false;
     try {
+      try {
+        previousSecret = await _profileStore.readRememberedSecret(profileId);
+      } catch (_) {}
       // 先删除钥匙串密钥再移除列表记录，钥匙串异常时 SharedPreferences 亦保持原样
       await _profileStore.deleteRememberedSecret(profileId);
+      secretDeleted = true;
       await _profileStore.saveProfiles(next);
       _profiles = next;
     } catch (_) {
       _profiles = previousProfiles;
+      if (secretDeleted && previousSecret != null && previousSecret.isNotEmpty) {
+        try {
+          await _profileStore.writeRememberedSecret(profileId, previousSecret);
+        } catch (_) {}
+      }
       try {
         await _profileStore.saveProfiles(previousProfiles);
       } catch (_) {}
@@ -126,9 +163,10 @@ class SshAdminController extends ChangeNotifier {
 
   void _configureAutoRefreshTimer() {
     _autoRefreshTimer?.cancel();
-    if (!_autoRefreshEnabled || !isConnected) return;
+    _autoRefreshTimer = null;
+    if (_disposed || !_autoRefreshEnabled || !isConnected) return;
     _autoRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (isConnected && !_busy && !_connecting) {
+      if (!_disposed && isConnected && !isBusy && !_connecting) {
         unawaited(refreshSnapshot(silent: true));
       }
     });
@@ -233,15 +271,19 @@ class SshAdminController extends ChangeNotifier {
       }
 
       final knownHosts = await _profileStore.loadKnownHosts();
+      if (_disposed) return;
       final savedEntry = knownHosts[normalizedProfile.hostPortKey];
       String? savedKeyType;
       String? savedFingerprint;
       if (savedEntry != null) {
         final sep = savedEntry.indexOf('|');
-        if (sep > 0) {
-          savedKeyType = savedEntry.substring(0, sep);
-          savedFingerprint = savedEntry.substring(sep + 1);
+        if (sep <= 0 || sep >= savedEntry.length - 1) {
+          throw const AdminOperationException(
+            '本地已知主机指纹记录已损坏，为防止中间人攻击已拒绝连接，请核实后重置主机指纹',
+          );
         }
+        savedKeyType = savedEntry.substring(0, sep);
+        savedFingerprint = savedEntry.substring(sep + 1);
       }
 
       socket = await SSHSocket.connect(
@@ -249,6 +291,10 @@ class SshAdminController extends ChangeNotifier {
         normalizedProfile.port,
         timeout: const Duration(seconds: 12),
       );
+      if (_disposed) {
+        socket.destroy();
+        return;
+      }
 
       String? acceptedType;
       String? acceptedFp;
@@ -289,12 +335,22 @@ class SshAdminController extends ChangeNotifier {
       );
 
       await client.authenticated.timeout(const Duration(seconds: 20));
+      if (_disposed) {
+        client.close();
+        socket.destroy();
+        return;
+      }
       if (acceptedType != null && acceptedFp != null) {
         await _profileStore.trustHostKey(
           hostPortKey: normalizedProfile.hostPortKey,
           keyType: acceptedType!,
           fingerprint: acceptedFp!,
         );
+        if (_disposed) {
+          client.close();
+          socket.destroy();
+          return;
+        }
       }
 
       _ssh = client;
@@ -308,6 +364,7 @@ class SshAdminController extends ChangeNotifier {
             _ssh = null;
             _ready = false;
             _snapshotSeq++;
+            _logsSeq++;
             _autoRefreshTimer?.cancel();
             _statusMessage = 'SSH 连接已断开';
             notifyListeners();
@@ -317,11 +374,28 @@ class SshAdminController extends ChangeNotifier {
 
       // 先校验远端代理与部署路径完全可用，成功后再持久化配置并预拉取日志，最后切入控制台页
       await refreshSnapshot();
+      if (_disposed || !identical(_ssh, client)) {
+        client.close();
+        socket.destroy();
+        return;
+      }
       await upsertProfile(normalizedProfile, secret: secret);
+      if (_disposed || !identical(_ssh, client)) {
+        client.close();
+        socket.destroy();
+        return;
+      }
       try {
-        await fetchServiceLogs(lines: 120);
+        await fetchServiceLogs(lines: _preferredLogLines);
       } catch (logErr) {
-        _serviceLogs = '初始读取服务日志失败：$logErr';
+        if (!_disposed && identical(_ssh, client)) {
+          _serviceLogs = '初始读取服务日志失败：$logErr';
+        }
+      }
+      if (_disposed || !identical(_ssh, client)) {
+        client.close();
+        socket.destroy();
+        return;
       }
       _ready = true;
       _configureAutoRefreshTimer();
@@ -344,6 +418,7 @@ class SshAdminController extends ChangeNotifier {
   Future<void> disconnect() async {
     _autoRefreshTimer?.cancel();
     _snapshotSeq++;
+    _logsSeq++;
     _ready = false;
     final current = _ssh;
     _ssh = null;
@@ -371,14 +446,23 @@ class SshAdminController extends ChangeNotifier {
     final session = await client.execute(command).timeout(timeout);
     final stdoutFuture = utf8.decoder.bind(session.stdout).join();
     final stderrFuture = utf8.decoder.bind(session.stderr).join();
-    if (stdinBytes != null) {
-      session.stdin.add(stdinBytes);
+    try {
+      if (stdinBytes != null) {
+        session.stdin.add(stdinBytes);
+      }
+      await session.stdin.close();
+      await session.done.timeout(timeout);
+      final out = await stdoutFuture;
+      final err = await stderrFuture;
+      return (exitCode: session.exitCode, stdout: out, stderr: err);
+    } catch (_) {
+      stdoutFuture.ignore();
+      stderrFuture.ignore();
+      try {
+        session.close();
+      } catch (_) {}
+      rethrow;
     }
-    await session.stdin.close();
-    await session.done.timeout(timeout);
-    final out = await stdoutFuture;
-    final err = await stderrFuture;
-    return (exitCode: session.exitCode, stdout: out, stderr: err);
   }
 
   /// 调用远程 Python 管理脚本并返回解析后的 `data` 字段。
@@ -455,48 +539,81 @@ class SshAdminController extends ChangeNotifier {
   }
 
   Future<void> refreshSnapshot({bool silent = false}) async {
-    if (!isConnected || _disposed) return;
+    final client = _ssh;
+    if (!isConnected || _disposed || client == null) return;
     final reqSeq = ++_snapshotSeq;
     if (!silent) {
-      _busy = true;
+      _busyCount++;
       notifyListeners();
     }
     try {
       final data = await _invokeAgent('snapshot');
-      if (_disposed || !isConnected || reqSeq != _snapshotSeq) return;
+      if (_disposed ||
+          !isConnected ||
+          !identical(_ssh, client) ||
+          reqSeq != _snapshotSeq) {
+        return;
+      }
       _snapshot = DashboardSnapshot.fromJson(data);
     } catch (e) {
       if (!silent) rethrow;
       debugPrint('后台自动刷新失败: $e');
     } finally {
-      if (!silent) {
-        _busy = false;
+      if (!silent && _busyCount > 0) {
+        _busyCount--;
       }
       notifyListeners();
     }
   }
 
-  Future<T> _runMutation<T>(Future<T> Function() fn) async {
-    _snapshotSeq++;
-    _busy = true;
-    notifyListeners();
-    try {
-      final res = await fn();
-      _snapshotSeq++;
-      return res;
-    } finally {
-      _busy = false;
+  /// 串行化全部远程写操作并校验连接一致性与快照序号，防止并发覆写与断连后幽灵状态复活。
+  Future<T> _runMutation<T>(
+    Future<T> Function(SSHClient client, int seq) fn,
+  ) {
+    final prev = _mutationQueue;
+    final done = Completer<void>();
+    _mutationQueue = prev.then((_) => done.future);
+    return prev.then((_) async {
+      final client = _ssh;
+      if (_disposed || client == null || client.isClosed) {
+        throw const AdminOperationException('当前未连接到服务器，请先建立 SSH 连接');
+      }
+      final seq = ++_snapshotSeq;
+      _busyCount++;
       notifyListeners();
+      try {
+        return await fn(client, seq);
+      } finally {
+        if (_busyCount > 0) {
+          _busyCount--;
+        }
+        done.complete();
+        notifyListeners();
+      }
+    });
+  }
+
+  void _applySnapshotIfCurrent(
+    Map<String, dynamic> data, {
+    required SSHClient client,
+    required int seq,
+  }) {
+    if (_disposed ||
+        !isConnected ||
+        !identical(_ssh, client) ||
+        seq != _snapshotSeq) {
+      return;
     }
+    _snapshot = DashboardSnapshot.fromJson(data);
   }
 
   Future<void> createUser(String username, String password) async {
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'create_user',
         extra: {'username': username.trim(), 'password': password},
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
     });
   }
 
@@ -505,7 +622,7 @@ class SshAdminController extends ChangeNotifier {
     String newPassword, {
     bool revokeSessions = true,
   }) async {
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'reset_password',
         extra: {
@@ -514,27 +631,27 @@ class SshAdminController extends ChangeNotifier {
           'revoke_sessions': revokeSessions,
         },
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
     });
   }
 
   Future<void> kickUser(String username, {bool revokeTokens = true}) async {
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'kick_user',
         extra: {'username': username, 'revoke_tokens': revokeTokens},
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
     });
   }
 
   Future<void> deleteUser(String username) async {
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'delete_user',
         extra: {'username': username},
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
     });
   }
 
@@ -545,7 +662,7 @@ class SshAdminController extends ChangeNotifier {
     bool? forcePreventScreenshot,
     bool? forcePreventScreenRecording,
   }) async {
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'set_features',
         extra: {
@@ -556,7 +673,7 @@ class SshAdminController extends ChangeNotifier {
           'force_prevent_screen_recording': ?forcePreventScreenRecording,
         },
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
     });
   }
 
@@ -565,7 +682,7 @@ class SshAdminController extends ChangeNotifier {
     bool? forcePreventScreenshot,
     bool? forcePreventScreenRecording,
   }) async {
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'set_user_security',
         extra: {
@@ -574,17 +691,17 @@ class SshAdminController extends ChangeNotifier {
           'force_prevent_screen_recording': ?forcePreventScreenRecording,
         },
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
     });
   }
 
   Future<void> dissolveGroup(String groupId) async {
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'dissolve_group',
         extra: {'group_id': groupId},
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
     });
   }
 
@@ -592,7 +709,7 @@ class SshAdminController extends ChangeNotifier {
     bool clearAllPending = false,
     bool clearAllAttachments = false,
   }) async {
-    return _runMutation(() async {
+    return _runMutation((client, seq) async {
       final data = await _invokeAgent(
         'cleanup_storage',
         extra: {
@@ -600,7 +717,7 @@ class SshAdminController extends ChangeNotifier {
           'clear_all_attachments': clearAllAttachments,
         },
       );
-      _snapshot = DashboardSnapshot.fromJson(data);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
       return (data['cleanup_summary'] as Map<String, dynamic>?) ?? const {};
     });
   }
@@ -615,7 +732,7 @@ class SshAdminController extends ChangeNotifier {
     final unit = unitOverride ?? profile.serviceName;
     validateSafeServiceName(unit);
 
-    await _runMutation(() async {
+    await _runMutation((client, seq) async {
       final cmd =
           'if [ "\$(id -u)" = "0" ]; then systemctl $action -- $unit; '
           'else sudo -n systemctl $action -- $unit; fi';
@@ -632,27 +749,39 @@ class SshAdminController extends ChangeNotifier {
         );
       }
       await Future<void>.delayed(const Duration(milliseconds: 800));
+      if (_disposed || !identical(_ssh, client) || seq != _snapshotSeq) return;
       final data = await _invokeAgent('snapshot');
-      _snapshot = DashboardSnapshot.fromJson(data);
-      await fetchServiceLogs(lines: 120);
+      _applySnapshotIfCurrent(data, client: client, seq: seq);
+      if (!_disposed && identical(_ssh, client) && seq == _snapshotSeq) {
+        await fetchServiceLogs(lines: _preferredLogLines);
+      }
     });
   }
 
-  /// 拉取 systemd 服务最近运行日志。
-  Future<void> fetchServiceLogs({int lines = 120}) async {
+  /// 拉取 systemd 服务最近运行日志（带序号与连接一致性守卫，防并发乱序与断连回写）。
+  Future<void> fetchServiceLogs({int? lines}) async {
     final profile = _activeProfile;
-    if (profile == null || !isConnected) return;
+    final client = _ssh;
+    if (profile == null || !isConnected || client == null || _disposed) return;
     final unit = profile.serviceName;
     validateSafeServiceName(unit);
+    final count = (lines ?? _preferredLogLines).clamp(20, 1000);
+    _preferredLogLines = count;
+    final reqSeq = ++_logsSeq;
     _loadingLogs = true;
     notifyListeners();
     try {
-      final count = lines.clamp(20, 1000);
       final cmd =
           'if [ "\$(id -u)" = "0" ]; then journalctl -u $unit -n $count --no-pager -o short-iso; '
           'else sudo -n journalctl -u $unit -n $count --no-pager -o short-iso 2>/dev/null || '
           'journalctl -u $unit -n $count --no-pager -o short-iso; fi';
       final res = await _execRaw(cmd, timeout: const Duration(seconds: 20));
+      if (_disposed ||
+          !isConnected ||
+          !identical(_ssh, client) ||
+          reqSeq != _logsSeq) {
+        return;
+      }
       final out = res.stdout.trim();
       _serviceLogs = out.isNotEmpty
           ? out
@@ -660,18 +789,16 @@ class SshAdminController extends ChangeNotifier {
               ? '无法读取日志：${res.stderr.trim()}'
               : '（暂无服务日志输出）');
     } finally {
-      _loadingLogs = false;
-      notifyListeners();
+      if (reqSeq == _logsSeq) {
+        _loadingLogs = false;
+        notifyListeners();
+      }
     }
   }
 
-  /// 在线安全备份 SQLite 数据库并通过 SFTP 流式下载到本地路径，完成后自动清理远程临时文件。
+  /// 在线安全备份 SQLite 数据库并通过 SFTP 流式下载到本地临时 `.part` 文件，成功后原子重命名，失败自动删除残缺文件。
   Future<int> downloadDatabaseBackup(String localSavePath) async {
-    final client = _ssh;
-    if (client == null || client.isClosed) {
-      throw const AdminOperationException('当前未连接到服务器');
-    }
-    return _runMutation(() async {
+    return _runMutation((client, seq) async {
       final profile = _activeProfile;
       if (profile == null) {
         throw const AdminOperationException('尚未选择服务器配置');
@@ -701,7 +828,9 @@ class SshAdminController extends ChangeNotifier {
         // 严禁对未通过严格路径校验的远端路径调用 sftp.remove，防止异常响应或软链引发越权/误删
         throw const AdminOperationException('生成远程数据库快照失败（路径校验未通过）');
       }
+      final partFile = File('$localSavePath.part');
       var downloadedBytes = 0;
+      var committedLocal = false;
       SftpClient? sftp;
       var removedViaSftp = false;
       try {
@@ -711,7 +840,7 @@ class SshAdminController extends ChangeNotifier {
           mode: SftpFileOpenMode.read,
         );
         try {
-          final sink = File(localSavePath).openWrite();
+          final sink = partFile.openWrite();
           try {
             await for (final chunk in remoteFile.read()) {
               sink.add(chunk);
@@ -724,7 +853,20 @@ class SshAdminController extends ChangeNotifier {
         } finally {
           await remoteFile.close();
         }
+        final targetFile = File(localSavePath);
+        if (await targetFile.exists()) {
+          await targetFile.delete();
+        }
+        await partFile.rename(localSavePath);
+        committedLocal = true;
       } finally {
+        if (!committedLocal) {
+          try {
+            if (await partFile.exists()) {
+              await partFile.delete();
+            }
+          } catch (_) {}
+        }
         if (sftp != null) {
           try {
             await sftp.remove(remotePath);

@@ -379,7 +379,7 @@ def upsert_key_bundle_and_opks(
 ) -> dict[str, int]:
     """更新用户主公钥包（含 Last-Resort Kyber 与能力声明）并批量入库一次性预钥池。"""
     cap_json = json.dumps(capabilities or {}, ensure_ascii=False)
-    with get_conn() as conn:
+    with get_conn(immediate=True) as conn:
         existing = conn.execute(
             "SELECT identity_pub FROM key_bundles WHERE user_id = ?",
             (user_id,),
@@ -946,7 +946,7 @@ def delete_user_cascade(username: str) -> dict:
 
     affected_groups: list[dict] = []
     att_ids: list[str] = []
-    with get_conn() as conn:
+    with get_conn(immediate=True) as conn:
         row = conn.execute(
             "SELECT id, username FROM users WHERE username = ?",
             (target_name,),
@@ -1002,6 +1002,18 @@ def delete_user_cascade(username: str) -> dict:
                 ).fetchall()
             ]
             if not remain:
+                grp_att_ids = [
+                    r["id"]
+                    for r in conn.execute(
+                        "SELECT id FROM attachments WHERE target_group_id = ?",
+                        (gid,),
+                    ).fetchall()
+                ]
+                att_ids.extend(grp_att_ids)
+                conn.execute(
+                    "DELETE FROM attachments WHERE target_group_id = ?",
+                    (gid,),
+                )
                 conn.execute(
                     "DELETE FROM pending_messages WHERE group_id = ?",
                     (gid,),
@@ -1042,7 +1054,7 @@ def delete_user_cascade(username: str) -> dict:
 def kick_user_sessions(username: str, *, revoke_tokens: bool = True) -> dict:
     """强制将指定用户踢下线（可选同时吊销所有登录令牌）。"""
     target_name = username.strip()
-    with get_conn() as conn:
+    with get_conn(immediate=True) as conn:
         row = conn.execute(
             "SELECT id, username FROM users WHERE username = ?",
             (target_name,),
@@ -1063,9 +1075,10 @@ def kick_user_sessions(username: str, *, revoke_tokens: bool = True) -> dict:
 
 
 def dissolve_group_by_id(group_id: str) -> dict:
-    """管理员强制解散群聊，清理该群未投递密文并通知在线成员移除会话。"""
+    """管理员强制解散群聊，清理该群未投递密文与群附件并通知在线成员移除会话。"""
     gid = group_id.strip()
-    with get_conn() as conn:
+    att_ids: list[str] = []
+    with get_conn(immediate=True) as conn:
         g = conn.execute(
             "SELECT id, name FROM groups WHERE id = ?",
             (gid,),
@@ -1079,6 +1092,14 @@ def dissolve_group_by_id(group_id: str) -> dict:
                 (gid,),
             ).fetchall()
         ]
+        att_ids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM attachments WHERE target_group_id = ?",
+                (gid,),
+            ).fetchall()
+        ]
+        conn.execute("DELETE FROM attachments WHERE target_group_id = ?", (gid,))
         cur_pm = conn.execute(
             "DELETE FROM pending_messages WHERE group_id = ?",
             (gid,),
@@ -1090,11 +1111,17 @@ def dissolve_group_by_id(group_id: str) -> dict:
             {"group_id": gid, "member_ids": member_ids},
             conn=conn,
         )
+    for att_id in att_ids:
+        try:
+            (ATTACHMENTS_DIR / f"{att_id}.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
     return {
         "group_id": gid,
         "name": g["name"],
         "notified_members": len(member_ids),
         "cleared_pending": cur_pm.rowcount,
+        "removed_attachments": len(att_ids),
     }
 
 

@@ -955,6 +955,7 @@ class _ChatPageState extends State<ChatPage> {
                   file: tmpFile,
                   title: fileName,
                   deleteFileOnDispose: true,
+                  client: widget.client,
                   onSave: (feedbackCtx) => _saveVideoFileToGallery(
                     tmpFile.path,
                     feedbackContext: feedbackCtx,
