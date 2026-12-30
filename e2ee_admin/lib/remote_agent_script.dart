@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
@@ -48,9 +49,38 @@ def respond(ok: bool, data=None, error: str | None = None) -> None:
     sys.stdout.flush()
 
 
+def _validate_username(raw_username: str) -> str:
+    """统一校验用户名：1~64 字符，禁止任何空白符与控制字符（含 C0、DEL 与 C1）。"""
+    username = raw_username.strip()
+    if (
+        not username
+        or len(username) > 64
+        or any(
+            c.isspace()
+            or ord(c) < 32
+            or 127 <= ord(c) <= 159
+            or unicodedata.category(c).startswith("C")
+            for c in username
+        )
+    ):
+        raise ValueError("用户名格式无效（需为 1~64 位且不能包含空白或控制字符）")
+    return username
+
+
+def _normalize_service_unit(unit: str) -> str:
+    cleaned = unit.strip()
+    if cleaned and not cleaned.endswith(".service"):
+        return f"{cleaned}.service"
+    return cleaned
+
+
 def open_db(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     if read_only and db_path.is_file():
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=8.0)
+        conn = sqlite3.connect(
+            f"{db_path.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=8.0,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 8000")
         return conn
@@ -191,12 +221,13 @@ def read_uptime_and_mem() -> tuple[str, str, int, int]:
 
 
 def check_unit(unit: str) -> tuple[bool, str, str]:
+    normalized = _normalize_service_unit(unit)
     try:
         p = subprocess.run(
             [
                 "systemctl",
                 "show",
-                unit,
+                normalized,
                 "--property=ActiveState,SubState,ActiveEnterTimestamp",
             ],
             capture_output=True,
@@ -428,10 +459,12 @@ def main() -> None:
         if action == "create_user":
             from app.security import hash_password
 
-            username = str(req.get("username") or "").strip()
+            raw_username = str(req.get("username") or "")
             password = str(req.get("password") or "")
-            if not username:
-                respond(False, error="用户名不能为空")
+            try:
+                username = _validate_username(raw_username)
+            except ValueError as exc:
+                respond(False, error=str(exc))
                 return
             if len(password) < 8:
                 respond(False, error="密码长度至少需要 8 位")
@@ -760,6 +793,7 @@ def main() -> None:
                 "removed_sessions": int(removed_sess),
                 "removed_pending": int(removed_pm),
                 "removed_attachments": len(removed_att_ids),
+                "removed_orphan_files": orphan_files,
                 "removed_orphans": orphan_files,
             }
             respond(True, data=snap)
@@ -789,16 +823,17 @@ def main() -> None:
                     0o640,
                 )
                 try:
-                    try:
-                        os.fchmod(fd, 0o640)
-                    except OSError:
-                        pass
+                    if hasattr(os, "fchmod"):
+                        try:
+                            os.fchmod(fd, 0o640)
+                        except OSError:
+                            pass
                 finally:
                     os.close(fd)
-                # 只读模式打开源库，避免争抢写锁及非 root 只读用户失败
+                # 只读模式打开源库（使用 Path.as_uri 正确编码路径字符），避免争抢写锁及非 root 只读用户失败
                 with closing(
                     sqlite3.connect(
-                        f"file:{db_path}?mode=ro",
+                        f"{db_path.resolve().as_uri()}?mode=ro",
                         uri=True,
                         timeout=10.0,
                     )

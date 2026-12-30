@@ -122,6 +122,10 @@ String friendlyErrorMessage(
         return '未获得相机权限，请在系统设置中允许访问相机';
       case 'photo_access_denied':
         return '未获得相册权限，请在系统设置中允许访问相册';
+      case 'AUTH_CANCELED':
+        return '已取消生物识别验证';
+      case 'AUTH_LOCKOUT':
+        return '生物识别失败次数过多已暂时锁定，请稍后再试或使用本地主密码';
       case 'AUTH_FAILED':
         return '生物验证未通过或已取消';
       case 'KEY_INVALIDATED':

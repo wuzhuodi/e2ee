@@ -4,7 +4,24 @@ import 'package:e2ee_admin/profile_store.dart';
 import 'package:e2ee_admin/ssh_admin_controller.dart';
 import 'package:e2ee_admin/update_checker.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _FakeHttpClient extends http.BaseClient {
+  _FakeHttpClient(this._handler);
+  final Future<http.Response> Function(http.BaseRequest req) _handler;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final resp = await _handler(request);
+    return http.StreamedResponse(
+      Stream.value(resp.bodyBytes),
+      resp.statusCode,
+      headers: resp.headers,
+      request: resp.request ?? request,
+    );
+  }
+}
 
 class _FailingSecretStorage implements AdminSecretStorage {
   @override
@@ -137,5 +154,64 @@ void main() {
   test('M-29: UpdateChecker handles SemVer prerelease order correctly', () {
     expect(UpdateChecker.compareVersions('v1.4.0', '1.4.0-rc.3'), 1);
     expect(UpdateChecker.compareVersions('1.4.0-rc.2', '1.4.0-rc.3'), -1);
+  });
+
+  test('P1-13: upsertProfile and deleteProfile roll back in-memory state when persistence fails', () async {
+    final failingCtrl = SshAdminController(
+      profileStore: ProfileStore(secretStorage: _FailingSecretStorage()),
+    );
+    const p1 = ServerProfile(
+      id: 'srv-1',
+      name: 'Test Server',
+      host: '203.0.113.10',
+      rememberSecret: true,
+    );
+    await expectLater(
+      failingCtrl.upsertProfile(p1, secret: 's3cr3t'),
+      throwsA(isA<AdminOperationException>()),
+    );
+    expect(failingCtrl.profiles, isEmpty);
+
+    // 先在正常存储下保存一条配置，再模拟删除密钥失败应回滚删除
+    final mem = _MemSecretStorage();
+    final okStore = ProfileStore(secretStorage: mem);
+    final okCtrl = SshAdminController(profileStore: okStore);
+    await okCtrl.upsertProfile(p1, secret: 's3cr3t');
+    expect(okCtrl.profiles.length, 1);
+
+    final failingDelCtrl = SshAdminController(
+      profileStore: ProfileStore(secretStorage: _FailingSecretStorage()),
+    );
+    await failingDelCtrl.init();
+    expect(failingDelCtrl.profiles.length, 1);
+    await expectLater(
+      failingDelCtrl.deleteProfile('srv-1'),
+      throwsA(isA<AdminOperationException>()),
+    );
+    expect(failingDelCtrl.profiles.length, 1);
+    expect(failingDelCtrl.profiles.first.id, 'srv-1');
+  });
+
+  test('P2-11: admin UpdateChecker rejects cross-repo GitHub web redirect path', () async {
+    final client = _FakeHttpClient((req) async {
+      if (req.url.host == 'api.github.com') {
+        return http.Response('rate limited', 403);
+      }
+      return http.Response(
+        '<html></html>',
+        200,
+        request: http.Request(
+          'GET',
+          Uri.parse('https://github.com/evil/other/releases/tag/v9.9.9'),
+        ),
+      );
+    });
+    final res = await UpdateChecker.checkLatestRelease(
+      currentVersion: '1.4.0',
+      repo: 'wuzhuodi/e2ee',
+      httpClient: client,
+    );
+    expect(res.hasUpdate, isFalse);
+    expect(res.latestRelease, isNull);
   });
 }

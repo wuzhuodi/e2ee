@@ -260,17 +260,24 @@
             自动获取最新正式版安装包
             <span id="release-date" style="color: var(--text-muted); margin-left: 8px;">同步自 GitHub Releases</span>
           </div>
-          <a class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee/releases" target="_blank" rel="noopener">前往 GitHub Releases →</a>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <a id="sha256-link" class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">SHA-256 校验文件</a>
+            <a class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee/releases" target="_blank" rel="noopener">前往 GitHub Releases →</a>
+          </div>
         </div>
 
         <div class="grid-4">
-          <article class="card dl-card" data-asset-name="app-release.apk">
+          <article class="card dl-card">
             <div>
               <h3>Android</h3>
-              <p>支持 Android Keystore 硬件生物解锁、系统目录保存附件与内置视频播放。</p>
-              <div class="dl-meta dl-size">app-release.apk</div>
+              <p>正式独立包名（<code>io.github.wuzhuodi.e2ee</code>），支持 Android Keystore 硬件生物解锁、系统目录保存附件与内置视频播放。首次从旧测试包名升级需卸载旧版重装。</p>
+              <div class="dl-meta" data-asset-meta="app-arm64-v8a-release.apk">主流 64 位：app-arm64-v8a-release.apk</div>
+              <div class="dl-meta" data-asset-meta="app-armeabi-v7a-release.apk">老旧 32 位：app-armeabi-v7a-release.apk</div>
             </div>
-            <a class="btn btn-primary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 APK</a>
+            <div style="display: flex; flex-direction: column; gap: 8px;">
+              <a class="btn btn-primary btn-sm dl-link" data-asset-name="app-arm64-v8a-release.apk" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 64 位 APK（推荐）</a>
+              <a class="btn btn-secondary btn-sm dl-link" data-asset-name="app-armeabi-v7a-release.apk" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 32 位兼容 APK</a>
+            </div>
           </article>
 
           <article class="card dl-card" data-asset-name="e2ee_app-windows.zip">

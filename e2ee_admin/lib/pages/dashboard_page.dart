@@ -668,10 +668,13 @@ class _DashboardPageState extends State<DashboardPage> {
         clearAllPending: clearAllPending,
         clearAllAttachments: clearAllAttachments,
       );
+      final removedOrphans =
+          summary['removed_orphan_files'] ?? summary['removed_orphans'] ?? 0;
       _snack(
         '清理完成：过期会话 ${summary['removed_sessions'] ?? 0} 条，'
         '离线密文 ${summary['removed_pending'] ?? 0} 条，'
-        '加密附件 ${summary['removed_attachments'] ?? 0} 个',
+        '加密附件 ${summary['removed_attachments'] ?? 0} 个，'
+        '残留附件文件 $removedOrphans 个',
       );
     } catch (e) {
       _snack(friendlyAdminError(e, fallback: '清理失败'));
@@ -1639,7 +1642,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '聊天后端服务 ($serviceName.service)：${ov.chatServiceStatus}',
+                                  '聊天后端服务 (${serviceName.endsWith('.service') ? serviceName : '$serviceName.service'})：${ov.chatServiceStatus}',
                                   style: const TextStyle(
                                     fontWeight: FontWeight.w600,
                                   ),

@@ -4,23 +4,29 @@ import Security
 import UIKit
 import UserNotifications
 
-private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate {
+private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
   private var onFinish: ((Bool) -> Void)?
 
   init(onFinish: @escaping (Bool) -> Void) {
     self.onFinish = onFinish
   }
 
-  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-    let cb = onFinish
+  func finish(_ saved: Bool) {
+    guard let cb = onFinish else { return }
     onFinish = nil
-    cb?(true)
+    cb(saved)
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    finish(true)
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-    let cb = onFinish
-    onFinish = nil
-    cb?(false)
+    finish(false)
+  }
+
+  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    finish(false)
   }
 }
 
@@ -95,46 +101,147 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate {
         guard let self = self,
               let args = call.arguments as? [String: Any],
               let sourcePath = args["sourcePath"] as? String,
-              FileManager.default.fileExists(atPath: sourcePath) else {
-          result(FlutterError(code: "INVALID_ARGS", message: "待导出的源文件不存在", details: nil))
+              let resolved = self.resolveAllowedExportURL(rawPath: sourcePath) else {
+          result(FlutterError(code: "INVALID_ARGS", message: "待导出的源文件不存在或不在允许的临时目录中", details: nil))
           return
         }
+        let requestedFileName = args["fileName"] as? String
         DispatchQueue.main.async {
           if self.activeFileExport != nil {
             result(FlutterError(code: "BUSY", message: "当前已有正在进行的文件导出操作", details: nil))
             return
           }
-          guard let presenter = self.topViewController() else {
-            result(FlutterError(code: "NO_VIEW", message: "无法展示系统文件导出界面", details: nil))
+          guard let presenter = self.topViewController(),
+                presenter.presentedViewController == nil,
+                !presenter.isBeingDismissed else {
+            result(FlutterError(code: "NO_VIEW", message: "无法展示系统文件导出界面，请稍后重试", details: nil))
             return
           }
-          let fileUrl = URL(fileURLWithPath: sourcePath)
-          let picker: UIDocumentPickerViewController
-          if #available(iOS 14.0, *) {
-            picker = UIDocumentPickerViewController(forExporting: [fileUrl], asCopy: true)
-          } else {
-            picker = UIDocumentPickerViewController(url: fileUrl, in: .exportToService)
-          }
+          let safeName = self.sanitizeExportFileName(requestedFileName)
+          let staged = self.stageFileForExport(
+            sourceUrl: resolved.fileUrl,
+            previewDir: resolved.previewDir,
+            fileName: safeName
+          )
+          let exportUrl = staged?.exportUrl ?? resolved.fileUrl
+          let stagingDir = staged?.stagingDir
+          let picker = UIDocumentPickerViewController(forExporting: [exportUrl], asCopy: true)
           let coordinator = FileExportCoordinator { [weak self] saved in
+            if let dir = stagingDir {
+              try? FileManager.default.removeItem(at: dir)
+            }
             self?.activeFileExport = nil
             result(saved)
           }
           self.activeFileExport = coordinator
           picker.delegate = coordinator
+          picker.presentationController?.delegate = coordinator
           picker.shouldShowFileExtensions = true
+          if let popover = picker.popoverPresentationController {
+            popover.sourceView = presenter.view
+            let bounds = presenter.view.bounds
+            popover.sourceRect = CGRect(x: bounds.midX, y: bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+          }
           presenter.present(picker, animated: true, completion: nil)
         }
       }
     }
   }
 
+  /// 校验待导出文件必须位于应用专属临时预览目录（同时兼容 path_provider 的 Caches/e2ee_preview 与 tmp/e2ee_preview）。
+  private func resolveAllowedExportURL(rawPath: String) -> (fileUrl: URL, previewDir: URL)? {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let fm = FileManager.default
+    var allowedRoots: [URL] = []
+    if let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+      allowedRoots.append(
+        cachesDir.appendingPathComponent("e2ee_preview", isDirectory: true)
+          .resolvingSymlinksInPath()
+          .standardizedFileURL
+      )
+    }
+    allowedRoots.append(
+      fm.temporaryDirectory.appendingPathComponent("e2ee_preview", isDirectory: true)
+        .resolvingSymlinksInPath()
+        .standardizedFileURL
+    )
+    let candidate = URL(fileURLWithPath: trimmed)
+      .resolvingSymlinksInPath()
+      .standardizedFileURL
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue else {
+      return nil
+    }
+    for root in allowedRoots {
+      let prefix = root.path.hasSuffix("/") ? root.path : (root.path + "/")
+      if candidate.path.hasPrefix(prefix) {
+        return (candidate, root)
+      }
+    }
+    return nil
+  }
+
+  private func sanitizeExportFileName(_ rawName: String?) -> String {
+    let trimmed = (rawName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let base = (trimmed as NSString).lastPathComponent
+    var cleaned = base
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "\\", with: "_")
+      .replacingOccurrences(of: "\0", with: "_")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    while cleaned.hasPrefix(".") {
+      cleaned.removeFirst()
+    }
+    if cleaned.isEmpty {
+      return "attachment.bin"
+    }
+    if cleaned.count > 120 {
+      let ext = (cleaned as NSString).pathExtension
+      let stem = (cleaned as NSString).deletingPathExtension
+      if !ext.isEmpty && ext.count <= 16 {
+        let maxStem = max(1, 120 - ext.count - 1)
+        cleaned = String(stem.prefix(maxStem)) + "." + ext
+      } else {
+        cleaned = String(cleaned.prefix(120))
+      }
+    }
+    return cleaned
+  }
+
+  private func stageFileForExport(sourceUrl: URL, previewDir: URL, fileName: String) -> (exportUrl: URL, stagingDir: URL)? {
+    let fm = FileManager.default
+    let stagingDir = previewDir.appendingPathComponent("export_\(UUID().uuidString)", isDirectory: true)
+    let exportUrl = stagingDir.appendingPathComponent(fileName, isDirectory: false)
+    do {
+      try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true, attributes: nil)
+      do {
+        try fm.linkItem(at: sourceUrl, to: exportUrl)
+      } catch {
+        try fm.copyItem(at: sourceUrl, to: exportUrl)
+      }
+      return (exportUrl, stagingDir)
+    } catch {
+      try? fm.removeItem(at: stagingDir)
+      return nil
+    }
+  }
+
   private func topViewController() -> UIViewController? {
-    let keyWindow = UIApplication.shared.connectedScenes
+    let windowScenes = UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
-      .flatMap { $0.windows }
-      .first { $0.isKeyWindow }
-    var top = keyWindow?.rootViewController
+    let activeScene = windowScenes.first { $0.activationState == .foregroundActive }
+      ?? windowScenes.first { $0.activationState == .foregroundInactive }
+      ?? windowScenes.first
+    let targetWindow = activeScene?.windows.first { $0.isKeyWindow }
+      ?? activeScene?.windows.first { !$0.isHidden }
+      ?? activeScene?.windows.first
+    var top = targetWindow?.rootViewController
     while let presented = top?.presentedViewController {
+      if presented.isBeingDismissed {
+        break
+      }
       top = presented
     }
     return top
@@ -164,10 +271,24 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate {
         }
         guard let self = self else { return }
         if !ok {
+          let laCode = (evalError as? LAError)?.code
+          let errCode: String
+          let errMsg: String
+          switch laCode {
+          case .userCancel, .appCancel, .systemCancel:
+            errCode = "AUTH_CANCELED"
+            errMsg = "已取消生物验证，未启用"
+          case .biometryLockout:
+            errCode = "AUTH_LOCKOUT"
+            errMsg = "生物验证失败次数过多已暂时锁定，请稍后再试"
+          default:
+            errCode = "AUTH_FAILED"
+            errMsg = "生物验证未通过，未启用"
+          }
           DispatchQueue.main.async {
             result(FlutterError(
-              code: "AUTH_FAILED",
-              message: "生物验证未通过或已取消",
+              code: errCode,
+              message: errMsg,
               details: evalError?.localizedDescription
             ))
           }
@@ -240,7 +361,9 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate {
               message: "检测到设备生物特征变更，生物解锁密钥已自动失效",
               details: nil
             ))
-          } else if status == errSecUserCanceled || status == errSecAuthFailed || status == errSecInteractionNotAllowed {
+          } else if status == errSecUserCanceled {
+            result(FlutterError(code: "AUTH_CANCELED", message: "已取消生物验证", details: nil))
+          } else if status == errSecAuthFailed || status == errSecInteractionNotAllowed {
             result(FlutterError(code: "AUTH_FAILED", message: "生物验证未通过或已取消", details: nil))
           } else {
             result(FlutterError(

@@ -65,6 +65,8 @@ class SshAdminController extends ChangeNotifier {
       _profileStore.readRememberedSecret(profileId);
 
   Future<void> upsertProfile(ServerProfile profile, {String? secret}) async {
+    final previousProfiles = _profiles;
+    final previousActive = _activeProfile;
     final next = List<ServerProfile>.of(_profiles);
     final idx = next.indexWhere((p) => p.id == profile.id);
     if (idx >= 0) {
@@ -72,7 +74,6 @@ class SshAdminController extends ChangeNotifier {
     } else {
       next.insert(0, profile);
     }
-    _profiles = next;
     try {
       await _profileStore.saveProfiles(next);
       await _profileStore.saveLastProfileId(profile.id);
@@ -81,19 +82,29 @@ class SshAdminController extends ChangeNotifier {
       } else if (!profile.rememberSecret) {
         await _profileStore.deleteRememberedSecret(profile.id);
       }
+      _profiles = next;
       if (_activeProfile?.id == profile.id) {
         _activeProfile = profile;
       }
+    } catch (_) {
+      _profiles = previousProfiles;
+      _activeProfile = previousActive;
+      rethrow;
     } finally {
       notifyListeners();
     }
   }
 
   Future<void> deleteProfile(String profileId) async {
-    _profiles = _profiles.where((p) => p.id != profileId).toList();
+    final previousProfiles = _profiles;
+    final next = _profiles.where((p) => p.id != profileId).toList();
     try {
-      await _profileStore.saveProfiles(_profiles);
+      await _profileStore.saveProfiles(next);
       await _profileStore.deleteRememberedSecret(profileId);
+      _profiles = next;
+    } catch (_) {
+      _profiles = previousProfiles;
+      rethrow;
     } finally {
       notifyListeners();
     }
@@ -296,13 +307,17 @@ class SshAdminController extends ChangeNotifier {
         }).catchError((_) {}),
       );
 
-      // 先校验远端代理与部署路径完全可用，成功后再持久化配置并切换至控制台页，防止初始化失败销毁连接页报错提示
+      // 先校验远端代理与部署路径完全可用，成功后再持久化配置并预拉取日志，最后切入控制台页
       await refreshSnapshot();
       await upsertProfile(normalizedProfile, secret: secret);
+      try {
+        await fetchServiceLogs(lines: 120);
+      } catch (logErr) {
+        _serviceLogs = '初始读取服务日志失败：$logErr';
+      }
       _ready = true;
-      notifyListeners();
-      await fetchServiceLogs(lines: 120);
       _configureAutoRefreshTimer();
+      notifyListeners();
     } catch (e) {
       client?.close();
       socket?.destroy();
@@ -679,8 +694,10 @@ class SshAdminController extends ChangeNotifier {
         throw const AdminOperationException('生成远程数据库快照失败（路径校验未通过）');
       }
       var downloadedBytes = 0;
-      final sftp = await client.sftp();
+      SftpClient? sftp;
+      var removedViaSftp = false;
       try {
+        sftp = await client.sftp();
         final remoteFile = await sftp.open(
           remotePath,
           mode: SftpFileOpenMode.read,
@@ -700,10 +717,25 @@ class SshAdminController extends ChangeNotifier {
           await remoteFile.close();
         }
       } finally {
-        try {
-          await sftp.remove(remotePath);
-        } catch (_) {}
-        sftp.close();
+        if (sftp != null) {
+          try {
+            await sftp.remove(remotePath);
+            removedViaSftp = true;
+          } catch (_) {}
+          try {
+            sftp.close();
+          } catch (_) {}
+        }
+        if (!removedViaSftp) {
+          // 仅对已通过严格正则校验的 remotePath 走短 SSH 命令兜底删除，防止 SFTP 失败残留远端备份
+          final escapedPath = remotePath.replaceAll("'", "'\\''");
+          try {
+            await _execRaw(
+              "rm -f -- '$escapedPath'",
+              timeout: const Duration(seconds: 8),
+            );
+          } catch (_) {}
+        }
       }
       return downloadedBytes;
     });

@@ -6,6 +6,17 @@ import logging
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+try:
+    from starlette.websockets import WebSocketDisconnected as _StarletteWSDisconnected
+except ImportError:
+    _StarletteWSDisconnected = None  # type: ignore[assignment]
+
+_WS_DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (
+    (WebSocketDisconnect, _StarletteWSDisconnected)
+    if _StarletteWSDisconnected is not None
+    else (WebSocketDisconnect,)
+)
+
 from . import security
 from .db import (
     get_conn,
@@ -339,6 +350,7 @@ async def handle_ws(
         await asyncio.to_thread(set_user_online_db, user_id, True)
     except Exception:
         pass
+    announced_online = False
     try:
         features = await asyncio.to_thread(
             get_effective_server_features_for_user, user_id
@@ -362,6 +374,7 @@ async def handle_ws(
             if not sent_ok:
                 return
         await broadcast_presence(user_id, username, True)
+        announced_online = True
         # 上线先推送离线密文
         await _deliver_pending(user_id, ws)
         while True:
@@ -376,8 +389,14 @@ async def handle_ws(
             if not isinstance(data, dict):
                 continue
             await _handle_client_message(ws, user_id, username, data)
-    except WebSocketDisconnect:
+    except _WS_DISCONNECT_ERRORS:
         pass
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "disconnect" in msg or "not connected" in msg or "close" in msg:
+            pass
+        else:
+            logger.exception("websocket runtime error for user=%s", username)
     except Exception:
         logger.exception("websocket error for user=%s", username)
     finally:
@@ -387,10 +406,11 @@ async def handle_ws(
                 await asyncio.to_thread(set_user_online_db, user_id, False)
             except Exception:
                 pass
-            try:
-                await broadcast_presence(user_id, username, False)
-            except Exception:
-                pass
+            if announced_online:
+                try:
+                    await broadcast_presence(user_id, username, False)
+                except Exception:
+                    pass
 
 
 async def _handle_client_message(

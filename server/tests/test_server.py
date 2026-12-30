@@ -958,3 +958,87 @@ def test_full_audit_remediation_server(isolated_env, tmp_path):
                 "password": "StrongPass123!",
             }
         )
+
+
+def test_round4_audit_regressions(isolated_env, monkeypatch, caplog):
+    """验证第四轮复审关键修复：P1-2/P1-3/P1-5/P2-3/P2-5。"""
+    client, _, _ = isolated_env
+    tok_alice = _login(client, "alice")
+    tok_bob = _login(client, "bob")
+
+    # P2-3: _validate_username 拦截 DEL (0x7F) 与 C1 控制字符 (0x80-0x9F)
+    for bad_name in ("bad\x7fname", "bad\x85name", "bad\x9bname"):
+        with pytest.raises(ValueError):
+            manage_mod._validate_username(bad_name)
+
+    # P2-5: X-Attachment-Target-User / Target-Group 超过 64 字符返回 400（不静默截断）
+    r_too_long_user = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-User": "a" * 65,
+        },
+        content=b"abc",
+    )
+    assert r_too_long_user.status_code == 400
+    r_too_long_grp = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-Group": "g" * 65,
+        },
+        content=b"abc",
+    )
+    assert r_too_long_grp.status_code == 400
+
+    # P1-3: 连续被拒绝的非法目标上传不消耗正常上传限流次数（阈值 20 次）
+    for _ in range(25):
+        r_reject = client.post(
+            "/api/attachments",
+            headers={
+                "Authorization": f"Bearer {tok_alice}",
+                "X-Attachment-Target-User": "ghost_does_not_exist",
+            },
+            content=b"noop",
+        )
+        assert r_reject.status_code == 404
+
+    r_ok = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-User": "bob",
+        },
+        content=b"valid-payload",
+    )
+    assert r_ok.status_code == 200
+    att_id = r_ok.json()["id"]
+
+    # P1-5: 超过 7 天保留期的附件即便尚未运行定时清理，下载也必须立即返回 404
+    with db_mod.get_conn() as conn:
+        conn.execute(
+            "UPDATE attachments SET created_at = datetime('now', '-8 days') WHERE id = ?",
+            (att_id,),
+        )
+    r_expired = client.get(
+        f"/api/attachments/{att_id}",
+        headers={"Authorization": f"Bearer {tok_bob}"},
+    )
+    assert r_expired.status_code == 404
+
+    # P1-2: 服务端主动登出踢下活跃 WS 连接时，不应记录未捕获异常堆栈
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="uvicorn"):
+        with client.websocket_connect("/ws") as ws_bob:
+            ws_bob.send_text(json.dumps({"type": "auth", "token": tok_bob}))
+            assert json.loads(ws_bob.receive_text())["type"] == "auth_ok"
+            lo = client.post(
+                "/api/logout", headers={"Authorization": f"Bearer {tok_bob}"}
+            )
+            assert lo.status_code == 200
+            with pytest.raises(Exception):
+                ws_bob.receive_text()
+    ws_errors = [
+        rec for rec in caplog.records if "websocket error" in rec.getMessage()
+    ]
+    assert ws_errors == []

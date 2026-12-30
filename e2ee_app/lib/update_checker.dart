@@ -362,7 +362,7 @@ class UpdateChecker {
       } catch (_) {}
     }
 
-    // 兜底从重定向后的最终 URL（严格限定 https://github.com/.../releases/tag/<tag>）提取 Latest 标签；
+    // 兜底从重定向后的最终 URL（严格限定 https://github.com/<repo>/releases/tag/<tag>）提取 Latest 标签；
     // 若仓库无任何正式版，GitHub 会跳转到 /releases（不含 /releases/tag/），此时视作无更新。
     if (tagName.isEmpty) {
       final finalUri = webResp.request?.url;
@@ -370,11 +370,10 @@ class UpdateChecker {
           finalUri.scheme.toLowerCase() == 'https' &&
           finalUri.host.toLowerCase() == 'github.com') {
         final finalPath = finalUri.path;
-        const marker = '/releases/tag/';
-        final idx = finalPath.indexOf(marker);
-        if (idx >= 0) {
+        final expectedPrefix = '/${repo.toLowerCase()}/releases/tag/';
+        if (finalPath.toLowerCase().startsWith(expectedPrefix)) {
           final rest =
-              finalPath.substring(idx + marker.length).split('/').first;
+              finalPath.substring(expectedPrefix.length).split('/').first;
           tagName = Uri.decodeComponent(rest).trim();
         }
       }
@@ -619,5 +618,55 @@ class UpdateChecker {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('无法直接打开浏览器，已将下载链接复制到剪贴板')),
     );
+  }
+
+  /// 服务端返回 426 / 4426 要求强制升级时调用：一键检查最新正式版并弹出更新对话框，未命中时引导至 GitHub Releases。
+  static Future<void> promptUpgradeCheck(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    const releasesUrl = 'https://github.com/$kGitHubRepo/releases';
+    messenger.showSnackBar(
+      const SnackBar(
+        content: Text('正在检查最新版本...'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+    try {
+      final result = await checkLatestRelease();
+      if (!context.mounted) return;
+      messenger.hideCurrentSnackBar();
+      if (result.hasUpdate && result.latestRelease != null) {
+        await showUpdateDialog(context, result.latestRelease!);
+        return;
+      }
+      messenger.showSnackBar(
+        SnackBar(
+          content: const Text('暂未检测到更新的正式版，请前往发布页获取最新版'),
+          action: SnackBarAction(
+            label: '打开发布页',
+            onPressed: () {
+              if (context.mounted) {
+                unawaited(openReleaseUrl(context, releasesUrl));
+              }
+            },
+          ),
+        ),
+      );
+    } catch (_) {
+      if (!context.mounted) return;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: const Text('检查更新失败，请前往 GitHub 发布页手动下载最新版'),
+          action: SnackBarAction(
+            label: '打开发布页',
+            onPressed: () {
+              if (context.mounted) {
+                unawaited(openReleaseUrl(context, releasesUrl));
+              }
+            },
+          ),
+        ),
+      );
+    }
   }
 }

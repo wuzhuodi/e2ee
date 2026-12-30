@@ -301,27 +301,41 @@ class ChatDatabase {
     }
   }
 
-  /// 将旧命名空间的数据库文件（含附属文件）重命名到新命名空间；目标已存在时不覆盖，主库重命名失败向上抛出。
+  /// 将旧命名空间的数据库文件（含附属文件）重命名到新命名空间；目标已存在时不覆盖，
+  /// 主库或 -wal / -shm 任一重命名失败时尝试回滚已迁移文件并向上抛出。
   static Future<void> renameDatabaseFiles(String fromId, String toId) async {
     final fromBase = await _dbPath(fromId);
     final toBase = await _dbPath(toId);
     if (await File(toBase).exists()) return;
-    Object? primaryError;
+    final renamedSuffixes = <String>[];
+    Object? criticalError;
     for (final suffix in const ['', '-wal', '-shm', '-journal']) {
       final src = File('$fromBase$suffix');
       try {
         if (await src.exists()) {
           await src.rename('$toBase$suffix');
+          renamedSuffixes.add(suffix);
         }
       } catch (e) {
         debugPrint('迁移数据库文件失败($fromBase$suffix): $e');
-        if (suffix.isEmpty) {
-          primaryError = e;
+        if (suffix != '-journal' && criticalError == null) {
+          criticalError = e;
+          break;
         }
       }
     }
-    if (primaryError != null) {
-      throw primaryError;
+    if (criticalError != null) {
+      for (final suffix in renamedSuffixes.reversed) {
+        try {
+          final dst = File('$toBase$suffix');
+          if (await dst.exists()) {
+            await dst.rename('$fromBase$suffix');
+          }
+        } catch (rollbackErr) {
+          debugPrint('回滚数据库文件迁移失败($toBase$suffix): $rollbackErr');
+        }
+      }
+      throw criticalError;
     }
   }
 

@@ -19,6 +19,7 @@ import '../image_utils.dart';
 import '../message_payload.dart';
 import '../notifications.dart';
 import '../temp_cleanup.dart';
+import '../update_checker.dart';
 import 'video_player_page.dart';
 
 class _PendingAttachment {
@@ -1318,7 +1319,54 @@ class _ChatPageState extends State<ChatPage> {
           ),
           body: Column(
             children: [
-              if (!connected)
+              if (widget.client.upgradeRequired)
+                Material(
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.system_update,
+                          size: 16,
+                          color: Theme.of(context).colorScheme.onErrorContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.client.error ??
+                                '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onErrorContainer,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        TextButton(
+                          onPressed: () =>
+                              UpdateChecker.promptUpgradeCheck(context),
+                          style: TextButton.styleFrom(
+                            foregroundColor:
+                                Theme.of(context).colorScheme.onErrorContainer,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 28),
+                          ),
+                          child: const Text(
+                            '检查更新',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (!connected)
                 Material(
                   color: Theme.of(context).colorScheme.errorContainer,
                   child: InkWell(

@@ -7,8 +7,13 @@
 | 文件 | 用途 |
 |---|---|
 | `chat.service` | systemd 服务文件（开机自启 + 崩溃重启） |
-| `nginx-chat.conf` | Nginx 反向代理配置（HTTPS + WebSocket） |
-| `deploy.sh` | 一键部署脚本 |
+| `nginx-chat.conf` | Nginx 反向代理配置（HTTPS + WebSocket + 附件流式传输） |
+| `deploy.sh` | 一键部署/热更新脚本（服务运行中时自动重启生效） |
+| `setup_systemd.sh` | 单独安装并重启 `chat.service` 的运维脚本 |
+| `setup_nginx.sh` | 一键配置 Nginx 反向代理与 Let's Encrypt HTTPS 证书 |
+| `create_users.sh` | 安全批量创建测试/正式账号（通过 stdin 传入随机密码） |
+| `list_users.sh` | 以 `chat` 服务用户身份查看现有账号列表 |
+| `reset_users.sh` | 测试/初始化专用：按外键顺序清空旧数据、清理磁盘附件并重建账号 |
 
 ## 前置条件
 

@@ -211,6 +211,7 @@ class ChatClient extends ChangeNotifier {
   bool get connected => _connected;
   bool get reconnecting => _reconnecting;
   bool get kickedByOtherDevice => _kickedByOtherDevice;
+  bool get upgradeRequired => _upgradeRequired;
   bool get isLocked => _isLocked;
   VaultPrefs get prefs => _prefs;
   String? get error => _error;
@@ -463,11 +464,26 @@ class ChatClient extends ChangeNotifier {
     if (_lockedPendingMessages.isNotEmpty) {
       final pending = _lockedPendingMessages.values.toList();
       _lockedPendingMessages.clear();
+      final futures = <Future<void>>[];
       for (final msg in pending) {
-        final from = msg['from'] as String?;
-        final ct = msg['ciphertext'] as String?;
-        if (from == null || ct == null) continue;
-        await _decryptAndStore(from, ct, msg, suppressNotification: true);
+        final from = msg['from'];
+        final ct = msg['ciphertext'];
+        if (from is! String || ct is! String || from.isEmpty || ct.isEmpty) {
+          continue;
+        }
+        final queueKey = (msg['group_id'] is String &&
+                (msg['group_id'] as String).isNotEmpty)
+            ? 'group:${msg['group_id']}'
+            : from;
+        futures.add(
+          _enqueueInbound(
+            queueKey,
+            () => _decryptAndStore(from, ct, msg, suppressNotification: true),
+          ),
+        );
+      }
+      if (futures.isNotEmpty) {
+        await Future.wait(futures);
       }
     }
     if (_lockedPendingOverflow) {
@@ -846,6 +862,11 @@ class ChatClient extends ChangeNotifier {
     if (_kickedByOtherDevice) {
       throw Exception('该账号已在其他设备登录，请先点击顶部横幅重新接管');
     }
+    if (_upgradeRequired) {
+      throw Exception(
+        _error ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+      );
+    }
     final existing = _ensuringConnection;
     if (existing != null) {
       return existing;
@@ -1007,6 +1028,7 @@ class ChatClient extends ChangeNotifier {
       _connected = true;
       _reconnecting = false;
       _kickedByOtherDevice = false;
+      _upgradeRequired = false;
       _reconnectAttempt = 0;
       _error = null;
       _startHeartbeat();

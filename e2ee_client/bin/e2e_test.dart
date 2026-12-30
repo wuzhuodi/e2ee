@@ -68,6 +68,9 @@ Future<void> main() async {
             if (decoded is! Map<String, dynamic>) return;
             if (decoded['type'] == 'message') {
               final id = decoded['id'] as String? ?? '';
+              if (id.isNotEmpty) {
+                ws.add(jsonEncode({'type': 'ack', 'ids': [id]}));
+              }
               inbox[id] = decoded;
               final c = waiters.remove(id);
               if (c != null && !c.isCompleted) c.complete(decoded);

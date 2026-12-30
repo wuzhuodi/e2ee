@@ -43,6 +43,11 @@ chmod 644 /etc/systemd/system/chat.service
 systemctl daemon-reload
 systemctl enable chat
 
+if systemctl is-active --quiet chat; then
+    echo "==> 检测到 chat 服务正在运行，自动重启以加载最新代码"
+    systemctl restart chat
+fi
+
 echo "==> 完成！接下来手动做："
 echo "  1. 创建账号：cd $APP_DIR && sudo -u chat $VENV/bin/python manage.py create_user 用户名"
 echo "  2. 启动服务：sudo systemctl start chat"

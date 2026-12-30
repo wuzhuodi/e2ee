@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:e2ee_app/account_storage.dart';
 import 'package:e2ee_app/attachment_crypto.dart';
 import 'package:e2ee_app/db.dart';
+import 'package:e2ee_app/error_utils.dart';
 import 'package:e2ee_app/file_safety.dart';
 import 'package:e2ee_app/image_utils.dart';
 import 'package:e2ee_app/screen_security.dart';
@@ -421,6 +422,42 @@ void main() {
       expect(find.byType(ImplicitWatermarkOverlay), findsOneWidget);
       await tester.tap(find.text('Tap Me'));
       expect(tapped, isTrue);
+    });
+  });
+
+  group('Round 4 P2-11 & P2-12: UpdateChecker repo prefix & biometric error mapping', () {
+    test('P2-11: rejects web fallback redirect pointing to a different GitHub repository', () async {
+      final client = _FakeHttpClient((req) async {
+        if (req.url.host == 'api.github.com') {
+          return http.Response('rate limited', 403);
+        }
+        return http.Response(
+          '<html></html>',
+          200,
+          request: http.Request(
+            'GET',
+            Uri.parse('https://github.com/other-owner/other-repo/releases/tag/v9.9.9'),
+          ),
+        );
+      });
+      final res = await UpdateChecker.checkLatestRelease(
+        currentVersion: '1.4.0',
+        repo: 'wuzhuodi/e2ee',
+        httpClient: client,
+      );
+      expect(res.hasUpdate, isFalse);
+      expect(res.latestRelease, isNull);
+    });
+
+    test('P2-12: friendlyErrorMessage maps AUTH_CANCELED and AUTH_LOCKOUT cleanly', () {
+      expect(
+        friendlyErrorMessage(PlatformException(code: 'AUTH_CANCELED')),
+        contains('取消'),
+      );
+      expect(
+        friendlyErrorMessage(PlatformException(code: 'AUTH_LOCKOUT')),
+        contains('锁定'),
+      );
     });
   });
 }

@@ -346,11 +346,10 @@ class UpdateChecker {
           finalUri.scheme.toLowerCase() == 'https' &&
           finalUri.host.toLowerCase() == 'github.com') {
         final finalPath = finalUri.path;
-        const marker = '/releases/tag/';
-        final idx = finalPath.indexOf(marker);
-        if (idx >= 0) {
+        final expectedPrefix = '/${repo.toLowerCase()}/releases/tag/';
+        if (finalPath.toLowerCase().startsWith(expectedPrefix)) {
           final rest =
-              finalPath.substring(idx + marker.length).split('/').first;
+              finalPath.substring(expectedPrefix.length).split('/').first;
           tagName = Uri.decodeComponent(rest).trim();
         }
       }

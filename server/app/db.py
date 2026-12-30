@@ -1214,9 +1214,10 @@ def can_user_access_attachment(user_id: int, attachment_id: str) -> tuple[bool, 
         row = conn.execute(
             """
             SELECT uploader_id, target_user_id, target_group_id
-            FROM attachments WHERE id = ?
+            FROM attachments
+            WHERE id = ? AND created_at >= datetime('now', ?)
             """,
-            (attachment_id,),
+            (attachment_id, f"-{ATTACHMENT_RETENTION_DAYS} days"),
         ).fetchone()
         if row is None:
             return False, False

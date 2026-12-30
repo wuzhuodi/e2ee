@@ -19,7 +19,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 cd /opt/chat
 sudo -u chat env E2EE_RESET_DOMAIN="$DOMAIN" E2EE_RESET_USERS_JSON="$USERS_JSON" venv/bin/python - <<'PYEOF' > "$OUT_FILE"
-import json, os, secrets, sqlite3, string, sys
+import json, os, secrets, sqlite3, string, sys, unicodedata
 sys.path.insert(0, '/opt/chat')
 from app.db import ATTACHMENTS_DIR, DB_PATH, init_db
 from app.security import hash_password
@@ -36,7 +36,8 @@ DOMAIN = os.environ.get('E2EE_RESET_DOMAIN', 'chat.example.com')
 def gen_password(n=16):
     return ''.join(secrets.choice(ALPHABET) for _ in range(n))
 
-conn = sqlite3.connect(DB_PATH)
+conn = sqlite3.connect(DB_PATH, timeout=8.0)
+conn.execute('PRAGMA busy_timeout = 8000')
 conn.execute('PRAGMA foreign_keys = ON')
 
 # 严格按子表到父表顺序清空，避免外键约束冲突
@@ -68,7 +69,13 @@ if ATTACHMENTS_DIR.is_dir():
 
 results = []
 for name in USERS:
-    if len(name) > 64 or any(c.isspace() or ord(c) < 32 for c in name):
+    if len(name) > 64 or any(
+        c.isspace()
+        or ord(c) < 32
+        or 127 <= ord(c) <= 159
+        or unicodedata.category(c).startswith('C')
+        for c in name
+    ):
         raise SystemExit(f'非法用户名: {name!r}')
     pwd = gen_password()
     conn.execute(

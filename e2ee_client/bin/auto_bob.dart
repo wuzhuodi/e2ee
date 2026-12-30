@@ -55,20 +55,30 @@ Future<void> main() async {
           plaintext = await crypto.decrypt(from, ct);
         } on LibSignalException catch (e) {
           if (e.code == LibSignalErrorCode.untrustedIdentity) {
-            print('[$username] 警告: $from 身份钥已变化，重置本地会话并用最新公钥重建');
+            print('[$username] 警告: $from 身份钥已变化，重置本地会话并用最新公钥重建后重试解密');
             await crypto.resetSession(from);
             final bundle = await api.fetchKeys(from);
             await crypto.establishSession(from, bundle);
+            try {
+              plaintext = await crypto.decrypt(from, ct);
+            } catch (retryErr) {
+              print('[$username] 重建会话后重试解密仍失败，确认跳过该旧消息: $retryErr');
+              if (msg['id'] != null) {
+                ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+              }
+              return;
+            }
+          } else {
+            print('[$username] 解密失败已忽略: ${e.code}');
+            return;
           }
-          print('[$username] 解密失败已忽略: ${e.code}');
-          return;
         } catch (e) {
           print('[$username] 解密异常已忽略: $e');
           return;
         }
 
         print('[$username] 收到 $from: $plaintext');
-        if (msg['offline'] == true && msg['id'] != null) {
+        if (msg['id'] != null) {
           ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
         }
 

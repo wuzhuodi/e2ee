@@ -83,7 +83,7 @@ Future<void> main(List<String> args) async {
             if (from == null || ct == null) return;
             final plaintext = await crypto.decrypt(from, ct);
             stdout.writeln('\n[$from] $plaintext');
-            if (msg['offline'] == true && msg['id'] != null) {
+            if (msg['id'] != null) {
               ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
             }
           }

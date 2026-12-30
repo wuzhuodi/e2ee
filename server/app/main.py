@@ -864,9 +864,6 @@ async def upload_attachment(
     user: dict = Depends(get_current_user),
 ) -> dict:
     """上传客户端已端到端加密的二进制密文，服务端不保存文件名与明文。"""
-    if not security.check_and_record_attachment_upload(user["user_id"]):
-        raise HTTPException(status_code=429, detail="上传附件过于频繁，请稍后再试")
-
     raw_cl = request.headers.get("content-length")
     expected_len = 0
     if raw_cl and raw_cl.isdigit():
@@ -882,16 +879,23 @@ async def upload_attachment(
         if expected_len > 0
         else min(_CHUNKED_QUOTA_STEP_BYTES, MAX_ATTACHMENT_BYTES)
     )
-    target_username = (request.headers.get("x-attachment-target-user") or "").strip()[:64] or None
-    target_group_id = (request.headers.get("x-attachment-target-group") or "").strip()[:64] or None
+    raw_target_username = (request.headers.get("x-attachment-target-user") or "").strip()
+    raw_target_group_id = (request.headers.get("x-attachment-target-group") or "").strip()
+    if len(raw_target_username) > 64 or len(raw_target_group_id) > 64:
+        raise HTTPException(status_code=400, detail="附件目标标识过长（上限 64 字符）")
+    target_username = raw_target_username or None
+    target_group_id = raw_target_group_id or None
 
-    # 先校验目标作用域再预占配额与落盘，避免恶意/错误目标白消耗 50 MB I/O
+    # 先校验体积与目标作用域再计入频控和预占配额，避免非法参数/超限请求误扣上传配额
     await asyncio.to_thread(
         _validate_attachment_target_sync,
         user["user_id"],
         target_username=target_username,
         target_group_id=target_group_id,
     )
+
+    if not security.check_and_record_attachment_upload(user["user_id"]):
+        raise HTTPException(status_code=429, detail="上传附件过于频繁，请稍后再试")
 
     ok, _ = await asyncio.to_thread(
         _reserve_upload_quota_sync, user["user_id"], initial_reserve
@@ -1163,7 +1167,7 @@ def get_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
 
 
 def _add_group_member_sync(actor_id: int, group_id: str, target_name: str) -> tuple[dict, list[int], bool]:
-    with get_conn() as conn:
+    with get_conn(immediate=True) as conn:
         features = get_server_features(conn)
         g_row = conn.execute(
             "SELECT created_by FROM groups WHERE id = ?",

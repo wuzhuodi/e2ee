@@ -2,9 +2,9 @@
 
 用法:
     # 1. 账号管理
-    python manage.py create_user <用户名> [--password 密码]
+    python manage.py create_user <用户名> [--password 密码 | --password-stdin]
     python manage.py list_users
-    python manage.py reset_password <用户名> [--password 新密码] [--keep-sessions]
+    python manage.py reset_password <用户名> [--password 新密码 | --password-stdin] [--keep-sessions]
     python manage.py kick_user <用户名> [--keep-tokens]
     python manage.py delete_user <用户名> [--yes]
 
@@ -21,7 +21,7 @@
     python manage.py list_groups
     python manage.py dissolve_group <群组ID> [--yes]
     python manage.py storage
-    python manage.py cleanup [--all-pending]
+    python manage.py cleanup [--all-pending] [--all-attachments]
 
     # 4. 在线安全备份数据库
     python manage.py backup <输出文件路径>
@@ -38,6 +38,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,12 +85,18 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _validate_username(raw_username: str) -> str:
-    """统一校验用户名：1~64 字符，禁止任何空白符与 ASCII 控制字符。"""
+    """统一校验用户名：1~64 字符，禁止任何空白符与控制字符（含 C0、DEL 与 C1）。"""
     username = raw_username.strip()
     if (
         not username
         or len(username) > 64
-        or any(c.isspace() or ord(c) < 32 for c in username)
+        or any(
+            c.isspace()
+            or ord(c) < 32
+            or 127 <= ord(c) <= 159
+            or unicodedata.category(c).startswith("C")
+            for c in username
+        )
     ):
         raise ValueError("用户名格式无效（需为 1~64 位且不能包含空白或控制字符）")
     return username

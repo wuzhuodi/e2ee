@@ -50,7 +50,18 @@ Future<void> main() async {
       if (resp.statusCode != 200) {
         throw Exception('login $u failed HTTP ${resp.statusCode}: $body');
       }
-      return jsonDecode(body)['token'] as String;
+      final dynamic decoded;
+      try {
+        decoded = jsonDecode(body);
+      } catch (e) {
+        throw Exception('login $u returned invalid JSON: $e');
+      }
+      if (decoded is! Map<String, dynamic> ||
+          decoded['token'] is! String ||
+          (decoded['token'] as String).isEmpty) {
+        throw Exception('login $u response missing valid token');
+      }
+      return decoded['token'] as String;
     } finally {
       client.close(force: true);
     }
@@ -82,10 +93,13 @@ Future<void> main() async {
       print('[$userB 收到] $data');
       try {
         final parsed = jsonDecode(data as String);
-        if (parsed is Map<String, dynamic> &&
-            parsed['type'] == 'message' &&
-            !received.isCompleted) {
-          received.complete(parsed);
+        if (parsed is Map<String, dynamic> && parsed['type'] == 'message') {
+          if (parsed['id'] != null) {
+            wsB.add(jsonEncode({'type': 'ack', 'ids': [parsed['id']]}));
+          }
+          if (!received.isCompleted) {
+            received.complete(parsed);
+          }
         }
       } catch (e) {
         stderr.writeln('[$userB 忽略非法 JSON 帧] $e');
