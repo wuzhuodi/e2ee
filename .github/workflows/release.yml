@@ -343,7 +343,7 @@ jobs:
               for f in flat/*; do
                 bn="$(basename "$f")"
                 [ "$bn" = "SHA256SUMS.txt.prev" ] && continue
-                grep -v -F "  ${bn}" flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt.tmp || true
+                awk -v f="${bn}" '$2 != f' flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt.tmp || true
                 mv flat/SHA256SUMS.txt.tmp flat/SHA256SUMS.txt.prev
               done
               (cd flat && sha256sum *.apk *.ipa *.zip 2>/dev/null || true) >> flat/SHA256SUMS.txt.prev

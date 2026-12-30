@@ -26,6 +26,7 @@ class SshAdminController extends ChangeNotifier {
   DashboardSnapshot? _snapshot;
   String _serviceLogs = '';
   bool _connecting = false;
+  bool _ready = false;
   bool _busy = false;
   bool _loadingLogs = false;
   String? _statusMessage;
@@ -45,6 +46,8 @@ class SshAdminController extends ChangeNotifier {
   DashboardSnapshot? get snapshot => _snapshot;
   String get serviceLogs => _serviceLogs;
   bool get isConnected => _ssh != null && !(_ssh!.isClosed);
+  /// 仅当首帧快照与配置持久化均成功后才切入控制台页，防止初始化失败提前销毁连接页报错提示。
+  bool get isReady => isConnected && _ready;
   bool get isConnecting => _connecting;
   bool get isBusy => _busy;
   bool get isLoadingLogs => _loadingLogs;
@@ -70,24 +73,30 @@ class SshAdminController extends ChangeNotifier {
       next.insert(0, profile);
     }
     _profiles = next;
-    await _profileStore.saveProfiles(next);
-    await _profileStore.saveLastProfileId(profile.id);
-    if (profile.rememberSecret && secret != null && secret.isNotEmpty) {
-      await _profileStore.writeRememberedSecret(profile.id, secret);
-    } else if (!profile.rememberSecret) {
-      await _profileStore.deleteRememberedSecret(profile.id);
+    try {
+      await _profileStore.saveProfiles(next);
+      await _profileStore.saveLastProfileId(profile.id);
+      if (profile.rememberSecret && secret != null && secret.isNotEmpty) {
+        await _profileStore.writeRememberedSecret(profile.id, secret);
+      } else if (!profile.rememberSecret) {
+        await _profileStore.deleteRememberedSecret(profile.id);
+      }
+      if (_activeProfile?.id == profile.id) {
+        _activeProfile = profile;
+      }
+    } finally {
+      notifyListeners();
     }
-    if (_activeProfile?.id == profile.id) {
-      _activeProfile = profile;
-    }
-    notifyListeners();
   }
 
   Future<void> deleteProfile(String profileId) async {
     _profiles = _profiles.where((p) => p.id != profileId).toList();
-    await _profileStore.saveProfiles(_profiles);
-    await _profileStore.deleteRememberedSecret(profileId);
-    notifyListeners();
+    try {
+      await _profileStore.saveProfiles(_profiles);
+      await _profileStore.deleteRememberedSecret(profileId);
+    } finally {
+      notifyListeners();
+    }
   }
 
   void setAutoRefresh(bool enabled) {
@@ -127,14 +136,19 @@ class SshAdminController extends ChangeNotifier {
 
   @visibleForTesting
   static void validateSafeAppDir(String value) {
-    if (!value.startsWith('/') ||
-        value.contains('..') ||
-        value.contains('//') ||
-        (value.length > 1 && value.endsWith('/')) ||
-        !RegExp(r'^/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$').hasMatch(value)) {
+    if (!value.startsWith('/') || value.length < 2 || value.endsWith('/')) {
       throw const AdminOperationException(
-        '服务端部署目录必须为规范绝对路径（不可含 ..、// 或末尾斜杠）',
+        '服务端部署目录必须为规范绝对路径（不可含 . / ..、// 或末尾斜杠）',
       );
+    }
+    final segments = value.substring(1).split('/');
+    final segRe = RegExp(r'^[A-Za-z0-9_.-]+$');
+    for (final seg in segments) {
+      if (seg.isEmpty || seg == '.' || seg == '..' || !segRe.hasMatch(seg)) {
+        throw const AdminOperationException(
+          '服务端部署目录必须为规范绝对路径（不可含 . / ..、// 或末尾斜杠）',
+        );
+      }
     }
   }
 
@@ -266,12 +280,15 @@ class SshAdminController extends ChangeNotifier {
 
       _ssh = client;
       _activeProfile = normalizedProfile;
+      _ready = false;
 
       // 监听底层连接意外断开（带 _disposed 守卫）
       unawaited(
         client.done.then((_) {
           if (!_disposed && identical(_ssh, client)) {
             _ssh = null;
+            _ready = false;
+            _snapshotSeq++;
             _autoRefreshTimer?.cancel();
             _statusMessage = 'SSH 连接已断开';
             notifyListeners();
@@ -279,17 +296,21 @@ class SshAdminController extends ChangeNotifier {
         }).catchError((_) {}),
       );
 
-      // 先校验远端代理与部署路径完全可用，成功后再持久化配置与凭据，防止坏配置落盘
+      // 先校验远端代理与部署路径完全可用，成功后再持久化配置并切换至控制台页，防止初始化失败销毁连接页报错提示
       await refreshSnapshot();
       await upsertProfile(normalizedProfile, secret: secret);
+      _ready = true;
+      notifyListeners();
       await fetchServiceLogs(lines: 120);
       _configureAutoRefreshTimer();
     } catch (e) {
       client?.close();
       socket?.destroy();
       _ssh = null;
+      _ready = false;
       _activeProfile = null;
       _snapshot = null;
+      _snapshotSeq++;
       rethrow;
     } finally {
       _connecting = false;
@@ -299,6 +320,8 @@ class SshAdminController extends ChangeNotifier {
 
   Future<void> disconnect() async {
     _autoRefreshTimer?.cancel();
+    _snapshotSeq++;
+    _ready = false;
     final current = _ssh;
     _ssh = null;
     _activeProfile = null;
@@ -417,7 +440,7 @@ class SshAdminController extends ChangeNotifier {
     }
     try {
       final data = await _invokeAgent('snapshot');
-      if (_disposed || reqSeq != _snapshotSeq) return;
+      if (_disposed || !isConnected || reqSeq != _snapshotSeq) return;
       _snapshot = DashboardSnapshot.fromJson(data);
     } catch (e) {
       if (!silent) rethrow;
@@ -652,18 +675,7 @@ class SshAdminController extends ChangeNotifier {
         '^${RegExp.escape(normAppDir)}/data/\\.backups/chat_backup_[a-f0-9]{32}\\.db\$',
       );
       if (remotePath == null || !expectedPattern.hasMatch(remotePath)) {
-        if (remotePath != null &&
-            remotePath.contains('/data/.backups/chat_backup_') &&
-            remotePath.endsWith('.db')) {
-          try {
-            final cleanSftp = await client.sftp();
-            try {
-              await cleanSftp.remove(remotePath);
-            } finally {
-              cleanSftp.close();
-            }
-          } catch (_) {}
-        }
+        // 严禁对未通过严格路径校验的远端路径调用 sftp.remove，防止异常响应或软链引发越权/误删
         throw const AdminOperationException('生成远程数据库快照失败（路径校验未通过）');
       }
       var downloadedBytes = 0;

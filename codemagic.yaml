@@ -45,6 +45,16 @@ workflows:
               --notes "构建产物：Android APK / Windows zip（iOS 未签名 IPA 由 Codemagic 构建）"
           fi
           gh release upload "$CM_TAG" e2ee_app-unsigned.ipa --repo "$REPO" --clobber
+          # 同步增量更新 SHA256SUMS.txt，避免替换 IPA 后校验和过期
+          mkdir -p /tmp/cm-sums
+          if gh release download "$CM_TAG" --repo "$REPO" -p "SHA256SUMS.txt" -D /tmp/cm-sums >/dev/null 2>&1 && [ -f /tmp/cm-sums/SHA256SUMS.txt ]; then
+            awk '$2 != "e2ee_app-unsigned.ipa"' /tmp/cm-sums/SHA256SUMS.txt > /tmp/cm-sums/SHA256SUMS.txt.new
+          else
+            : > /tmp/cm-sums/SHA256SUMS.txt.new
+          fi
+          shasum -a 256 e2ee_app-unsigned.ipa >> /tmp/cm-sums/SHA256SUMS.txt.new
+          LC_ALL=C sort -k2 /tmp/cm-sums/SHA256SUMS.txt.new > /tmp/cm-sums/SHA256SUMS.txt
+          gh release upload "$CM_TAG" /tmp/cm-sums/SHA256SUMS.txt --repo "$REPO" --clobber
     artifacts:
       - e2ee_app-unsigned.ipa
       - e2ee_app/e2ee_app-unsigned.ipa

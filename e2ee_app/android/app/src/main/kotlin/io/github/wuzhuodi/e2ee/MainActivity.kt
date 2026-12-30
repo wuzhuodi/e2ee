@@ -1,6 +1,8 @@
 package io.github.wuzhuodi.e2ee
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
@@ -14,6 +16,8 @@ import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileInputStream
 import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Consumer
@@ -26,6 +30,8 @@ class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val BIO_CHANNEL = "com.example.e2ee_app/biometric_key"
         private const val SCREEN_SECURITY_CHANNEL = "io.github.wuzhuodi.e2ee/screen_security"
+        private const val FILE_EXPORT_CHANNEL = "io.github.wuzhuodi.e2ee/file_export"
+        private const val REQUEST_CODE_SAVE_FILE = 40921
         private const val FLUTTER_PREFS_NAME = "FlutterSharedPreferences"
         private const val KEY_PREVENT_SCREENSHOT = "flutter.prevent_screenshot"
         private const val KEY_PREVENT_RECORDING = "flutter.prevent_screen_recording"
@@ -41,6 +47,8 @@ class MainActivity : FlutterFragmentActivity() {
     private var isScreenRecordingActive: Boolean = false
     private var screenSecurityChannel: MethodChannel? = null
     private var recordingCallback: Consumer<Int>? = null
+    private var pendingExportResult: MethodChannel.Result? = null
+    private var pendingExportSourcePath: String? = null
 
     private fun shouldBlockCapture(): Boolean = preventScreenshot || preventScreenRecording
 
@@ -141,6 +149,39 @@ class MainActivity : FlutterFragmentActivity() {
                 else -> result.notImplemented()
             }
         }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FILE_EXPORT_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "saveFileFromPath") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val sourcePath = call.argument<String>("sourcePath")
+                val fileName = call.argument<String>("fileName") ?: "attachment.bin"
+                val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                if (sourcePath.isNullOrEmpty() || !File(sourcePath).isFile) {
+                    result.error("INVALID_ARGS", "待导出的源文件不存在", null)
+                    return@setMethodCallHandler
+                }
+                if (pendingExportResult != null) {
+                    result.error("BUSY", "当前已有正在进行的文件导出操作", null)
+                    return@setMethodCallHandler
+                }
+                pendingExportResult = result
+                pendingExportSourcePath = sourcePath
+                try {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = mimeType
+                        putExtra(Intent.EXTRA_TITLE, fileName)
+                    }
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(intent, REQUEST_CODE_SAVE_FILE)
+                } catch (e: Exception) {
+                    pendingExportResult = null
+                    pendingExportSourcePath = null
+                    result.error("LAUNCH_ERROR", "无法打开系统文件保存选择器", e.message)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BIO_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -289,7 +330,7 @@ class MainActivity : FlutterFragmentActivity() {
                     if (!replied.compareAndSet(false, true)) return
                     plaintext.fill(0)
                     deleteKeystoreAlias(alias)
-                    result.error("AUTH_FAILED", errString.toString(), null)
+                    result.error(mapBiometricErrorCode(errorCode), errString.toString(), null)
                 }
             }
         )
@@ -373,7 +414,7 @@ class MainActivity : FlutterFragmentActivity() {
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     if (!replied.compareAndSet(false, true)) return
-                    result.error("AUTH_FAILED", errString.toString(), null)
+                    result.error(mapBiometricErrorCode(errorCode), errString.toString(), null)
                 }
             }
         )
@@ -384,5 +425,59 @@ class MainActivity : FlutterFragmentActivity() {
                 result.error("AUTH_FAILED", "启动生物识别验证失败，请稍后重试", e.message)
             }
         }
+    }
+
+    private fun mapBiometricErrorCode(errorCode: Int): String {
+        return when (errorCode) {
+            BiometricPrompt.ERROR_USER_CANCELED,
+            BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+            BiometricPrompt.ERROR_CANCELED -> "AUTH_CANCELED"
+            BiometricPrompt.ERROR_LOCKOUT,
+            BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> "AUTH_LOCKOUT"
+            else -> "AUTH_FAILED"
+        }
+    }
+
+    @Deprecated("Overrides FlutterFragmentActivity.onActivityResult for SAF document streaming")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_CODE_SAVE_FILE) {
+            val res = pendingExportResult
+            val srcPath = pendingExportSourcePath
+            pendingExportResult = null
+            pendingExportSourcePath = null
+            if (res == null) return
+            val destUri = data?.data
+            if (resultCode != Activity.RESULT_OK || destUri == null || srcPath.isNullOrEmpty()) {
+                res.success(false)
+                return
+            }
+            // 在后台线程以 64 KiB 缓冲区流式拷贝，杜绝 50 MB 附件 OOM
+            Thread {
+                try {
+                    val srcFile = File(srcPath)
+                    val outStream = contentResolver.openOutputStream(destUri)
+                        ?: throw IllegalStateException("无法打开目标文件输出流")
+                    FileInputStream(srcFile).use { input ->
+                        outStream.use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    }
+                    runOnUiThread { res.success(true) }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        res.error("IO_ERROR", "保存文件失败", e.message)
+                    }
+                }
+            }.start()
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 }

@@ -33,8 +33,6 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _closeToTray = true;
   bool _preventScreenshot = true;
   bool _preventScreenRecording = true;
-  bool _serverForcedScreenshot = false;
-  bool _serverForcedScreenRecording = false;
   bool _autoCheckUpdate = false;
   bool _checkingUpdate = false;
   String _updateStatusSubtitle = '仅检查 GitHub 最新正式版（Latest），排除草稿版本';
@@ -60,25 +58,28 @@ class _SettingsPageState extends State<SettingsPage> {
           setState(() {
             _preventScreenshot = p.userPreventScreenshot;
             _preventScreenRecording = p.userPreventScreenRecording;
-            _serverForcedScreenshot = p.serverForcedScreenshot;
-            _serverForcedScreenRecording = p.serverForcedScreenRecording;
           });
         }
       });
     }
   }
 
+  bool get _isServerForcedScreenshot =>
+      ScreenSecurity.serverForcedScreenshotNotifier.value ||
+      widget.client.isServerForcePreventScreenshot;
+
+  bool get _isServerForcedScreenRecording =>
+      ScreenSecurity.serverForcedScreenRecordingNotifier.value ||
+      widget.client.isServerForcePreventScreenRecording;
+
   Future<void> _togglePreventScreenshot(bool enabled) async {
-    if (!enabled &&
-        (_serverForcedScreenshot ||
-            widget.client.isServerForcePreventScreenshot)) {
+    if (!enabled && _isServerForcedScreenshot) {
       _snack('当前服务器管理员已强制开启禁止截屏，无法手动关闭');
       return;
     }
     final ok = await ScreenSecurity.update(preventScreenshot: enabled);
     if (!mounted) return;
     if (!ok && !enabled && ScreenSecurity.isServerForcedScreenshot) {
-      setState(() => _serverForcedScreenshot = true);
       _snack('当前服务器管理员已强制开启禁止截屏，无法手动关闭');
       return;
     }
@@ -91,16 +92,13 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _togglePreventScreenRecording(bool enabled) async {
-    if (!enabled &&
-        (_serverForcedScreenRecording ||
-            widget.client.isServerForcePreventScreenRecording)) {
+    if (!enabled && _isServerForcedScreenRecording) {
       _snack('当前服务器管理员已强制开启禁止录屏，无法手动关闭');
       return;
     }
     final ok = await ScreenSecurity.update(preventScreenRecording: enabled);
     if (!mounted) return;
     if (!ok && !enabled && ScreenSecurity.isServerForcedScreenRecording) {
-      setState(() => _serverForcedScreenRecording = true);
       _snack('当前服务器管理员已强制开启禁止录屏，无法手动关闭');
       return;
     }
@@ -1056,15 +1054,11 @@ class _SettingsPageState extends State<SettingsPage> {
           listenable: Listenable.merge([
             ScreenSecurity.serverForcedScreenshotNotifier,
             ScreenSecurity.serverForcedScreenRecordingNotifier,
+            widget.client,
           ]),
           builder: (ctx, _) {
-            final forcedSs = ScreenSecurity.serverForcedScreenshotNotifier.value ||
-                _serverForcedScreenshot ||
-                widget.client.isServerForcePreventScreenshot;
-            final forcedSr =
-                ScreenSecurity.serverForcedScreenRecordingNotifier.value ||
-                    _serverForcedScreenRecording ||
-                    widget.client.isServerForcePreventScreenRecording;
+            final forcedSs = _isServerForcedScreenshot;
+            final forcedSr = _isServerForcedScreenRecording;
             final bannerText = switch ((forcedSs, forcedSr)) {
               (true, true) =>
                 '当前服务器管理员已强制开启禁止截屏与禁止录屏，无法手动关闭；如需恢复自主设置，请登出并更换其他服务器。',

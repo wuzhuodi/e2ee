@@ -37,48 +37,56 @@ Future<void> main() async {
   var n = 0;
   ws.listen(
     (data) async {
-      final msg = jsonDecode(data as String) as Map<String, dynamic>;
-      if (msg['type'] == 'error') {
-        stderr.writeln('[$username] 服务端错误: ${msg['detail'] ?? msg}');
-        return;
-      }
-      if (msg['type'] != 'message') return;
-      final from = msg['from'] as String;
-
-      String plaintext;
       try {
-        plaintext = await crypto.decrypt(from, msg['ciphertext'] as String);
-      } on LibSignalException catch (e) {
-        if (e.code == LibSignalErrorCode.untrustedIdentity) {
-          print('[$username] 警告: $from 身份钥已变化，重置本地会话并用最新公钥重建');
-          await crypto.resetSession(from);
+        final decoded = jsonDecode(data as String);
+        if (decoded is! Map<String, dynamic>) return;
+        final msg = decoded;
+        if (msg['type'] == 'error') {
+          stderr.writeln('[$username] 服务端错误: ${msg['detail'] ?? msg}');
+          return;
+        }
+        if (msg['type'] != 'message') return;
+        final from = msg['from'] as String?;
+        final ct = msg['ciphertext'] as String?;
+        if (from == null || from.isEmpty || ct == null || ct.isEmpty) return;
+
+        String plaintext;
+        try {
+          plaintext = await crypto.decrypt(from, ct);
+        } on LibSignalException catch (e) {
+          if (e.code == LibSignalErrorCode.untrustedIdentity) {
+            print('[$username] 警告: $from 身份钥已变化，重置本地会话并用最新公钥重建');
+            await crypto.resetSession(from);
+            final bundle = await api.fetchKeys(from);
+            await crypto.establishSession(from, bundle);
+          }
+          print('[$username] 解密失败已忽略: ${e.code}');
+          return;
+        } catch (e) {
+          print('[$username] 解密异常已忽略: $e');
+          return;
+        }
+
+        print('[$username] 收到 $from: $plaintext');
+        if (msg['offline'] == true && msg['id'] != null) {
+          ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
+        }
+
+        n++;
+        if (!await crypto.hasSession(from)) {
           final bundle = await api.fetchKeys(from);
           await crypto.establishSession(from, bundle);
         }
-        print('[$username] 解密失败已忽略: ${e.code}');
-        return;
+        final reply = await crypto.encrypt(from, '收到！这是自动回复 #$n');
+        ws.add(jsonEncode({
+          'type': 'message',
+          'to': from,
+          'id': 'auto-${DateTime.now().microsecondsSinceEpoch}',
+          'ciphertext': reply,
+        }));
       } catch (e) {
-        print('[$username] 解密异常已忽略: $e');
-        return;
+        stderr.writeln('[$username] 处理入站帧异常已忽略: $e');
       }
-
-      print('[$username] 收到 $from: $plaintext');
-      if (msg['offline'] == true) {
-        ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
-      }
-
-      n++;
-      if (!await crypto.hasSession(from)) {
-        final bundle = await api.fetchKeys(from);
-        await crypto.establishSession(from, bundle);
-      }
-      final reply = await crypto.encrypt(from, '收到！这是自动回复 #$n');
-      ws.add(jsonEncode({
-        'type': 'message',
-        'to': from,
-        'id': 'auto-${DateTime.now().microsecondsSinceEpoch}',
-        'ciphertext': reply,
-      }));
     },
     onError: (Object err) {
       stderr.writeln('[$username] WebSocket 连接错误: $err');

@@ -12,19 +12,19 @@ git init
 git add .
 git commit -m "init e2e chat"
 git branch -M main
-git remote add origin https://github.com/wuzhuodi/e2e.git
+git remote add origin https://github.com/wuzhuodi/e2ee.git
 git push -u origin main
 ```
 
 ### 2. 触发 iOS 构建
 
 两种方式：
-- **手动触发**：GitHub 仓库 → `Actions` → 左侧 `iOS Build` → `Run workflow` 按钮。
-- **打 tag 触发**：`git tag v0.1.0 && git push origin v0.1.0`
+- **手动触发**：GitHub 仓库 → `Actions` → 左侧 `Build All (Release)` → `Run workflow` 按钮（可选择仅构建 `ios`）。
+- **打 tag 触发**：在 `dev` 分支推送预发布标签（如 `v1.4.0-rc.3`），或在合并 `main` 后打正式标签。
 
 ### 3. 下载 IPA
 
-构建完成后（约 10~20 分钟），到 `Actions` → 该次运行 → 底部 `Artifacts` → 下载 `e2ee_app-ios-unsigned`（解压得到 `e2ee_app-unsigned.ipa`）。
+构建完成后（约 10~15 分钟），到 `Actions` → 该次运行 → 底部 `Artifacts` → 下载 `ios-unsigned-ipa`（解压得到 `e2ee_app-unsigned.ipa`），或直接在对应 GitHub Release 下载。
 
 > 说明：这产出的 IPA 是**未签名**的（`--no-codesign`），无法直接安装，需用下面的工具以免费 Apple ID 重签名。
 

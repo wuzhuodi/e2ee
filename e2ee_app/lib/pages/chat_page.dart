@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
@@ -971,18 +972,40 @@ class _ChatPageState extends State<ChatPage> {
           return;
         }
 
-        // 移动端通用文件：调起系统原生保存对话框（Android SAF / iOS 文件 App），完成后立即删除临时文件
+        // 移动端通用文件：通过原生流式文件导出通道（Android SAF / iOS UIDocumentPicker）直接按路径保存，
+        // 避免将最高 50 MB 附件全量读入 Dart 堆内存触发 OOM；仅在无原生实现且文件 <= 16 MiB 时回退 FilePicker.saveFile。
         try {
           if (!mounted) return;
-          final bytes = await tmpFile.readAsBytes();
-          final savedUri = await FilePicker.saveFile(
-            dialogTitle: '选择文件保存位置',
-            fileName: fileName,
-            bytes: bytes,
-            mimeType: m.imageMime ?? 'application/octet-stream',
-          );
+          final mime = m.imageMime ?? 'application/octet-stream';
+          bool saved = false;
+          try {
+            const exportChannel =
+                MethodChannel('io.github.wuzhuodi.e2ee/file_export');
+            final ok = await exportChannel.invokeMethod<bool>(
+              'saveFileFromPath',
+              {
+                'sourcePath': tmpFile.path,
+                'fileName': fileName,
+                'mimeType': mime,
+              },
+            );
+            saved = ok == true;
+          } on MissingPluginException {
+            final len = await tmpFile.length();
+            if (len > 16 * 1024 * 1024) {
+              throw Exception('当前设备不支持大文件流式导出，请升级应用版本');
+            }
+            final bytes = await tmpFile.readAsBytes();
+            final savedUri = await FilePicker.saveFile(
+              dialogTitle: '选择文件保存位置',
+              fileName: fileName,
+              bytes: bytes,
+              mimeType: mime,
+            );
+            saved = savedUri != null;
+          }
           if (!mounted) return;
-          if (savedUri == null) return; // 用户取消保存
+          if (!saved) return; // 用户取消保存
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text('已保存文件: $fileName')),
           );

@@ -4,10 +4,31 @@ import Security
 import UIKit
 import UserNotifications
 
+private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate {
+  private var onFinish: ((Bool) -> Void)?
+
+  init(onFinish: @escaping (Bool) -> Void) {
+    self.onFinish = onFinish
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    let cb = onFinish
+    onFinish = nil
+    cb?(true)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    let cb = onFinish
+    onFinish = nil
+    cb?(false)
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let biometricService = "com.example.e2ee_app.biometric_key"
   private var screenSecurityChannel: FlutterMethodChannel?
+  private var activeFileExport: FileExportCoordinator?
 
   func notifyScreenRecordingChanged(_ active: Bool) {
     DispatchQueue.main.async { [weak self] in
@@ -62,7 +83,61 @@ import UserNotifications
           result(FlutterMethodNotImplemented)
         }
       }
+      let exportChannel = FlutterMethodChannel(
+        name: "io.github.wuzhuodi.e2ee/file_export",
+        binaryMessenger: registrar.messenger()
+      )
+      exportChannel.setMethodCallHandler { [weak self] call, result in
+        guard call.method == "saveFileFromPath" else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        guard let self = self,
+              let args = call.arguments as? [String: Any],
+              let sourcePath = args["sourcePath"] as? String,
+              FileManager.default.fileExists(atPath: sourcePath) else {
+          result(FlutterError(code: "INVALID_ARGS", message: "待导出的源文件不存在", details: nil))
+          return
+        }
+        DispatchQueue.main.async {
+          if self.activeFileExport != nil {
+            result(FlutterError(code: "BUSY", message: "当前已有正在进行的文件导出操作", details: nil))
+            return
+          }
+          guard let presenter = self.topViewController() else {
+            result(FlutterError(code: "NO_VIEW", message: "无法展示系统文件导出界面", details: nil))
+            return
+          }
+          let fileUrl = URL(fileURLWithPath: sourcePath)
+          let picker: UIDocumentPickerViewController
+          if #available(iOS 14.0, *) {
+            picker = UIDocumentPickerViewController(forExporting: [fileUrl], asCopy: true)
+          } else {
+            picker = UIDocumentPickerViewController(url: fileUrl, in: .exportToService)
+          }
+          let coordinator = FileExportCoordinator { [weak self] saved in
+            self?.activeFileExport = nil
+            result(saved)
+          }
+          self.activeFileExport = coordinator
+          picker.delegate = coordinator
+          picker.shouldShowFileExtensions = true
+          presenter.present(picker, animated: true, completion: nil)
+        }
+      }
     }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let keyWindow = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+      .first { $0.isKeyWindow }
+    var top = keyWindow?.rootViewController
+    while let presented = top?.presentedViewController {
+      top = presented
+    }
+    return top
   }
 
   private func handleBiometricKeyCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {

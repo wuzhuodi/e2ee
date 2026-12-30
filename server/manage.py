@@ -8,10 +8,14 @@
     python manage.py kick_user <用户名> [--keep-tokens]
     python manage.py delete_user <用户名> [--yes]
 
-    # 2. 功能开关（独立控制，无需重启服务即时生效）
+    # 2. 功能与强制屏幕保护开关（独立控制，无需重启服务即时生效）
     python manage.py config
     python manage.py config --show-users on|off
     python manage.py config --show-online on|off
+    python manage.py config --force-prevent-screenshot on|off
+    python manage.py config --force-prevent-screen-recording on|off
+    python manage.py config --force-screen-security on|off
+    python manage.py user_security <用户名> [--force-prevent-screenshot on|off] [--force-prevent-screen-recording on|off]
 
     # 3. 群组与存储管理
     python manage.py list_groups
@@ -79,11 +83,24 @@ def _format_bytes(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.2f} MB"
 
 
+def _validate_username(raw_username: str) -> str:
+    """统一校验用户名：1~64 字符，禁止任何空白符与 ASCII 控制字符。"""
+    username = raw_username.strip()
+    if (
+        not username
+        or len(username) > 64
+        or any(c.isspace() or ord(c) < 32 for c in username)
+    ):
+        raise ValueError("用户名格式无效（需为 1~64 位且不能包含空白或控制字符）")
+    return username
+
+
 def create_user(username: str, password: str | None) -> None:
     init_db()
-    username = username.strip()
-    if not username or len(username) > 64 or any(c.isspace() or ord(c) < 32 for c in username):
-        print("用户名格式无效（需为 1~64 位且不能包含空白或控制字符），已取消。")
+    try:
+        username = _validate_username(username)
+    except ValueError as exc:
+        print(f"{exc}，已取消。")
         sys.exit(1)
     if password is None:
         password = getpass.getpass(f"为 {username} 设置密码: ")
@@ -715,12 +732,8 @@ def handle_admin_json_request(req: dict) -> dict:
         return _collect_admin_snapshot(service_name)
 
     if action == "create_user":
-        uname = str(req.get("username") or "").strip()
+        uname = _validate_username(str(req.get("username") or ""))
         pwd = str(req.get("password") or "")
-        if not uname:
-            raise ValueError("用户名不能为空")
-        if len(uname) > 64 or any(c.isspace() for c in uname):
-            raise ValueError("用户名不能包含空格且长度不超过 64 字符")
         if len(pwd) < MIN_PASSWORD_LEN:
             raise ValueError(f"密码长度至少 {MIN_PASSWORD_LEN} 位")
         with get_conn() as conn:

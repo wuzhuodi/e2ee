@@ -19,21 +19,27 @@ if ! id -u chat >/dev/null 2>&1; then
     useradd --system --create-home --shell /usr/sbin/nologin chat
 fi
 
-echo "==> 创建应用目录并复制代码"
-mkdir -p "$APP_DIR" "$APP_DIR/data"
-cp -r "$SERVER_DIR/app" "$SERVER_DIR/manage.py" "$SERVER_DIR/requirements.txt" "$APP_DIR/"
+echo "==> 创建应用目录并干净替换应用代码（保留 data/ 数据目录）"
+mkdir -p "$APP_DIR" "$APP_DIR/data" "$APP_DIR/data/attachments"
+rm -rf "$APP_DIR/app"
+cp -r "$SERVER_DIR/app" "$APP_DIR/app"
+cp "$SERVER_DIR/manage.py" "$SERVER_DIR/requirements.txt" "$APP_DIR/"
 
 echo "==> 创建 Python 虚拟环境并安装依赖"
 python3 -m venv "$VENV"
 "$VENV/bin/pip" install --upgrade pip
 "$VENV/bin/pip" install -r "$APP_DIR/requirements.txt"
 
-echo "==> 统一修正目录归属与权限"
-chown -R chat:chat "$APP_DIR"
-chmod 750 "$APP_DIR/data"
+echo "==> 统一修正目录归属与权限（代码对服务进程只读 root:chat，仅 data/ 可写 chat:chat）"
+chown -R root:chat "$APP_DIR"
+chmod -R g+rX,o-rwx "$APP_DIR"
+chown -R chat:chat "$APP_DIR/data"
+chmod 750 "$APP_DIR/data" "$APP_DIR/data/attachments"
 
 echo "==> 安装 systemd 服务"
 cp "$SCRIPT_DIR/chat.service" /etc/systemd/system/chat.service
+chown root:root /etc/systemd/system/chat.service
+chmod 644 /etc/systemd/system/chat.service
 systemctl daemon-reload
 systemctl enable chat
 
@@ -41,7 +47,7 @@ echo "==> 完成！接下来手动做："
 echo "  1. 创建账号：cd $APP_DIR && sudo -u chat $VENV/bin/python manage.py create_user 用户名"
 echo "  2. 启动服务：sudo systemctl start chat"
 echo "  3. 查看状态：sudo systemctl status chat"
-echo "  4. 配置 Nginx + HTTPS（见 README，或手动跑 certbot --nginx）"
+echo "  4. 配置 Nginx + HTTPS（见 README，或运行 sudo bash server/deploy/setup_nginx.sh <域名>）"
 if [ -n "$DOMAIN" ]; then
     echo "  5. 你的域名是 $DOMAIN，记得解析 A 记录到本机公网 IP"
 fi

@@ -927,3 +927,34 @@ def test_full_audit_remediation_server(isolated_env, tmp_path):
     size = db_mod.backup_database(bak)
     assert size > 0 and bak.exists()
     assert len(list(tmp_path.glob(".*.tmp"))) == 0
+
+    # Re-audit M-1: 同时传 target-user 和 target-group 直接 400
+    r_both = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-User": "bob",
+            "X-Attachment-Target-Group": "some-group",
+        },
+        content=b"both-targets",
+    )
+    assert r_both.status_code == 400
+
+    # Re-audit L-3: 下载附件附带 nosniff 与 attachment 头
+    dl_ok = client.get(
+        f"/api/attachments/{att_id}",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+    )
+    assert dl_ok.status_code == 200
+    assert dl_ok.headers.get("x-content-type-options") == "nosniff"
+    assert "attachment;" in (dl_ok.headers.get("content-disposition") or "")
+
+    # Re-audit M-2: admin-json create_user 拦截 ASCII 控制字符
+    with pytest.raises(ValueError):
+        manage_mod.handle_admin_json_request(
+            {
+                "action": "create_user",
+                "username": "bad\x01user",
+                "password": "StrongPass123!",
+            }
+        )

@@ -80,11 +80,15 @@ Future<void> main() async {
   wsB.listen(
     (data) {
       print('[$userB 收到] $data');
-      final parsed = jsonDecode(data as String);
-      if (parsed is Map<String, dynamic> &&
-          parsed['type'] == 'message' &&
-          !received.isCompleted) {
-        received.complete(parsed);
+      try {
+        final parsed = jsonDecode(data as String);
+        if (parsed is Map<String, dynamic> &&
+            parsed['type'] == 'message' &&
+            !received.isCompleted) {
+          received.complete(parsed);
+        }
+      } catch (e) {
+        stderr.writeln('[$userB 忽略非法 JSON 帧] $e');
       }
     },
     onError: (Object err) {

@@ -63,12 +63,17 @@ Future<void> main() async {
     ) {
       ws.listen(
         (d) {
-          final m = jsonDecode(d as String) as Map<String, dynamic>;
-          if (m['type'] == 'message') {
-            final id = m['id'] as String? ?? '';
-            inbox[id] = m;
-            final c = waiters.remove(id);
-            if (c != null && !c.isCompleted) c.complete(m);
+          try {
+            final decoded = jsonDecode(d as String);
+            if (decoded is! Map<String, dynamic>) return;
+            if (decoded['type'] == 'message') {
+              final id = decoded['id'] as String? ?? '';
+              inbox[id] = decoded;
+              final c = waiters.remove(id);
+              if (c != null && !c.isCompleted) c.complete(decoded);
+            }
+          } catch (e) {
+            stderr.writeln('[$who 忽略非法 JSON 帧] $e');
           }
         },
         onError: (Object err) {

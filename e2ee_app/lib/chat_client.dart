@@ -161,7 +161,7 @@ class ChatClient extends ChangeNotifier {
   int _directoryRefreshSeq = 0;
   final Map<String, Future<void>> _inboundQueues = {};
   /// 群发附件与部分成员重发复用缓存（避免单成员触发安全码变更后重复上传 50MB 附件或向已达成员重复投递）。
-  final Map<String, ({String attId, String key, String nonce, int size, Set<String> delivered})>
+  final Map<String, ({String attId, String key, String nonce, int size, int encVersion, Set<String> delivered})>
       _pendingGroupDeliveries = {};
   int _reconnectAttempt = 0;
   bool _disposed = false;
@@ -1860,6 +1860,7 @@ class ChatClient extends ChangeNotifier {
           key: enc.keyBase64,
           nonce: enc.nonceBase64,
           size: fileSize,
+          encVersion: enc.encVersion,
           delivered: <String>{},
         );
         _pendingGroupDeliveries[cacheKey] = cached;
@@ -1873,6 +1874,7 @@ class ChatClient extends ChangeNotifier {
       attachmentId: cached.attId,
       key: cached.key,
       nonce: cached.nonce,
+      encVersion: cached.encVersion,
       name: name,
       mime: mime,
       size: cached.size,

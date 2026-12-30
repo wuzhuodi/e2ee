@@ -20,6 +20,18 @@ const int kMaxAttachmentChunkSize = 4 * 1024 * 1024;
 /// v1 整块模式内存解密体积上限：20 MiB（超出请使用 v2 分块流式加密，避免移动端 OOM）。
 const int kMaxV1InMemoryDecryptBytes = 20 * 1024 * 1024;
 
+void _validateChunkSize(int chunkSize) {
+  if (chunkSize < kMinAttachmentChunkSize ||
+      chunkSize > kMaxAttachmentChunkSize) {
+    throw RangeError.range(
+      chunkSize,
+      kMinAttachmentChunkSize,
+      kMaxAttachmentChunkSize,
+      'chunkSize',
+    );
+  }
+}
+
 /// 附件端到端加密结果（内存态 v1，或流式 v2 仅返回元数据）。
 class EncryptedAttachment {
   const EncryptedAttachment({
@@ -131,6 +143,7 @@ EncryptedAttachment encryptAttachmentChunkedBytes(
   Uint8List plaintext, {
   int chunkSize = kDefaultAttachmentChunkSize,
 }) {
+  _validateChunkSize(chunkSize);
   final r = Random.secure();
   final key = Uint8List.fromList(List.generate(32, (_) => r.nextInt(256)));
   final baseNonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
@@ -258,15 +271,7 @@ Future<EncryptedAttachmentFile> encryptAttachmentFileToTemp({
   required String outputPath,
   int chunkSize = kDefaultAttachmentChunkSize,
 }) async {
-  if (chunkSize < kMinAttachmentChunkSize ||
-      chunkSize > kMaxAttachmentChunkSize) {
-    throw RangeError.range(
-      chunkSize,
-      kMinAttachmentChunkSize,
-      kMaxAttachmentChunkSize,
-      'chunkSize',
-    );
-  }
+  _validateChunkSize(chunkSize);
   final res = await Isolate.run(() async {
     await LibSignal.init();
     final r = Random.secure();
@@ -275,11 +280,13 @@ Future<EncryptedAttachmentFile> encryptAttachmentFileToTemp({
         Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
     final cipher = Aes256GcmSiv(key: key);
 
-    final inFile = File(inputPath).openSync(mode: FileMode.read);
-    final outFile = File(outputPath).openSync(mode: FileMode.write);
+    RandomAccessFile? inFile;
+    RandomAccessFile? outFile;
     var totalWritten = 0;
     var succeeded = false;
     try {
+      inFile = File(inputPath).openSync(mode: FileMode.read);
+      outFile = File(outputPath).openSync(mode: FileMode.write);
       final totalLen = inFile.lengthSync();
       outFile.writeFromSync(kChunkedAttachmentMagic);
       final headerMeta = ByteData(4)..setUint32(0, chunkSize, Endian.big);
@@ -307,8 +314,12 @@ Future<EncryptedAttachmentFile> encryptAttachmentFileToTemp({
       outFile.flushSync();
       succeeded = true;
     } finally {
-      inFile.closeSync();
-      outFile.closeSync();
+      try {
+        inFile?.closeSync();
+      } catch (_) {}
+      try {
+        outFile?.closeSync();
+      } catch (_) {}
       if (!succeeded) {
         try {
           final out = File(outputPath);
@@ -341,10 +352,12 @@ Future<void> decryptAttachmentFileToFile({
 }) async {
   await Isolate.run(() async {
     await LibSignal.init();
-    final inFile = File(encryptedPath).openSync(mode: FileMode.read);
-    final outFile = File(outputPath).openSync(mode: FileMode.write);
+    RandomAccessFile? inFile;
+    RandomAccessFile? outFile;
     var succeeded = false;
     try {
+      inFile = File(encryptedPath).openSync(mode: FileMode.read);
+      outFile = File(outputPath).openSync(mode: FileMode.write);
       final totalLen = inFile.lengthSync();
       final headerProbe = inFile.readSync(kChunkedAttachmentMagic.length + 4);
       if (!isChunkedAttachmentHeader(headerProbe)) {
@@ -414,8 +427,12 @@ Future<void> decryptAttachmentFileToFile({
       outFile.flushSync();
       succeeded = true;
     } finally {
-      inFile.closeSync();
-      outFile.closeSync();
+      try {
+        inFile?.closeSync();
+      } catch (_) {}
+      try {
+        outFile?.closeSync();
+      } catch (_) {}
       if (!succeeded) {
         try {
           final out = File(outputPath);

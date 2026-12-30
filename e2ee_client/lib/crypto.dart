@@ -33,6 +33,7 @@ class CryptoSession {
   late final InMemoryKyberPreKeyStore kyberPreKeyStore;
 
   final Map<String, SessionCipher> _ciphers = {};
+  final Map<String, int> _peerDeviceIds = {};
 
   int _allocKeyId() {
     // 使用安全随机起点 + 单调递增，避免硬编码 ID=1 冲突
@@ -147,9 +148,10 @@ class CryptoSession {
   }
 
   /// 直接以底层 sessionStore 为单一事实来源，消除被动建链/重置后的状态漂移。
-  Future<bool> hasSession(String peer, {int peerDeviceId = 1}) async {
+  Future<bool> hasSession(String peer, {int? peerDeviceId}) async {
+    final devId = peerDeviceId ?? _peerDeviceIds[peer] ?? 1;
     final rec = await sessionStore.loadSession(
-      ProtocolAddress(name: peer, deviceId: peerDeviceId),
+      ProtocolAddress(name: peer, deviceId: devId),
     );
     return rec != null;
   }
@@ -158,6 +160,7 @@ class CryptoSession {
   Future<void> resetSession(String peer) async {
     await sessionStore.deleteAllSessions(peer);
     _ciphers.remove(peer);
+    _peerDeviceIds.remove(peer);
   }
 
   /// 用对方公钥包建立会话（X3DH/PQXDH），兼容 OPK 池耗尽时 `prekey_id`/`prekey_pub` 为 null 的情况。
@@ -189,17 +192,19 @@ class CryptoSession {
       ProtocolAddress(name: peer, deviceId: targetDeviceId),
       pb,
     );
+    _peerDeviceIds[peer] = targetDeviceId;
   }
 
   /// 加密，返回 base64([消息类型 1 字节][密文])。
   Future<String> encrypt(
     String peer,
     String plaintext, {
-    int peerDeviceId = 1,
+    int? peerDeviceId,
   }) async {
+    final devId = peerDeviceId ?? _peerDeviceIds[peer] ?? 1;
     final cipher = _cipherFor(peer);
     final msg = await cipher.encrypt(
-      ProtocolAddress(name: peer, deviceId: peerDeviceId),
+      ProtocolAddress(name: peer, deviceId: devId),
       Uint8List.fromList(utf8.encode(plaintext)),
     );
     final full = Uint8List(msg.ciphertext.length + 1);
@@ -212,8 +217,9 @@ class CryptoSession {
   Future<String> decrypt(
     String peer,
     String encoded, {
-    int peerDeviceId = 1,
+    int? peerDeviceId,
   }) async {
+    final devId = peerDeviceId ?? _peerDeviceIds[peer] ?? 1;
     final cipher = _cipherFor(peer);
     final bytes = base64Decode(encoded);
     if (bytes.length < 2) {
@@ -223,7 +229,7 @@ class CryptoSession {
     final ct = Uint8List.fromList(bytes.sublist(1));
     final cm = CiphertextMessage.fromRaw(messageType: msgType, ciphertext: ct);
     final plaintext = await cipher.decrypt(
-      ProtocolAddress(name: peer, deviceId: peerDeviceId),
+      ProtocolAddress(name: peer, deviceId: devId),
       cm,
     );
     return utf8.decode(plaintext);

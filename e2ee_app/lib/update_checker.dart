@@ -362,15 +362,21 @@ class UpdateChecker {
       } catch (_) {}
     }
 
-    // 兜底从重定向后的最终 URL（.../releases/tag/<tag>）提取 Latest 标签；
+    // 兜底从重定向后的最终 URL（严格限定 https://github.com/.../releases/tag/<tag>）提取 Latest 标签；
     // 若仓库无任何正式版，GitHub 会跳转到 /releases（不含 /releases/tag/），此时视作无更新。
     if (tagName.isEmpty) {
-      final finalPath = webResp.request?.url.path ?? '';
-      const marker = '/releases/tag/';
-      final idx = finalPath.indexOf(marker);
-      if (idx >= 0) {
-        final rest = finalPath.substring(idx + marker.length).split('/').first;
-        tagName = Uri.decodeComponent(rest).trim();
+      final finalUri = webResp.request?.url;
+      if (finalUri != null &&
+          finalUri.scheme.toLowerCase() == 'https' &&
+          finalUri.host.toLowerCase() == 'github.com') {
+        final finalPath = finalUri.path;
+        const marker = '/releases/tag/';
+        final idx = finalPath.indexOf(marker);
+        if (idx >= 0) {
+          final rest =
+              finalPath.substring(idx + marker.length).split('/').first;
+          tagName = Uri.decodeComponent(rest).trim();
+        }
       }
     }
 

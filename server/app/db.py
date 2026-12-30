@@ -213,34 +213,37 @@ def init_db() -> None:
             conn.execute("ALTER TABLE pending_messages ADD COLUMN group_id TEXT")
 
         if _pending_has_single_col_msg_id_unique(conn):
-            conn.execute(
-                """
-                CREATE TABLE pending_messages_v2 (
-                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                    msg_id       TEXT NOT NULL,
-                    to_user_id   INTEGER NOT NULL,
-                    from_user_id INTEGER NOT NULL,
-                    ciphertext   BLOB NOT NULL,
-                    group_id     TEXT,
-                    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
-                    UNIQUE (msg_id, to_user_id)
-                )
-                """
-            )
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO pending_messages_v2
-                    (id, msg_id, to_user_id, from_user_id, ciphertext, group_id, created_at)
-                SELECT id, msg_id, to_user_id, from_user_id, ciphertext, group_id, created_at
-                FROM pending_messages
-                """
-            )
-            conn.execute("DROP TABLE pending_messages")
-            conn.execute("ALTER TABLE pending_messages_v2 RENAME TO pending_messages")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_pending_to_user "
-                "ON pending_messages (to_user_id, id)"
-            )
+            conn.commit()
+            with get_conn(immediate=True) as mig_conn:
+                if _pending_has_single_col_msg_id_unique(mig_conn):
+                    mig_conn.execute(
+                        """
+                        CREATE TABLE pending_messages_v2 (
+                            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                            msg_id       TEXT NOT NULL,
+                            to_user_id   INTEGER NOT NULL,
+                            from_user_id INTEGER NOT NULL,
+                            ciphertext   BLOB NOT NULL,
+                            group_id     TEXT,
+                            created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                            UNIQUE (msg_id, to_user_id)
+                        )
+                        """
+                    )
+                    mig_conn.execute(
+                        """
+                        INSERT OR IGNORE INTO pending_messages_v2
+                            (id, msg_id, to_user_id, from_user_id, ciphertext, group_id, created_at)
+                        SELECT id, msg_id, to_user_id, from_user_id, ciphertext, group_id, created_at
+                        FROM pending_messages
+                        """
+                    )
+                    mig_conn.execute("DROP TABLE pending_messages")
+                    mig_conn.execute("ALTER TABLE pending_messages_v2 RENAME TO pending_messages")
+                    mig_conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_pending_to_user "
+                        "ON pending_messages (to_user_id, id)"
+                    )
 
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pending_to_user_group "

@@ -160,8 +160,10 @@ class _DashboardPageState extends State<DashboardPage> {
         },
       ),
     );
-    userCtrl.dispose();
-    pwdCtrl.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      userCtrl.dispose();
+      pwdCtrl.dispose();
+    });
 
     if (createdInfo == null || !mounted) return;
     await showDialog<void>(
@@ -320,7 +322,9 @@ class _DashboardPageState extends State<DashboardPage> {
         },
       ),
     );
-    pwdCtrl.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      pwdCtrl.dispose();
+    });
 
     if (updatedPwd == null || !mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -839,7 +843,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    '提示：检测到远程服务器上的 /opt/chat 仍为旧版服务端代码，账号增删改密仍可正常写入数据库，但实时在线状态与免重启开关推送需将最新 server/ 目录更新至服务器后生效。',
+                    '提示：检测到远程服务器上的 ${widget.controller.activeProfile?.appDir ?? '/opt/chat'} 仍为旧版服务端代码，账号增删改密仍可正常写入数据库，但实时在线状态与免重启开关推送需将最新 server/ 目录更新至服务器后生效。',
                     style: TextStyle(
                       fontSize: 12,
                       color: cs.onTertiaryContainer,

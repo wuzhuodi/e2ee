@@ -6,6 +6,7 @@ import 'package:e2ee_app/account_storage.dart';
 import 'package:e2ee_app/attachment_crypto.dart';
 import 'package:e2ee_app/db.dart';
 import 'package:e2ee_app/file_safety.dart';
+import 'package:e2ee_app/image_utils.dart';
 import 'package:e2ee_app/screen_security.dart';
 import 'package:e2ee_app/update_checker.dart';
 import 'package:e2ee_app/vault.dart';
@@ -237,7 +238,18 @@ void main() {
   });
 
   group('H-8 / M-12 / L-10: Attachment crypto guards', () {
-    test('rejects invalid v2 chunkSize header', () {
+    test('rejects invalid v2 chunkSize header and encryptAttachmentChunkedBytes bounds', () {
+      expect(
+        () => encryptAttachmentChunkedBytes(Uint8List(16), chunkSize: 16),
+        throwsRangeError,
+      );
+      expect(
+        () => encryptAttachmentChunkedBytes(
+          Uint8List(16),
+          chunkSize: kMaxAttachmentChunkSize + 1,
+        ),
+        throwsRangeError,
+      );
       final bad = BytesBuilder();
       bad.add(kChunkedAttachmentMagic);
       bad.add((ByteData(4)..setUint32(0, 16, Endian.big)).buffer.asUint8List());
@@ -249,6 +261,39 @@ void main() {
           nonceBase64: base64Encode(Uint8List(12)),
         ),
         throwsFormatException,
+      );
+    });
+  });
+
+  group('Re-audit M-8 & L-15: Malformed GIF rejection & strict acct_ AAD guard', () {
+    test('malformed GIF is never passed through raw with unstripped comments', () async {
+      // 伪造 GIF89a 头部但截断/损坏（无法通过块解析且不可解码），必须抛 FormatException 而非原样透传
+      final malformedGif = Uint8List.fromList([
+        ...utf8.encode('GIF89a'),
+        1, 0, 1, 0, 0x00, 0, 0,
+        0x21, 0xFE, 0x0A, ...utf8.encode('SECRET_GPS'), // 缺少子块终止 0x00 与 Trailer 0x3B
+      ]);
+      await expectLater(
+        prepareImageForSending(malformedGif, filename: 'bad.gif'),
+        throwsFormatException,
+      );
+    });
+
+    test('acct_ namespace refuses suffix-only aad_name spoofing without anchor/serverBase', () async {
+      final store = _MemStore();
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+      final s = await vm.createVault('deadbeef', 'Pass#2026!');
+      s.lock();
+
+      const forgedSid = 'acct_0123456789abcdef01234567_deadbeef';
+      final rawMeta = jsonDecode(store.data.remove('vault_meta_deadbeef')!)
+          as Map<String, dynamic>;
+      rawMeta['aad_name'] = 'deadbeef';
+      store.data['vault_meta_$forgedSid'] = jsonEncode(rawMeta);
+
+      await expectLater(
+        vm.unlock(forgedSid, 'Pass#2026!'),
+        throwsA(isA<VaultWrongPasswordException>()),
       );
     });
   });

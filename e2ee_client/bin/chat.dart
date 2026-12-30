@@ -12,6 +12,9 @@ String _readPasswordSecurely(String username) {
   if (fromEnv != null && fromEnv.isNotEmpty) {
     return fromEnv;
   }
+  if (!stdin.hasTerminal) {
+    return (stdin.readLineSync(encoding: utf8) ?? '').trim();
+  }
   stdout.write('请输入 $username 的密码（不会回显）: ');
   final prevEcho = stdin.echoMode;
   try {
@@ -66,24 +69,26 @@ Future<void> main(List<String> args) async {
     var wsClosed = false;
     ws.listen(
       (data) async {
-        final msg = jsonDecode(data as String) as Map<String, dynamic>;
-        if (msg['type'] == 'error') {
-          stdout.writeln('\n[服务端提示] ${msg['detail'] ?? msg}');
-          return;
-        }
-        if (msg['type'] == 'message') {
-          try {
-            final plaintext = await crypto.decrypt(
-              msg['from'] as String,
-              msg['ciphertext'] as String,
-            );
-            stdout.writeln('\n[${msg['from']}] $plaintext');
-            if (msg['offline'] == true) {
+        try {
+          final decoded = jsonDecode(data as String);
+          if (decoded is! Map<String, dynamic>) return;
+          final msg = decoded;
+          if (msg['type'] == 'error') {
+            stdout.writeln('\n[服务端提示] ${msg['detail'] ?? msg}');
+            return;
+          }
+          if (msg['type'] == 'message') {
+            final from = msg['from'] as String?;
+            final ct = msg['ciphertext'] as String?;
+            if (from == null || ct == null) return;
+            final plaintext = await crypto.decrypt(from, ct);
+            stdout.writeln('\n[$from] $plaintext');
+            if (msg['offline'] == true && msg['id'] != null) {
               ws.add(jsonEncode({'type': 'ack', 'ids': [msg['id']]}));
             }
-          } catch (e) {
-            stdout.writeln('\n[解密失败] $e');
           }
+        } catch (e) {
+          stdout.writeln('\n[处理消息失败] $e');
         }
       },
       onError: (Object err) {

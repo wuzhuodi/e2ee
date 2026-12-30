@@ -270,10 +270,10 @@ class ChatDatabase {
     }
   }
 
-  /// 物理删除该用户的聊天数据库文件（含 -wal 与 -shm 附属文件）。
+  /// 物理删除该用户的聊天数据库文件（含 -wal、-shm、-journal 附属文件）；主库或 WAL/SHM 删除失败会向上抛出。
   static Future<void> deleteDatabaseFiles(String username) async {
     final basePath = await _dbPath(username);
-    Object? primaryError;
+    Object? criticalError;
     for (final suffix in const ['', '-wal', '-shm', '-journal']) {
       final file = File('$basePath$suffix');
       try {
@@ -282,13 +282,13 @@ class ChatDatabase {
         }
       } catch (e) {
         debugPrint('删除数据库文件失败($basePath$suffix): $e');
-        if (suffix.isEmpty) {
-          primaryError = e;
+        if (suffix != '-journal' && criticalError == null) {
+          criticalError = e;
         }
       }
     }
-    if (primaryError != null) {
-      throw primaryError;
+    if (criticalError != null) {
+      throw criticalError;
     }
   }
 
@@ -301,11 +301,12 @@ class ChatDatabase {
     }
   }
 
-  /// 将旧命名空间的数据库文件（含附属文件）重命名到新命名空间；目标已存在时不覆盖。
+  /// 将旧命名空间的数据库文件（含附属文件）重命名到新命名空间；目标已存在时不覆盖，主库重命名失败向上抛出。
   static Future<void> renameDatabaseFiles(String fromId, String toId) async {
     final fromBase = await _dbPath(fromId);
     final toBase = await _dbPath(toId);
     if (await File(toBase).exists()) return;
+    Object? primaryError;
     for (final suffix in const ['', '-wal', '-shm', '-journal']) {
       final src = File('$fromBase$suffix');
       try {
@@ -314,7 +315,13 @@ class ChatDatabase {
         }
       } catch (e) {
         debugPrint('迁移数据库文件失败($fromBase$suffix): $e');
+        if (suffix.isEmpty) {
+          primaryError = e;
+        }
       }
+    }
+    if (primaryError != null) {
+      throw primaryError;
     }
   }
 

@@ -285,6 +285,12 @@ class HardwareBiometricAdapter implements BiometricAdapter {
       if (e.code == 'UNSUPPORTED') {
         throw const VaultBiometricFailedException('当前设备不支持硬件生物验证，请改用主密码或 PIN 码');
       }
+      if (e.code == 'AUTH_CANCELED') {
+        throw const VaultBiometricFailedException('已取消生物验证，未启用');
+      }
+      if (e.code == 'AUTH_LOCKOUT') {
+        throw const VaultBiometricFailedException('生物验证失败次数过多已被系统临时锁定，请稍后再试');
+      }
       if (e.code == 'AUTH_FAILED') {
         throw const VaultBiometricFailedException('生物验证未通过，未启用');
       }
@@ -323,6 +329,12 @@ class HardwareBiometricAdapter implements BiometricAdapter {
     } on PlatformException catch (e) {
       if (e.code == 'KEY_INVALIDATED' || e.code == 'UNSUPPORTED') {
         throw const VaultBiometricInvalidatedException();
+      }
+      if (e.code == 'AUTH_CANCELED') {
+        throw const VaultBiometricFailedException('已取消生物验证，请重试或改用主密码解锁');
+      }
+      if (e.code == 'AUTH_LOCKOUT') {
+        throw const VaultBiometricFailedException('生物验证尝试次数过多已被系统锁定，请改用主密码解锁');
       }
       throw const VaultBiometricFailedException();
     }
@@ -992,7 +1004,7 @@ class VaultManager {
     if (rawAadName == null || rawAadName.isEmpty || rawAadName == username) {
       return username;
     }
-    if (username.endsWith('_$rawAadName')) {
+    if (!username.startsWith('acct_') && username.endsWith('_$rawAadName')) {
       return rawAadName;
     }
     if (serverBase != null &&

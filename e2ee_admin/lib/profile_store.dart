@@ -128,10 +128,16 @@ class ProfileStore {
     }
 
     try {
-      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('known_hosts 根节点不是 JSON 对象');
+      }
       return decoded.map((k, v) => MapEntry(k, v.toString()));
-    } catch (_) {
-      return {};
+    } catch (e) {
+      // 严禁在指纹列表损坏时静默降级返回空表（避免回退首次 TOFU 信任），明确提示管理员排查
+      throw AdminOperationException(
+        '系统安全存储中的 SSH 主机指纹数据已损坏，已拒绝自动降级信任，请排查凭据管理器：$e',
+      );
     }
   }
 

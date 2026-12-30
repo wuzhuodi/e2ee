@@ -753,6 +753,43 @@ async def get_keys(
 
 # ---------- 加密附件（视频 / 文件密文暂存，非阻塞流式写盘 + 配额控制） ----------
 
+def _validate_attachment_target_sync(
+    uploader_id: int,
+    *,
+    target_username: str | None = None,
+    target_group_id: str | None = None,
+) -> None:
+    """在流式接收 50 MB 附件落盘前预先校验目标用户/群组成员身份，避免无效上传白占磁盘与带宽。"""
+    if target_username and target_group_id:
+        raise HTTPException(
+            status_code=400,
+            detail="不能同时指定 X-Attachment-Target-User 与 X-Attachment-Target-Group",
+        )
+    if not target_username and not target_group_id:
+        return
+    with get_conn() as conn:
+        if target_group_id:
+            in_grp = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (target_group_id, uploader_id),
+            ).fetchone()
+            if in_grp is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="无权向目标群组上传附件（群组不存在或非群成员）",
+                )
+        elif target_username:
+            u_row = conn.execute(
+                "SELECT id FROM users WHERE username = ?",
+                (target_username,),
+            ).fetchone()
+            if u_row is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="目标接收用户不存在，拒绝上传附件",
+                )
+
+
 def _record_attachment_db_sync(
     att_id: str,
     uploader_id: int,
@@ -761,6 +798,11 @@ def _record_attachment_db_sync(
     target_username: str | None = None,
     target_group_id: str | None = None,
 ) -> None:
+    if target_username and target_group_id:
+        raise HTTPException(
+            status_code=400,
+            detail="不能同时指定 X-Attachment-Target-User 与 X-Attachment-Target-Group",
+        )
     with get_conn() as conn:
         target_uid: int | None = None
         bound_gid: str | None = None
@@ -840,6 +882,17 @@ async def upload_attachment(
         if expected_len > 0
         else min(_CHUNKED_QUOTA_STEP_BYTES, MAX_ATTACHMENT_BYTES)
     )
+    target_username = (request.headers.get("x-attachment-target-user") or "").strip()[:64] or None
+    target_group_id = (request.headers.get("x-attachment-target-group") or "").strip()[:64] or None
+
+    # 先校验目标作用域再预占配额与落盘，避免恶意/错误目标白消耗 50 MB I/O
+    await asyncio.to_thread(
+        _validate_attachment_target_sync,
+        user["user_id"],
+        target_username=target_username,
+        target_group_id=target_group_id,
+    )
+
     ok, _ = await asyncio.to_thread(
         _reserve_upload_quota_sync, user["user_id"], initial_reserve
     )
@@ -849,9 +902,6 @@ async def upload_attachment(
             detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
         )
     reserved_bytes = initial_reserve
-
-    target_username = (request.headers.get("x-attachment-target-user") or "").strip()[:64] or None
-    target_group_id = (request.headers.get("x-attachment-target-group") or "").strip()[:64] or None
 
     att_id = uuid.uuid4().hex
     tmp_target = ATTACHMENTS_DIR / f"{att_id}.tmp"
@@ -957,7 +1007,14 @@ def download_attachment(
         raise HTTPException(status_code=404, detail="附件不存在或已过期")
     if not allowed:
         raise HTTPException(status_code=403, detail="无权访问该附件")
-    return FileResponse(target, media_type="application/octet-stream")
+    return FileResponse(
+        target,
+        media_type="application/octet-stream",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{attachment_id}.bin"',
+        },
+    )
 
 
 # ---------- 群组管理（仅存成员关系元数据，消息端到端加密） ----------

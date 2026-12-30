@@ -344,7 +344,7 @@ async def handle_ws(
             get_effective_server_features_for_user, user_id
         )
         if already_accepted:
-            await _safe_send(
+            sent_ok = await _safe_send(
                 ws,
                 json.dumps(
                     {
@@ -359,6 +359,8 @@ async def handle_ws(
                     }
                 ),
             )
+            if not sent_ok:
+                return
         await broadcast_presence(user_id, username, True)
         # 上线先推送离线密文
         await _deliver_pending(user_id, ws)
@@ -614,7 +616,7 @@ def _fetch_pending_batch_sync(
     after_id: int = 0,
     limit: int = _PENDING_BATCH_SIZE,
 ) -> list[tuple[int, dict]]:
-    with get_conn() as conn:
+    with get_conn(immediate=(after_id == 0)) as conn:
         if after_id == 0:
             conn.execute(
                 """

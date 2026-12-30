@@ -341,12 +341,18 @@ class UpdateChecker {
     }
 
     if (tagName.isEmpty) {
-      final finalPath = webResp.request?.url.path ?? '';
-      const marker = '/releases/tag/';
-      final idx = finalPath.indexOf(marker);
-      if (idx >= 0) {
-        final rest = finalPath.substring(idx + marker.length).split('/').first;
-        tagName = Uri.decodeComponent(rest).trim();
+      final finalUri = webResp.request?.url;
+      if (finalUri != null &&
+          finalUri.scheme.toLowerCase() == 'https' &&
+          finalUri.host.toLowerCase() == 'github.com') {
+        final finalPath = finalUri.path;
+        const marker = '/releases/tag/';
+        final idx = finalPath.indexOf(marker);
+        if (idx >= 0) {
+          final rest =
+              finalPath.substring(idx + marker.length).split('/').first;
+          tagName = Uri.decodeComponent(rest).trim();
+        }
       }
     }
 

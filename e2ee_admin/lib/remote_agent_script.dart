@@ -782,10 +782,33 @@ def main() -> None:
                     pass
             tmp_file = bak_dir / f"chat_backup_{uuid.uuid4().hex}.db"
             try:
-                with closing(sqlite3.connect(str(db_path), timeout=10.0)) as src:
+                # 先以 0o640 原子建文件，杜绝备份期间出现短暂 0o644 全局可读窗口
+                fd = os.open(
+                    str(tmp_file),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o640,
+                )
+                try:
+                    try:
+                        os.fchmod(fd, 0o640)
+                    except OSError:
+                        pass
+                finally:
+                    os.close(fd)
+                # 只读模式打开源库，避免争抢写锁及非 root 只读用户失败
+                with closing(
+                    sqlite3.connect(
+                        f"file:{db_path}?mode=ro",
+                        uri=True,
+                        timeout=10.0,
+                    )
+                ) as src:
                     with closing(sqlite3.connect(str(tmp_file))) as dst:
                         src.backup(dst)
-                os.chmod(str(tmp_file), 0o640)
+                try:
+                    os.chmod(str(tmp_file), 0o640)
+                except OSError:
+                    pass
             except BaseException:
                 try:
                     tmp_file.unlink(missing_ok=True)

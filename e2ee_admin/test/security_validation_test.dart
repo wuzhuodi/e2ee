@@ -38,9 +38,11 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  test('validateSafeAppDir rejects relative paths, traversal, trailing slash, and double slash', () {
+  test('validateSafeAppDir validates segments strictly (rejects /./, /../, //, trailing /; allows /opt/app..v2)', () {
     expect(() => SshAdminController.validateSafeAppDir('/opt/chat'), returnsNormally);
+    expect(() => SshAdminController.validateSafeAppDir('/opt/app..v2'), returnsNormally);
     expect(SshAdminController.normalizeAppDir('/opt/chat///'), '/opt/chat');
+    expect(() => SshAdminController.validateSafeAppDir('/opt/./chat'), throwsA(isA<AdminOperationException>()));
     expect(() => SshAdminController.validateSafeAppDir('/opt/chat/'), throwsA(isA<AdminOperationException>()));
     expect(() => SshAdminController.validateSafeAppDir('/opt//chat'), throwsA(isA<AdminOperationException>()));
     expect(() => SshAdminController.validateSafeAppDir('opt/chat'), throwsA(isA<AdminOperationException>()));
@@ -123,6 +125,13 @@ void main() {
     final hosts = await okStore.loadKnownHosts();
     expect(hosts['example.com:22'], 'ssh-ed25519|aa:bb');
     expect(prefs.getString('admin_known_hosts_v1'), isNull);
+
+    // Re-audit L-23: known_hosts JSON 损坏时必须抛错，绝不静默返回空表降级回首次 TOFU
+    mem.data['admin_known_hosts_v1'] = '{not-valid-json';
+    await expectLater(
+      okStore.loadKnownHosts(),
+      throwsA(isA<AdminOperationException>()),
+    );
   });
 
   test('M-29: UpdateChecker handles SemVer prerelease order correctly', () {

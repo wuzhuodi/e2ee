@@ -43,11 +43,14 @@ PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
   final detectedMime = _detectMime(rawBytes);
   if (detectedMime == 'image/gif' && rawBytes.length <= _targetMaxBytes) {
     final strippedGif = _stripGifMetadataExtensions(rawBytes);
-    return PreparedImage(
-      bytes: strippedGif,
-      mime: 'image/gif',
-      name: _withExtension(filename, '.gif'),
-    );
+    if (strippedGif != null) {
+      return PreparedImage(
+        bytes: strippedGif,
+        mime: 'image/gif',
+        name: _withExtension(filename, '.gif'),
+      );
+    }
+    // GIF 块解析失败时绝不原样透传可能含 Comment/XMP 的字节，转入全量重编码路径（不可解码则抛 FormatException）
   }
 
   final decoded = img.decodeImage(rawBytes);
@@ -94,9 +97,9 @@ PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
 }
 
 /// 剥离 GIF87a/GIF89a 中的 Comment Extension (0xFE) 与非动画 Application Extension（如 XMP），
-/// 保留 NETSCAPE2.0 / ANIMEXTS1.0 循环动画扩展块。
-Uint8List _stripGifMetadataExtensions(Uint8List data) {
-  if (data.length < 13) return data;
+/// 保留 NETSCAPE2.0 / ANIMEXTS1.0 循环动画扩展块；若结构异常返回 null 交由上层重编码或拒绝，绝不透传原始字节。
+Uint8List? _stripGifMetadataExtensions(Uint8List data) {
+  if (data.length < 13) return null;
   try {
     final out = BytesBuilder(copy: false);
     var pos = 6; // Header: GIF87a / GIF89a
@@ -104,33 +107,35 @@ Uint8List _stripGifMetadataExtensions(Uint8List data) {
     final hasGct = (packed & 0x80) != 0;
     final gctSize = hasGct ? 3 * (1 << ((packed & 0x07) + 1)) : 0;
     pos = 13 + gctSize;
-    if (pos > data.length) return data;
+    if (pos > data.length) return null;
     out.add(data.sublist(0, pos));
 
+    var sawTrailer = false;
     while (pos < data.length) {
       final introducer = data[pos];
       if (introducer == 0x3B) {
         // Trailer
         out.addByte(0x3B);
+        sawTrailer = true;
         break;
       } else if (introducer == 0x2C) {
         // Image Descriptor (10 bytes) + optional LCT + LZW min code + sub-blocks
-        if (pos + 10 > data.length) return data;
+        if (pos + 10 > data.length) return null;
         final imgPacked = data[pos + 9];
         final hasLct = (imgPacked & 0x80) != 0;
         final lctSize = hasLct ? 3 * (1 << ((imgPacked & 0x07) + 1)) : 0;
         var cur = pos + 10 + lctSize;
-        if (cur >= data.length) return data;
+        if (cur >= data.length) return null;
         cur += 1; // LZW minimum code size
         cur = _skipGifSubBlocks(data, cur);
-        if (cur < 0) return data;
+        if (cur < 0) return null;
         out.add(data.sublist(pos, cur));
         pos = cur;
       } else if (introducer == 0x21) {
-        if (pos + 2 > data.length) return data;
+        if (pos + 2 > data.length) return null;
         final label = data[pos + 1];
         final end = _skipGifSubBlocks(data, pos + 2);
-        if (end < 0) return data;
+        if (end < 0) return null;
         var keep = true;
         if (label == 0xFE) {
           // Comment Extension：剥离注释元数据
@@ -147,12 +152,12 @@ Uint8List _stripGifMetadataExtensions(Uint8List data) {
         }
         pos = end;
       } else {
-        return data;
+        return null;
       }
     }
-    return out.toBytes();
+    return sawTrailer ? out.toBytes() : null;
   } catch (_) {
-    return data;
+    return null;
   }
 }
 

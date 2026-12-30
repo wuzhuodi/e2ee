@@ -271,7 +271,12 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           }
           _createdVaultPwd = masterPwd;
         } else if (_createdVaultPwd != null && _createdVaultPwd != masterPwd) {
-          await vm.changePassword(sid, _createdVaultPwd!, masterPwd);
+          await vm.changePassword(
+            sid,
+            _createdVaultPwd!,
+            masterPwd,
+            serverBase: widget.serverBase,
+          );
           _createdVaultPwd = masterPwd;
         }
         session = _createdSession!;
@@ -289,11 +294,20 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         if (widget.needsVaultCreation ||
             !widget.hasExistingPin ||
             pin.isNotEmpty) {
-          await vm.enablePinUnlock(sid, masterPwd!, pin);
+          await vm.enablePinUnlock(
+            sid,
+            masterPwd!,
+            pin,
+            serverBase: widget.serverBase,
+          );
         }
       } else if (_unlockMethod == UnlockMethod.biometric) {
         if (widget.needsVaultCreation || !widget.hasExistingBiometric) {
-          await vm.enableBiometricUnlock(sid, masterPwd!);
+          await vm.enableBiometricUnlock(
+            sid,
+            masterPwd!,
+            serverBase: widget.serverBase,
+          );
         }
       }
 
