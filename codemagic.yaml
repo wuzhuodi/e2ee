@@ -17,11 +17,11 @@ workflows:
 
       - name: Build iOS (no codesign)
         script: |
-          EXTRA_DEFINE=()
-          if [ -n "${CM_TAG:-}" ]; then
-            EXTRA_DEFINE+=(--dart-define="APP_VERSION=${CM_TAG#v}")
+          if [[ "${CM_TAG:-}" == v* ]]; then
+            flutter build ios --release --no-codesign --dart-define="APP_VERSION=${CM_TAG#v}"
+          else
+            flutter build ios --release --no-codesign
           fi
-          flutter build ios --release --no-codesign "${EXTRA_DEFINE[@]}"
 
       - name: Package unsigned IPA
         script: |

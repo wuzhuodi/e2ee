@@ -102,17 +102,22 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
         run: |
-          EXTRA_DEFINE=()
-          if [[ "$RELEASE_TAG" == v* ]]; then
-            EXTRA_DEFINE+=(--dart-define="APP_VERSION=${RELEASE_TAG#v}")
+          if [[ "${RELEASE_TAG:-}" == v* ]]; then
+            flutter build apk --release \
+              --no-pub \
+              --split-per-abi \
+              --target-platform android-arm64,android-arm \
+              --obfuscate \
+              --split-debug-info=build/app/outputs/symbols \
+              --dart-define="APP_VERSION=${RELEASE_TAG#v}"
+          else
+            flutter build apk --release \
+              --no-pub \
+              --split-per-abi \
+              --target-platform android-arm64,android-arm \
+              --obfuscate \
+              --split-debug-info=build/app/outputs/symbols
           fi
-          flutter build apk --release \
-            --no-pub \
-            --split-per-abi \
-            --target-platform android-arm64,android-arm \
-            --obfuscate \
-            --split-debug-info=build/app/outputs/symbols \
-            "${EXTRA_DEFINE[@]}"
           ls -lh build/app/outputs/flutter-apk/
 
       - uses: actions/upload-artifact@v7
@@ -273,11 +278,11 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || '') }}
         run: |
-          EXTRA_DEFINE=()
-          if [[ "$RELEASE_TAG" == v* ]]; then
-            EXTRA_DEFINE+=(--dart-define="APP_VERSION=${RELEASE_TAG#v}")
+          if [[ "${RELEASE_TAG:-}" == v* ]]; then
+            flutter build ios --release --no-codesign --no-pub --dart-define="APP_VERSION=${RELEASE_TAG#v}"
+          else
+            flutter build ios --release --no-codesign --no-pub
           fi
-          flutter build ios --release --no-codesign --no-pub "${EXTRA_DEFINE[@]}"
 
       - name: Package IPA
         working-directory: e2ee_app

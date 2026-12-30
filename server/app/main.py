@@ -886,7 +886,11 @@ async def upload_attachment(
     target_username = raw_target_username or None
     target_group_id = raw_target_group_id or None
 
-    # 先校验体积与目标作用域再计入频控和预占配额，避免非法参数/超限请求误扣上传配额
+    # 独立的高阈值前置限流：在查库校验目标用户之前拦截高速用户名枚举与线程池刷屏
+    if not security.check_and_record_attachment_upload_attempt(user["user_id"]):
+        raise HTTPException(status_code=429, detail="附件上传请求过于频繁，请稍后再试")
+
+    # 先校验体积与目标作用域再计入严格上传频控和预占配额，避免少量非法参数误扣上传配额
     await asyncio.to_thread(
         _validate_attachment_target_sync,
         user["user_id"],

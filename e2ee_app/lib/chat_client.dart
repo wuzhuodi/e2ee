@@ -549,6 +549,7 @@ class ChatClient extends ChangeNotifier {
       _resumeProbeTimer?.cancel();
       _connected = false;
       _reconnecting = false;
+      _upgradeRequired = false;
       _lockedPendingMessages.clear();
       _serverFeatures = const ServerFeatures();
       _serverConfigLoaded = false;

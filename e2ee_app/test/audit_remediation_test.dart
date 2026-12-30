@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:e2ee_app/account_storage.dart';
+import 'package:e2ee_app/app_info.dart';
 import 'package:e2ee_app/attachment_crypto.dart';
 import 'package:e2ee_app/db.dart';
 import 'package:e2ee_app/error_utils.dart';
@@ -458,6 +459,11 @@ void main() {
         friendlyErrorMessage(PlatformException(code: 'AUTH_LOCKOUT')),
         contains('锁定'),
       );
+    });
+
+    test('Round 5 M-3: default kAppVersion matches pubspec 1.4.0 without RC drift', () {
+      expect(kAppVersion, '1.4.0');
+      expect(UpdateChecker.compareVersions('v1.4.0', kAppVersion), 0);
     });
   });
 }

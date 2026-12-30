@@ -75,13 +75,14 @@ class SshAdminController extends ChangeNotifier {
       next.insert(0, profile);
     }
     try {
-      await _profileStore.saveProfiles(next);
-      await _profileStore.saveLastProfileId(profile.id);
+      // 先执行易受系统钥匙串状态影响的安全存储操作，再写入 SharedPreferences，避免失败后磁盘与内存状态分裂
       if (profile.rememberSecret && secret != null && secret.isNotEmpty) {
         await _profileStore.writeRememberedSecret(profile.id, secret);
       } else if (!profile.rememberSecret) {
         await _profileStore.deleteRememberedSecret(profile.id);
       }
+      await _profileStore.saveProfiles(next);
+      await _profileStore.saveLastProfileId(profile.id);
       _profiles = next;
       if (_activeProfile?.id == profile.id) {
         _activeProfile = profile;
@@ -89,6 +90,9 @@ class SshAdminController extends ChangeNotifier {
     } catch (_) {
       _profiles = previousProfiles;
       _activeProfile = previousActive;
+      try {
+        await _profileStore.saveProfiles(previousProfiles);
+      } catch (_) {}
       rethrow;
     } finally {
       notifyListeners();
@@ -99,11 +103,15 @@ class SshAdminController extends ChangeNotifier {
     final previousProfiles = _profiles;
     final next = _profiles.where((p) => p.id != profileId).toList();
     try {
-      await _profileStore.saveProfiles(next);
+      // 先删除钥匙串密钥再移除列表记录，钥匙串异常时 SharedPreferences 亦保持原样
       await _profileStore.deleteRememberedSecret(profileId);
+      await _profileStore.saveProfiles(next);
       _profiles = next;
     } catch (_) {
       _profiles = previousProfiles;
+      try {
+        await _profileStore.saveProfiles(previousProfiles);
+      } catch (_) {}
       rethrow;
     } finally {
       notifyListeners();

@@ -156,7 +156,7 @@ void main() {
     expect(UpdateChecker.compareVersions('1.4.0-rc.2', '1.4.0-rc.3'), -1);
   });
 
-  test('P1-13: upsertProfile and deleteProfile roll back in-memory state when persistence fails', () async {
+  test('P1-13 / L-4: upsertProfile and deleteProfile roll back both memory and SharedPreferences when secret storage fails', () async {
     final failingCtrl = SshAdminController(
       profileStore: ProfileStore(secretStorage: _FailingSecretStorage()),
     );
@@ -171,8 +171,14 @@ void main() {
       throwsA(isA<AdminOperationException>()),
     );
     expect(failingCtrl.profiles, isEmpty);
+    // 重建控制器读取 SharedPreferences，确认未残留半成品写入
+    final afterFailedUpsert = SshAdminController(
+      profileStore: ProfileStore(secretStorage: _MemSecretStorage()),
+    );
+    await afterFailedUpsert.init();
+    expect(afterFailedUpsert.profiles, isEmpty);
 
-    // 先在正常存储下保存一条配置，再模拟删除密钥失败应回滚删除
+    // 先在正常存储下保存一条配置，再模拟删除密钥失败应同时保留内存与 SharedPreferences
     final mem = _MemSecretStorage();
     final okStore = ProfileStore(secretStorage: mem);
     final okCtrl = SshAdminController(profileStore: okStore);
@@ -190,6 +196,13 @@ void main() {
     );
     expect(failingDelCtrl.profiles.length, 1);
     expect(failingDelCtrl.profiles.first.id, 'srv-1');
+
+    final afterFailedDelete = SshAdminController(
+      profileStore: ProfileStore(secretStorage: mem),
+    );
+    await afterFailedDelete.init();
+    expect(afterFailedDelete.profiles.length, 1);
+    expect(afterFailedDelete.profiles.first.id, 'srv-1');
   });
 
   test('P2-11: admin UpdateChecker rejects cross-repo GitHub web redirect path', () async {

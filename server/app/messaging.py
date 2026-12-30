@@ -393,7 +393,12 @@ async def handle_ws(
         pass
     except RuntimeError as exc:
         msg = str(exc).lower()
-        if "disconnect" in msg or "not connected" in msg or "close" in msg:
+        if (
+            "disconnect" in msg
+            or "not connected" in msg
+            or "already completed" in msg
+            or ("websocket" in msg and "close" in msg)
+        ):
             pass
         else:
             logger.exception("websocket runtime error for user=%s", username)

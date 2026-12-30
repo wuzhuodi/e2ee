@@ -307,6 +307,17 @@ class ChatDatabase {
     final fromBase = await _dbPath(fromId);
     final toBase = await _dbPath(toId);
     if (await File(toBase).exists()) return;
+    // 若目标主库不存在但残留了前次异常中断遗留的孤儿附属文件，先清理再迁移，防止冲突或污染新库
+    for (final orphanSuffix in const ['-wal', '-shm', '-journal']) {
+      final orphan = File('$toBase$orphanSuffix');
+      try {
+        if (await orphan.exists()) {
+          await orphan.delete();
+        }
+      } catch (e) {
+        debugPrint('清理残留目标数据库附属文件失败($toBase$orphanSuffix): $e');
+      }
+    }
     final renamedSuffixes = <String>[];
     Object? criticalError;
     for (final suffix in const ['', '-wal', '-shm', '-journal']) {

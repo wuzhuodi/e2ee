@@ -3,7 +3,7 @@
 const String kAdminAppName = 'E2EE Server Admin';
 const String kAdminAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '1.4.0-rc.3',
+  defaultValue: '1.4.0',
 );
 const String kCopyrightOwner = 'Wu Zhuodi';
 const String kGitHubRepo = 'wuzhuodi/e2ee';

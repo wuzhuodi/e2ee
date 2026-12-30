@@ -61,6 +61,8 @@ KEY_FETCH_WINDOW_SECONDS = 300
 # ---- 附件上传与下载限流 ----
 MAX_ATTACHMENT_UPLOADS = 20
 ATTACHMENT_WINDOW_SECONDS = 600  # 单用户每 10 分钟最多上传 20 个加密附件
+MAX_ATTACHMENT_UPLOAD_ATTEMPTS = 60
+ATTACHMENT_ATTEMPT_WINDOW_SECONDS = 300  # 单用户每 5 分钟最多发起 60 次附件目标校验/上传尝试（防关闭 show_users 时高速枚举用户名）
 MAX_ATTACHMENT_DOWNLOADS = 120
 ATTACHMENT_DOWNLOAD_WINDOW_SECONDS = 300  # 单用户/IP 每 5 分钟最多下载 120 次
 
@@ -92,6 +94,7 @@ _user_attempts: dict[tuple[str, str], deque[float]] = {}
 _ip_attempts: dict[str, deque[float]] = {}
 _global_user_attempts: dict[str, deque[float]] = {}
 _attachment_uploads: dict[int, deque[float]] = {}
+_attachment_upload_attempts: dict[int, deque[float]] = {}
 _attachment_downloads_user: dict[int, deque[float]] = {}
 _attachment_downloads_ip: dict[str, deque[float]] = {}
 _key_fetch_pair: dict[tuple[int, str], deque[float]] = {}
@@ -126,6 +129,7 @@ def _gc_if_needed(now: float) -> None:
         + len(_ip_attempts)
         + len(_global_user_attempts)
         + len(_attachment_uploads)
+        + len(_attachment_upload_attempts)
         + len(_attachment_downloads_user)
         + len(_attachment_downloads_ip)
         + len(_key_fetch_pair)
@@ -144,6 +148,7 @@ def _gc_if_needed(now: float) -> None:
     _prune_map(_ip_attempts, now, WINDOW_SECONDS)
     _prune_map(_global_user_attempts, now, WINDOW_SECONDS)
     _prune_map(_attachment_uploads, now, ATTACHMENT_WINDOW_SECONDS)
+    _prune_map(_attachment_upload_attempts, now, ATTACHMENT_ATTEMPT_WINDOW_SECONDS)
     _prune_map(_attachment_downloads_user, now, ATTACHMENT_DOWNLOAD_WINDOW_SECONDS)
     _prune_map(_attachment_downloads_ip, now, ATTACHMENT_DOWNLOAD_WINDOW_SECONDS)
     _prune_map(_key_fetch_pair, now, KEY_FETCH_WINDOW_SECONDS)
@@ -234,6 +239,19 @@ def check_and_record_key_fetch(requester_id: int, target_username: str) -> bool:
 
         u_q.append(now)
         p_q.append(now)
+        return True
+
+
+def check_and_record_attachment_upload_attempt(user_id: int) -> bool:
+    """附件上传前置防枚举限流（在校验目标用户/群组前执行，阻断高速用户名探测）。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _attachment_upload_attempts.setdefault(user_id, deque())
+        _prune_deque(q, now, ATTACHMENT_ATTEMPT_WINDOW_SECONDS)
+        if len(q) >= MAX_ATTACHMENT_UPLOAD_ATTEMPTS:
+            return False
+        q.append(now)
         return True
 
 
@@ -391,6 +409,7 @@ def reset_all_rate_limits() -> None:
         _ip_attempts.clear()
         _global_user_attempts.clear()
         _attachment_uploads.clear()
+        _attachment_upload_attempts.clear()
         _attachment_downloads_user.clear()
         _attachment_downloads_ip.clear()
         _key_fetch_pair.clear()

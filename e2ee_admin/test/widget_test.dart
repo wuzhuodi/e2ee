@@ -164,7 +164,8 @@ void main() {
     expect(await UpdateChecker.readAutoCheckEnabled(), isTrue);
 
     expect(UpdateChecker.compareVersions('v$kAdminAppVersion', kAdminAppVersion), 0);
-    expect(UpdateChecker.compareVersions('v1.4.0', kAdminAppVersion), 1);
+    expect(UpdateChecker.compareVersions('v1.4.0', kAdminAppVersion), 0);
+    expect(UpdateChecker.compareVersions('v1.4.0', '1.4.0-rc.3'), 1);
     expect(UpdateChecker.compareVersions('v1.5.0', kAdminAppVersion), 1);
     expect(UpdateChecker.compareVersions('v1.3.0', kAdminAppVersion), -1);
 

@@ -1042,3 +1042,20 @@ def test_round4_audit_regressions(isolated_env, monkeypatch, caplog):
         rec for rec in caplog.records if "websocket error" in rec.getMessage()
     ]
     assert ws_errors == []
+
+    # Round 5 M-2: 高速探测不存在的 X-Attachment-Target-User 超过前置防枚举阈值（60 次）后必须返回 429
+    hit_429 = False
+    for i in range(45):
+        r_probe = client.post(
+            "/api/attachments",
+            headers={
+                "Authorization": f"Bearer {tok_alice}",
+                "X-Attachment-Target-User": f"probe_enum_{i}",
+            },
+            content=b"noop",
+        )
+        if r_probe.status_code == 429:
+            hit_429 = True
+            break
+        assert r_probe.status_code == 404
+    assert hit_429 is True

@@ -457,8 +457,6 @@ def main() -> None:
             return
 
         if action == "create_user":
-            from app.security import hash_password
-
             raw_username = str(req.get("username") or "")
             password = str(req.get("password") or "")
             try:
@@ -469,6 +467,7 @@ def main() -> None:
             if len(password) < 8:
                 respond(False, error="密码长度至少需要 8 位")
                 return
+            from app.security import hash_password
             with closing(open_db(db_path)) as conn:
                 try:
                     conn.execute(

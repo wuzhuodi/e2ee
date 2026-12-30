@@ -24,14 +24,32 @@ sys.path.insert(0, '/opt/chat')
 from app.db import ATTACHMENTS_DIR, DB_PATH, init_db
 from app.security import hash_password
 
-init_db()
 ALPHABET = string.ascii_letters + string.digits
+RAW_USERS = json.loads(os.environ.get('E2EE_RESET_USERS_JSON', '[]'))
 USERS = [
     u.strip()
-    for u in json.loads(os.environ.get('E2EE_RESET_USERS_JSON', '[]'))
+    for u in RAW_USERS
     if isinstance(u, str) and u.strip()
 ]
 DOMAIN = os.environ.get('E2EE_RESET_DOMAIN', 'chat.example.com')
+
+if not USERS:
+    raise SystemExit('用户名列表不能为空，已中止（未修改数据库）')
+seen_users: set[str] = set()
+for name in USERS:
+    if len(name) > 64 or any(
+        c.isspace()
+        or ord(c) < 32
+        or 127 <= ord(c) <= 159
+        or unicodedata.category(c).startswith('C')
+        for c in name
+    ):
+        raise SystemExit(f'非法用户名: {name!r}，已中止（未修改数据库）')
+    if name in seen_users:
+        raise SystemExit(f'存在重复用户名: {name!r}，已中止（未修改数据库）')
+    seen_users.add(name)
+
+init_db()
 
 def gen_password(n=16):
     return ''.join(secrets.choice(ALPHABET) for _ in range(n))
@@ -69,14 +87,6 @@ if ATTACHMENTS_DIR.is_dir():
 
 results = []
 for name in USERS:
-    if len(name) > 64 or any(
-        c.isspace()
-        or ord(c) < 32
-        or 127 <= ord(c) <= 159
-        or unicodedata.category(c).startswith('C')
-        for c in name
-    ):
-        raise SystemExit(f'非法用户名: {name!r}')
     pwd = gen_password()
     conn.execute(
         'INSERT INTO users (username, password_hash) VALUES (?, ?)',

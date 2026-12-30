@@ -192,7 +192,7 @@ class MainActivity : FlutterFragmentActivity() {
                     return@setMethodCallHandler
                 }
                 val sourcePath = call.argument<String>("sourcePath")
-                val fileName = call.argument<String>("fileName") ?: "attachment.bin"
+                val fileName = sanitizeExportFileName(call.argument<String>("fileName"))
                 val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
                 val allowedFile = resolveAllowedExportFile(sourcePath)
                 if (allowedFile == null) {
@@ -486,6 +486,34 @@ class MainActivity : FlutterFragmentActivity() {
         isFlutterEngineAttached = false
         screenSecurityChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun sanitizeExportFileName(rawName: String?): String {
+        val trimmed = rawName?.trim().orEmpty()
+        val base = trimmed.substringAfterLast('/').substringAfterLast('\\')
+        var cleaned = base
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace('\u0000', '_')
+            .trim()
+        while (cleaned.startsWith('.')) {
+            cleaned = cleaned.substring(1)
+        }
+        if (cleaned.isEmpty()) {
+            return "attachment.bin"
+        }
+        if (cleaned.length > 120) {
+            val dotIdx = cleaned.lastIndexOf('.')
+            val ext = if (dotIdx > 0 && dotIdx < cleaned.length - 1) cleaned.substring(dotIdx + 1) else ""
+            if (ext.isNotEmpty() && ext.length <= 16) {
+                val stem = cleaned.substring(0, dotIdx)
+                val maxStem = (120 - ext.length - 1).coerceAtLeast(1)
+                cleaned = stem.take(maxStem) + "." + ext
+            } else {
+                cleaned = cleaned.take(120)
+            }
+        }
+        return cleaned
     }
 
     private fun resolveAllowedExportFile(rawPath: String?): File? {
