@@ -2236,6 +2236,7 @@ class ChatClient extends ChangeNotifier {
     Set<String>? deliveredMembers,
   }) async {
     await _ensureConnected();
+    final startGen = _sessionGeneration;
     try {
       if (isGroupConversation(target)) {
         final gid = groupIdOf(target);
@@ -2243,6 +2244,9 @@ class ChatClient extends ChangeNotifier {
         GroupInfo group;
         try {
           group = await _api!.getGroup(gid);
+          if (_disposed || _isLocked || startGen != _sessionGeneration) {
+            throw StateError('会话已锁定或已关闭');
+          }
           if (!group.members.contains(username)) {
             _leftGroupIds.add(gid);
             await _purgeGroupLocally(gid);
@@ -2251,6 +2255,9 @@ class ChatClient extends ChangeNotifier {
           }
           _groups[gid] = group;
         } on ApiException catch (e) {
+          if (_disposed || _isLocked || startGen != _sessionGeneration) {
+            throw StateError('会话已锁定或已关闭');
+          }
           if (e.statusCode == 403 || e.statusCode == 404) {
             _leftGroupIds.add(gid);
             await _purgeGroupLocally(gid);
@@ -2266,6 +2273,9 @@ class ChatClient extends ChangeNotifier {
         final failedPeers = <String>[];
         var sentCount = deliveredMembers?.length ?? 0;
         for (final member in others) {
+          if (_disposed || _isLocked || startGen != _sessionGeneration) {
+            throw StateError('会话已锁定或已关闭');
+          }
           if (deliveredMembers != null && deliveredMembers.contains(member)) {
             continue;
           }
@@ -2280,13 +2290,19 @@ class ChatClient extends ChangeNotifier {
             failedPeers.add(member);
           }
         }
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw StateError('会话已锁定或已关闭');
+        }
         if (sentCount == 0) {
           throw Exception(
             '发送失败，以下成员尚未完成密钥初始化（请让对方先登录一次）：${failedPeers.join("、")}',
           );
         }
         await _add(localMsg, rawForDb: localRawForDb);
-        if (failedPeers.isNotEmpty) {
+        if (failedPeers.isNotEmpty &&
+            !_disposed &&
+            !_isLocked &&
+            startGen == _sessionGeneration) {
           _addSystemNotice(
             target,
             '以下成员暂未完成密钥初始化，本次消息未送达：${failedPeers.join("、")}',
@@ -2294,6 +2310,9 @@ class ChatClient extends ChangeNotifier {
         }
       } else {
         await _sendToSinglePeer(target, wirePayload);
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw StateError('会话已锁定或已关闭');
+        }
         await _add(localMsg, rawForDb: localRawForDb);
       }
     } on IdentityChangedException catch (e) {
@@ -2491,11 +2510,15 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _add(Message m, {String? rawForDb}) async {
-    final insertedId = await _db?.insertMessage(
+    final db = _db;
+    if (_disposed || _isLocked || db == null) return;
+    final startGen = _sessionGeneration;
+    final insertedId = await db.insertMessage(
       peer: m.peer,
       outgoing: m.outgoing,
       text: rawForDb ?? m.text,
     );
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     final stored = Message(
       dbId: insertedId,
       peer: m.peer,

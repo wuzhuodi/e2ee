@@ -230,8 +230,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     RemoveTrayIcon();
   }
 
-  // Allow Windows logoff/shutdown to exit cleanly.
-  if (message == WM_QUERYENDSESSION || message == WM_ENDSESSION) {
+  // Allow Windows logoff/shutdown to exit cleanly only when the session is actually ending.
+  if (message == WM_ENDSESSION && wparam == TRUE) {
     allow_exit_ = true;
     RemoveTrayIcon();
   }
