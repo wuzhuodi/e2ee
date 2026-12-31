@@ -61,8 +61,28 @@ KEY_FETCH_WINDOW_SECONDS = 300
 # ---- 附件上传与下载限流 ----
 MAX_ATTACHMENT_UPLOADS = 20
 ATTACHMENT_WINDOW_SECONDS = 600  # 单用户每 10 分钟最多上传 20 个加密附件
+MAX_ATTACHMENT_UPLOAD_ATTEMPTS = 60
+ATTACHMENT_ATTEMPT_WINDOW_SECONDS = 300  # 单用户每 5 分钟最多发起 60 次附件目标校验/上传尝试（防关闭 show_users 时高速枚举用户名）
 MAX_ATTACHMENT_DOWNLOADS = 120
 ATTACHMENT_DOWNLOAD_WINDOW_SECONDS = 300  # 单用户/IP 每 5 分钟最多下载 120 次
+
+# ---- 只读身份查询与在线状态查询限流 ----
+MAX_IDENTITY_CHECKS = 120
+IDENTITY_CHECK_WINDOW_SECONDS = 300
+MAX_PRESENCE_QUERIES = 120
+PRESENCE_QUERY_WINDOW_SECONDS = 300
+
+# ---- 公钥包上传、群组写操作与 WebSocket 帧限流 ----
+MAX_KEY_UPLOADS = 30
+KEY_UPLOAD_WINDOW_SECONDS = 300
+MAX_GROUP_WRITES = 40
+GROUP_WRITE_WINDOW_SECONDS = 300
+WS_EVENT_LIMITS: dict[str, tuple[int, float]] = {
+    "message": (180, 60.0),
+    "sync_pending": (20, 60.0),
+    "ping": (90, 60.0),
+    "watch_presence": (30, 60.0),
+}
 
 # ---- WebSocket 未认证连接与认证失败限流 ----
 MAX_UNAUTH_WS_PER_IP = 10
@@ -74,10 +94,16 @@ _user_attempts: dict[tuple[str, str], deque[float]] = {}
 _ip_attempts: dict[str, deque[float]] = {}
 _global_user_attempts: dict[str, deque[float]] = {}
 _attachment_uploads: dict[int, deque[float]] = {}
+_attachment_upload_attempts: dict[int, deque[float]] = {}
 _attachment_downloads_user: dict[int, deque[float]] = {}
 _attachment_downloads_ip: dict[str, deque[float]] = {}
 _key_fetch_pair: dict[tuple[int, str], deque[float]] = {}
 _key_fetch_user: dict[int, deque[float]] = {}
+_key_uploads: dict[int, deque[float]] = {}
+_group_writes: dict[int, deque[float]] = {}
+_ws_events: dict[tuple[int, str], deque[float]] = {}
+_identity_checks: dict[int, deque[float]] = {}
+_presence_queries: dict[int, deque[float]] = {}
 _ws_auth_fails: dict[str, deque[float]] = {}
 _ws_unauth_conns: dict[str, int] = {}
 _last_gc_time: float = 0.0
@@ -103,10 +129,16 @@ def _gc_if_needed(now: float) -> None:
         + len(_ip_attempts)
         + len(_global_user_attempts)
         + len(_attachment_uploads)
+        + len(_attachment_upload_attempts)
         + len(_attachment_downloads_user)
         + len(_attachment_downloads_ip)
         + len(_key_fetch_pair)
         + len(_key_fetch_user)
+        + len(_key_uploads)
+        + len(_group_writes)
+        + len(_ws_events)
+        + len(_identity_checks)
+        + len(_presence_queries)
         + len(_ws_auth_fails)
     )
     if now - _last_gc_time < WINDOW_SECONDS and total_keys < 512:
@@ -116,10 +148,17 @@ def _gc_if_needed(now: float) -> None:
     _prune_map(_ip_attempts, now, WINDOW_SECONDS)
     _prune_map(_global_user_attempts, now, WINDOW_SECONDS)
     _prune_map(_attachment_uploads, now, ATTACHMENT_WINDOW_SECONDS)
+    _prune_map(_attachment_upload_attempts, now, ATTACHMENT_ATTEMPT_WINDOW_SECONDS)
     _prune_map(_attachment_downloads_user, now, ATTACHMENT_DOWNLOAD_WINDOW_SECONDS)
     _prune_map(_attachment_downloads_ip, now, ATTACHMENT_DOWNLOAD_WINDOW_SECONDS)
     _prune_map(_key_fetch_pair, now, KEY_FETCH_WINDOW_SECONDS)
     _prune_map(_key_fetch_user, now, KEY_FETCH_WINDOW_SECONDS)
+    _prune_map(_key_uploads, now, KEY_UPLOAD_WINDOW_SECONDS)
+    _prune_map(_group_writes, now, GROUP_WRITE_WINDOW_SECONDS)
+    ws_event_max_window = max(w for _, w in WS_EVENT_LIMITS.values())
+    _prune_map(_ws_events, now, ws_event_max_window)
+    _prune_map(_identity_checks, now, IDENTITY_CHECK_WINDOW_SECONDS)
+    _prune_map(_presence_queries, now, PRESENCE_QUERY_WINDOW_SECONDS)
     _prune_map(_ws_auth_fails, now, WS_AUTH_WINDOW_SECONDS)
 
 
@@ -203,6 +242,19 @@ def check_and_record_key_fetch(requester_id: int, target_username: str) -> bool:
         return True
 
 
+def check_and_record_attachment_upload_attempt(user_id: int) -> bool:
+    """附件上传前置防枚举限流（在校验目标用户/群组前执行，阻断高速用户名探测）。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _attachment_upload_attempts.setdefault(user_id, deque())
+        _prune_deque(q, now, ATTACHMENT_ATTEMPT_WINDOW_SECONDS)
+        if len(q) >= MAX_ATTACHMENT_UPLOAD_ATTEMPTS:
+            return False
+        q.append(now)
+        return True
+
+
 def check_and_record_attachment_upload(user_id: int) -> bool:
     """检查并记录一次附件上传；未超限返回 True，超限返回 False。"""
     now = time.monotonic()
@@ -279,6 +331,76 @@ def release_unauth_ws(client_ip: str = "local") -> None:
             _ws_unauth_conns[ip_key] = cur - 1
 
 
+def check_and_record_identity_check(user_id: int) -> bool:
+    """检查并记录一次只读身份公钥查询（防止高频探测）。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _identity_checks.setdefault(user_id, deque())
+        _prune_deque(q, now, IDENTITY_CHECK_WINDOW_SECONDS)
+        if len(q) >= MAX_IDENTITY_CHECKS:
+            return False
+        q.append(now)
+        return True
+
+
+def check_and_record_presence_query(user_id: int) -> bool:
+    """检查并记录一次在线状态批量查询（防止高频探测）。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _presence_queries.setdefault(user_id, deque())
+        _prune_deque(q, now, PRESENCE_QUERY_WINDOW_SECONDS)
+        if len(q) >= MAX_PRESENCE_QUERIES:
+            return False
+        q.append(now)
+        return True
+
+
+def check_and_record_key_upload(user_id: int) -> bool:
+    """检查并记录一次公钥包上传，防止高频批量写入预钥池导致磁盘/CPU 放大。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _key_uploads.setdefault(user_id, deque())
+        _prune_deque(q, now, KEY_UPLOAD_WINDOW_SECONDS)
+        if len(q) >= MAX_KEY_UPLOADS:
+            return False
+        q.append(now)
+        return True
+
+
+def check_and_record_group_write(user_id: int) -> bool:
+    """检查并记录一次建群或拉人写操作，防止高频滥建群组。"""
+    now = time.monotonic()
+    with _lock:
+        _gc_if_needed(now)
+        q = _group_writes.setdefault(user_id, deque())
+        _prune_deque(q, now, GROUP_WRITE_WINDOW_SECONDS)
+        if len(q) >= MAX_GROUP_WRITES:
+            return False
+        q.append(now)
+        return True
+
+
+def check_and_record_ws_event(user_id: int, event_type: str) -> bool:
+    """按帧类型对单用户的 WebSocket 请求做滑动窗口限流。"""
+    limit_cfg = WS_EVENT_LIMITS.get(event_type)
+    if limit_cfg is None:
+        return True
+    max_count, window_s = limit_cfg
+    now = time.monotonic()
+    key = (user_id, event_type)
+    with _lock:
+        _gc_if_needed(now)
+        q = _ws_events.setdefault(key, deque())
+        _prune_deque(q, now, window_s)
+        if len(q) >= max_count:
+            return False
+        q.append(now)
+        return True
+
+
 def reset_all_rate_limits() -> None:
     """清空全部内存限流状态（供自动化测试使用）。"""
     global _last_gc_time
@@ -287,10 +409,16 @@ def reset_all_rate_limits() -> None:
         _ip_attempts.clear()
         _global_user_attempts.clear()
         _attachment_uploads.clear()
+        _attachment_upload_attempts.clear()
         _attachment_downloads_user.clear()
         _attachment_downloads_ip.clear()
         _key_fetch_pair.clear()
         _key_fetch_user.clear()
+        _key_uploads.clear()
+        _group_writes.clear()
+        _ws_events.clear()
+        _identity_checks.clear()
+        _presence_queries.clear()
         _ws_auth_fails.clear()
         _ws_unauth_conns.clear()
         _last_gc_time = 0.0

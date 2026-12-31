@@ -41,15 +41,24 @@ class ChatDatabase {
   static bool get _usesFfi =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
 
+  static String _safeDbFileStem(String username) {
+    final sanitized = username
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), '_')
+        .replaceAll('..', '_')
+        .trim();
+    return sanitized.isEmpty ? 'default' : sanitized;
+  }
+
   static Future<String> _dbPath(String username) async {
+    final safeName = _safeDbFileStem(username);
     if (_usesFfi) {
       sqfliteFfiInit();
       return p.join(
         await databaseFactoryFfi.getDatabasesPath(),
-        'chat_$username.db',
+        'chat_$safeName.db',
       );
     }
-    return p.join(await sqlcipher.getDatabasesPath(), 'chat_$username.db');
+    return p.join(await sqlcipher.getDatabasesPath(), 'chat_$safeName.db');
   }
 
   /// 使用解锁态派生的 db_subkey 打开（或创建）加密数据库。
@@ -149,16 +158,19 @@ class ChatDatabase {
   }
 
   /// 将旧版明文 db_key 加密的数据库平滑重加密到新的 HKDF 派生 db_subkey。
+  /// 若任意一条消息解密失败，则自动回滚整个事务并抛出异常，确保调用方保留旧密钥防止历史消息丢失。
   static Future<void> migrateLegacyDatabase(
     String username, {
     required String legacyKeyHex,
     required Uint8List newDbSubkey,
     required String newDbSubkeyHex,
+    @visibleForTesting String? debugOverridePath,
+    @visibleForTesting bool debugForceFfi = false,
   }) async {
-    final path = await _dbPath(username);
+    final path = debugOverridePath ?? await _dbPath(username);
     if (!await File(path).exists()) return;
 
-    if (_usesFfi) {
+    if (debugForceFfi || _usesFfi) {
       sqfliteFfiInit();
       final db = await databaseFactoryFfi.openDatabase(path);
       final oldKey = _hexToBytes(legacyKeyHex);
@@ -171,6 +183,7 @@ class ChatDatabase {
         await _ensureFfiV2Columns(db);
         final rows = await db.query('messages');
         await db.transaction((txn) async {
+          final failedIds = <int>[];
           for (final r in rows) {
             final id = r['id'] as int;
             final rawPeerId = r['peer_id'] as String? ?? '';
@@ -228,7 +241,13 @@ class ChatDatabase {
               );
             } catch (e) {
               debugPrint('迁移单条消息失败(id=$id): $e');
+              failedIds.add(id);
             }
+          }
+          if (failedIds.isNotEmpty) {
+            throw StateError(
+              '旧版聊天记录重加密中断（${failedIds.length} 条记录解密失败），已回滚并保留原密钥',
+            );
           }
         });
         await db.execute('VACUUM');
@@ -251,9 +270,10 @@ class ChatDatabase {
     }
   }
 
-  /// 物理删除该用户的聊天数据库文件（含 -wal 与 -shm 附属文件）。
+  /// 物理删除该用户的聊天数据库文件（含 -wal、-shm、-journal 附属文件）；主库或 WAL/SHM 删除失败会向上抛出。
   static Future<void> deleteDatabaseFiles(String username) async {
     final basePath = await _dbPath(username);
+    Object? criticalError;
     for (final suffix in const ['', '-wal', '-shm', '-journal']) {
       final file = File('$basePath$suffix');
       try {
@@ -262,7 +282,13 @@ class ChatDatabase {
         }
       } catch (e) {
         debugPrint('删除数据库文件失败($basePath$suffix): $e');
+        if (suffix != '-journal' && criticalError == null) {
+          criticalError = e;
+        }
       }
+    }
+    if (criticalError != null) {
+      throw criticalError;
     }
   }
 
@@ -275,20 +301,52 @@ class ChatDatabase {
     }
   }
 
-  /// 将旧命名空间的数据库文件（含附属文件）重命名到新命名空间；目标已存在时不覆盖。
+  /// 将旧命名空间的数据库文件（含附属文件）重命名到新命名空间；目标已存在时不覆盖，
+  /// 主库或 -wal / -shm 任一重命名失败时尝试回滚已迁移文件并向上抛出。
   static Future<void> renameDatabaseFiles(String fromId, String toId) async {
     final fromBase = await _dbPath(fromId);
     final toBase = await _dbPath(toId);
     if (await File(toBase).exists()) return;
+    // 若目标主库不存在但残留了前次异常中断遗留的孤儿附属文件，先清理再迁移，防止冲突或污染新库
+    for (final orphanSuffix in const ['-wal', '-shm', '-journal']) {
+      final orphan = File('$toBase$orphanSuffix');
+      try {
+        if (await orphan.exists()) {
+          await orphan.delete();
+        }
+      } catch (e) {
+        debugPrint('清理残留目标数据库附属文件失败($toBase$orphanSuffix): $e');
+      }
+    }
+    final renamedSuffixes = <String>[];
+    Object? criticalError;
     for (final suffix in const ['', '-wal', '-shm', '-journal']) {
       final src = File('$fromBase$suffix');
       try {
         if (await src.exists()) {
           await src.rename('$toBase$suffix');
+          renamedSuffixes.add(suffix);
         }
       } catch (e) {
         debugPrint('迁移数据库文件失败($fromBase$suffix): $e');
+        if (suffix != '-journal' && criticalError == null) {
+          criticalError = e;
+          break;
+        }
       }
+    }
+    if (criticalError != null) {
+      for (final suffix in renamedSuffixes.reversed) {
+        try {
+          final dst = File('$toBase$suffix');
+          if (await dst.exists()) {
+            await dst.rename('$fromBase$suffix');
+          }
+        } catch (rollbackErr) {
+          debugPrint('回滚数据库文件迁移失败($toBase$suffix): $rollbackErr');
+        }
+      }
+      throw criticalError;
     }
   }
 
@@ -318,6 +376,9 @@ class ChatDatabase {
   /// 清空本地数据库中的全部聊天记录（含所有单聊与群聊会话名称）。
   Future<void> clearAllMessages() => _impl.clearAllMessages();
 
+  /// 最近一次桌面库明文 `peer_id` 自动迁移中因损坏而保留未迁移的记录条数（0 表示无异常）。
+  int get plaintextMigrationFailureCount => _impl.plaintextMigrationFailureCount;
+
   /// 锁定数据库：关闭连接并清零内存中的密钥副本。
   Future<void> lock() => _impl.lock();
 
@@ -325,6 +386,8 @@ class ChatDatabase {
 }
 
 abstract class _ChatDbImpl {
+  int get plaintextMigrationFailureCount => 0;
+
   Future<int> insertMessage({
     required String peer,
     required bool outgoing,
@@ -356,6 +419,9 @@ class _SqlCipherImpl implements _ChatDbImpl {
 
   final sqlcipher.Database _db;
   bool _closed = false;
+
+  @override
+  int get plaintextMigrationFailureCount => 0;
 
   @override
   Future<int> insertMessage({
@@ -456,8 +522,14 @@ class _FfiImpl implements _ChatDbImpl {
     return _hmacPeerTag(_peerIndexKey, peer);
   }
 
+  int lastPlaintextMigrationFailureCount = 0;
+
+  @override
+  int get plaintextMigrationFailureCount => lastPlaintextMigrationFailureCount;
+
   /// 打开现有 v1 桌面库时，自动将遗留的明文 `peer_id` 行就地迁移为 `peer_tag + peer_enc` 并执行 `VACUUM` 擦除旧页。
   Future<void> migratePlaintextPeersIfNeeded() async {
+    lastPlaintextMigrationFailureCount = 0;
     final cipher = _activeCipher;
     final legacyRows = await _db.query(
       'messages',
@@ -465,6 +537,8 @@ class _FfiImpl implements _ChatDbImpl {
     );
     if (legacyRows.isEmpty) return;
 
+    var migratedCount = 0;
+    var failedCount = 0;
     await _db.transaction((txn) async {
       for (final r in legacyRows) {
         final id = r['id'] as int;
@@ -496,6 +570,7 @@ class _FfiImpl implements _ChatDbImpl {
             );
           } catch (e) {
             rowFailed = true;
+            failedCount++;
             debugPrint('迁移桌面库单条记录失败(id=$id)，保留原行不破坏密文: $e');
           }
         }
@@ -511,9 +586,18 @@ class _FfiImpl implements _ChatDbImpl {
           where: 'id = ?',
           whereArgs: [id],
         );
+        migratedCount++;
       }
     });
-    await _db.execute('VACUUM');
+    lastPlaintextMigrationFailureCount = failedCount;
+    if (failedCount > 0) {
+      debugPrint(
+        '警告：桌面库明文 peer_id 迁移完成 $migratedCount 条，仍有 $failedCount 条损坏行未能迁移',
+      );
+    }
+    if (migratedCount > 0) {
+      await _db.execute('VACUUM');
+    }
   }
 
   @override
@@ -598,14 +682,14 @@ class _FfiImpl implements _ChatDbImpl {
   @override
   Future<List<String>> getPeers() async {
     final cipher = _activeCipher;
-    // 取每个 peer_tag 最新的一条消息以解密对应的 peer_enc 并按最新消息时间倒序排列
+    // 取每个 peer_tag（或未迁移行按 peer_id）最新的一条消息以解密对应的 peer_enc 并按最新消息时间倒序排列
     final rows = await _db.rawQuery('''
       SELECT m.peer_tag, m.peer_enc, m.peer_id, m.direction, m.timestamp
       FROM messages m
       INNER JOIN (
-        SELECT peer_tag, MAX(id) AS max_id
+        SELECT MAX(id) AS max_id
         FROM messages
-        GROUP BY peer_tag
+        GROUP BY CASE WHEN peer_tag != '' THEN peer_tag ELSE 'legacy:' || peer_id END
       ) latest ON m.id = latest.max_id
       ORDER BY m.timestamp DESC, m.id DESC
     ''');
@@ -640,7 +724,11 @@ class _FfiImpl implements _ChatDbImpl {
   Future<void> deletePeerMessages(String peer) async {
     if (_closed) throw StateError('数据库已锁定');
     final tag = _tagFor(peer);
-    await _db.delete('messages', where: 'peer_tag = ?', whereArgs: [tag]);
+    await _db.delete(
+      'messages',
+      where: "peer_tag = ? OR (peer_tag = '' AND peer_id = ?)",
+      whereArgs: [tag, peer],
+    );
   }
 
   @override
@@ -770,6 +858,9 @@ String _decryptWith(
     bindAad = false;
   }
   final raw = base64Decode(payloadB64);
+  if (raw.length < 28) {
+    throw const FormatException('数据库密文长度无效或已损坏');
+  }
   final nonce = Uint8List.fromList(raw.sublist(0, 12));
   final ct = Uint8List.fromList(raw.sublist(12));
   final pt = cipher.decrypt(

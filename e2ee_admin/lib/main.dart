@@ -65,7 +65,7 @@ class _E2eeAdminAppState extends State<E2eeAdminApp> {
       home: ListenableBuilder(
         listenable: _controller,
         builder: (context, _) {
-          if (_controller.isConnected) {
+          if (_controller.isReady) {
             return DashboardPage(controller: _controller);
           }
           return ConnectPage(controller: _controller);

@@ -95,6 +95,7 @@ class HostKeyPromptInfo {
     required this.port,
     required this.keyType,
     required this.fingerprint,
+    this.previousKeyType,
     this.previousFingerprint,
   });
 
@@ -102,10 +103,12 @@ class HostKeyPromptInfo {
   final int port;
   final String keyType;
   final String fingerprint;
+  final String? previousKeyType;
   final String? previousFingerprint;
 
   bool get isChanged =>
-      previousFingerprint != null && previousFingerprint != fingerprint;
+      (previousFingerprint != null && previousFingerprint != fingerprint) ||
+      (previousKeyType != null && previousKeyType != keyType);
 }
 
 class ServerOverview {
@@ -165,17 +168,33 @@ class ServerFeaturesState {
   const ServerFeaturesState({
     required this.showUsers,
     required this.showOnline,
+    this.forcePreventScreenshot = false,
+    this.forcePreventScreenRecording = false,
   });
 
   factory ServerFeaturesState.fromJson(Map<String, dynamic> j) {
+    final legacy = j['force_screen_security'] == true;
+    final forceSs = j.containsKey('force_prevent_screenshot')
+        ? j['force_prevent_screenshot'] == true
+        : legacy;
+    final forceSr = j.containsKey('force_prevent_screen_recording')
+        ? j['force_prevent_screen_recording'] == true
+        : legacy;
     return ServerFeaturesState(
       showUsers: j['show_users'] != false,
       showOnline: j['show_online'] != false,
+      forcePreventScreenshot: forceSs,
+      forcePreventScreenRecording: forceSr,
     );
   }
 
   final bool showUsers;
   final bool showOnline;
+  final bool forcePreventScreenshot;
+  final bool forcePreventScreenRecording;
+
+  bool get forceScreenSecurity =>
+      forcePreventScreenshot && forcePreventScreenRecording;
 }
 
 class AdminUserItem {
@@ -188,6 +207,8 @@ class AdminUserItem {
     required this.activeSessions,
     required this.pendingCount,
     required this.hasKeyBundle,
+    this.forcePreventScreenshot = false,
+    this.forcePreventScreenRecording = false,
   });
 
   factory AdminUserItem.fromJson(Map<String, dynamic> j) {
@@ -200,6 +221,8 @@ class AdminUserItem {
       activeSessions: (j['active_sessions'] as num?)?.toInt() ?? 0,
       pendingCount: (j['pending_count'] as num?)?.toInt() ?? 0,
       hasKeyBundle: j['has_keys'] == true,
+      forcePreventScreenshot: j['force_prevent_screenshot'] == true,
+      forcePreventScreenRecording: j['force_prevent_screen_recording'] == true,
     );
   }
 
@@ -211,6 +234,8 @@ class AdminUserItem {
   final int activeSessions;
   final int pendingCount;
   final bool hasKeyBundle;
+  final bool forcePreventScreenshot;
+  final bool forcePreventScreenRecording;
 }
 
 class AdminGroupItem {

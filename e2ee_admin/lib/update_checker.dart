@@ -129,6 +129,20 @@ class UpdateChecker {
     return parts.join('.');
   }
 
+  static List<String>? _parsePrereleaseParts(String raw) {
+    var s = raw.trim();
+    if (s.startsWith('v') || s.startsWith('V')) {
+      s = s.substring(1).trim();
+    }
+    final plusIdx = s.indexOf('+');
+    if (plusIdx >= 0) s = s.substring(0, plusIdx);
+    final dashIdx = s.indexOf('-');
+    if (dashIdx < 0) return null;
+    final pre = s.substring(dashIdx + 1).trim();
+    if (pre.isEmpty) return null;
+    return pre.split('.').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+  }
+
   static int compareVersions(String a, String b) {
     final pa = parseVersionParts(a);
     final pb = parseVersionParts(b);
@@ -140,7 +154,35 @@ class UpdateChecker {
       if (va > vb) return 1;
       if (va < vb) return -1;
     }
-    return 0;
+    final preA = _parsePrereleaseParts(a);
+    final preB = _parsePrereleaseParts(b);
+    if (preA == null && preB == null) return 0;
+    if (preA == null) return 1;
+    if (preB == null) return -1;
+    final preLen = min(preA.length, preB.length);
+    for (var i = 0; i < preLen; i++) {
+      final sa = preA[i];
+      final sb = preB[i];
+      if (sa == sb) continue;
+      final na = int.tryParse(sa);
+      final nb = int.tryParse(sb);
+      if (na != null && nb != null) return na > nb ? 1 : -1;
+      if (na != null) return -1;
+      if (nb != null) return 1;
+      return sa.compareTo(sb) > 0 ? 1 : -1;
+    }
+    if (preA.length == preB.length) return 0;
+    return preA.length > preB.length ? 1 : -1;
+  }
+
+  static bool _isTrustedGitHubReleaseUrl(String rawUrl, String repo) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null) return false;
+    if (uri.scheme.toLowerCase() != 'https') return false;
+    if (uri.host.toLowerCase() != 'github.com') return false;
+    final expectedPrefix = '/${repo.toLowerCase()}/releases';
+    final path = uri.path.toLowerCase();
+    return path == expectedPrefix || path.startsWith('$expectedPrefix/');
   }
 
   static Future<UpdateCheckResult> checkLatestRelease({
@@ -207,7 +249,7 @@ class UpdateChecker {
 
       final normalized = parts.join('.');
       final rawUrl = (decoded['html_url'] as String? ?? '').trim();
-      final safeUrl = rawUrl.startsWith('https://')
+      final safeUrl = _isTrustedGitHubReleaseUrl(rawUrl, repo)
           ? rawUrl
           : fallbackReleasesUrl(repo);
       final rawName = (decoded['name'] as String? ?? '').trim();
@@ -299,12 +341,17 @@ class UpdateChecker {
     }
 
     if (tagName.isEmpty) {
-      final finalPath = webResp.request?.url.path ?? '';
-      const marker = '/releases/tag/';
-      final idx = finalPath.indexOf(marker);
-      if (idx >= 0) {
-        final rest = finalPath.substring(idx + marker.length).split('/').first;
-        tagName = Uri.decodeComponent(rest).trim();
+      final finalUri = webResp.request?.url;
+      if (finalUri != null &&
+          finalUri.scheme.toLowerCase() == 'https' &&
+          finalUri.host.toLowerCase() == 'github.com') {
+        final finalPath = finalUri.path;
+        final expectedPrefix = '/${repo.toLowerCase()}/releases/tag/';
+        if (finalPath.toLowerCase().startsWith(expectedPrefix)) {
+          final rest =
+              finalPath.substring(expectedPrefix.length).split('/').first;
+          tagName = Uri.decodeComponent(rest).trim();
+        }
       }
     }
 
@@ -318,7 +365,8 @@ class UpdateChecker {
 
     final normalized = parts.join('.');
     final hasNewer = compareVersions(tagName, currentVersion) > 0;
-    final tagUrl = 'https://github.com/$repo/releases/tag/$tagName';
+    final tagUrl =
+        'https://github.com/$repo/releases/tag/${Uri.encodeComponent(tagName)}';
 
     String title = 'v$normalized';
     String notes = '';
@@ -517,8 +565,10 @@ class UpdateChecker {
   }
 
   static Future<void> openReleaseUrl(BuildContext context, String url) async {
-    final uri = Uri.tryParse(url);
-    if (uri != null) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri != null &&
+        uri.scheme.toLowerCase() == 'https' &&
+        uri.host.isNotEmpty) {
       try {
         final ok = await launchUrl(
           uri,
@@ -555,6 +605,8 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
     super.initState();
     UpdateChecker.readAutoCheckEnabled().then((v) {
       if (mounted) setState(() => _autoCheck = v);
+    }).catchError((Object e) {
+      debugPrint('读取自动检查更新偏好失败: $e');
     });
   }
 

@@ -14,8 +14,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
+import unicodedata
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,7 +49,41 @@ def respond(ok: bool, data=None, error: str | None = None) -> None:
     sys.stdout.flush()
 
 
-def open_db(db_path: Path) -> sqlite3.Connection:
+def _validate_username(raw_username: str) -> str:
+    """统一校验用户名：1~64 字符，禁止任何空白符与控制字符（含 C0、DEL 与 C1）。"""
+    username = raw_username.strip()
+    if (
+        not username
+        or len(username) > 64
+        or any(
+            c.isspace()
+            or ord(c) < 32
+            or 127 <= ord(c) <= 159
+            or unicodedata.category(c).startswith("C")
+            for c in username
+        )
+    ):
+        raise ValueError("用户名格式无效（需为 1~64 位且不能包含空白或控制字符）")
+    return username
+
+
+def _normalize_service_unit(unit: str) -> str:
+    cleaned = unit.strip()
+    if cleaned and not cleaned.endswith(".service"):
+        return f"{cleaned}.service"
+    return cleaned
+
+
+def open_db(db_path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only and db_path.is_file():
+        conn = sqlite3.connect(
+            f"{db_path.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=8.0,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 8000")
+        return conn
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=8.0)
     conn.row_factory = sqlite3.Row
@@ -61,14 +97,85 @@ def open_db(db_path: Path) -> sqlite3.Connection:
     }
     if cols and "group_id" not in cols:
         conn.execute("ALTER TABLE pending_messages ADD COLUMN group_id TEXT")
+    user_cols = {
+        r["name"]
+        for r in conn.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if user_cols and "force_prevent_screenshot" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN force_prevent_screenshot INTEGER NOT NULL DEFAULT 0"
+        )
+    if user_cols and "force_prevent_screen_recording" not in user_cols:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN force_prevent_screen_recording INTEGER NOT NULL DEFAULT 0"
+        )
     conn.execute(
         "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('show_users', '1')"
     )
     conn.execute(
         "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('show_online', '1')"
     )
+    conn.execute(
+        "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('force_screen_security', '0')"
+    )
+    legacy_row = conn.execute(
+        "SELECT value FROM server_settings WHERE key = 'force_screen_security'"
+    ).fetchone()
+    legacy_val = "1" if (legacy_row is not None and legacy_row["value"] == "1") else "0"
+    conn.execute(
+        "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('force_prevent_screenshot', ?)",
+        (legacy_val,),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO server_settings (key, value) VALUES ('force_prevent_screen_recording', ?)",
+        (legacy_val,),
+    )
     conn.commit()
     return conn
+
+
+@contextmanager
+def db_tx(db_path: Path, *, immediate: bool = False):
+    """写操作统一支持 BEGIN IMMEDIATE 事务锁，与服务端 FastAPI 并发时正确等待 busy_timeout 并杜绝 TOCTOU。"""
+    conn = open_db(db_path)
+    try:
+        if immediate:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        if immediate:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        else:
+            conn.commit()
+    except BaseException:
+        try:
+            if immediate:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            else:
+                conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _detect_live_features_supported(app_dir: Path) -> bool:
+    """优先通过模块反射检测服务端是否支持实时管理事件，避免依赖内部私有函数名文本扫描。"""
+    app_str = str(app_dir)
+    if app_str not in sys.path:
+        sys.path.insert(0, app_str)
+    try:
+        import importlib
+        db_mod = importlib.import_module("app.db")
+        msg_mod = importlib.import_module("app.messaging")
+        return callable(getattr(db_mod, "pop_admin_events", None)) and callable(
+            getattr(msg_mod, "broadcast_server_config", None)
+        )
+    except Exception:
+        return False
 
 
 def enqueue_event(conn: sqlite3.Connection, ev_type: str, payload: dict) -> None:
@@ -80,12 +187,18 @@ def enqueue_event(conn: sqlite3.Connection, ev_type: str, payload: dict) -> None
 
 def read_features(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
-        "SELECT key, value FROM server_settings WHERE key IN ('show_users', 'show_online')"
+        "SELECT key, value FROM server_settings WHERE key IN ('show_users', 'show_online', 'force_screen_security', 'force_prevent_screenshot', 'force_prevent_screen_recording')"
     ).fetchall()
     m = {r["key"]: r["value"] for r in rows}
+    legacy = m.get("force_screen_security", "0") == "1"
+    force_ss = m.get("force_prevent_screenshot", "1" if legacy else "0") == "1"
+    force_sr = m.get("force_prevent_screen_recording", "1" if legacy else "0") == "1"
     return {
         "show_users": m.get("show_users", "1") == "1",
         "show_online": m.get("show_online", "1") == "1",
+        "force_prevent_screenshot": force_ss,
+        "force_prevent_screen_recording": force_sr,
+        "force_screen_security": force_ss and force_sr,
     }
 
 
@@ -136,12 +249,13 @@ def read_uptime_and_mem() -> tuple[str, str, int, int]:
 
 
 def check_unit(unit: str) -> tuple[bool, str, str]:
+    normalized = _normalize_service_unit(unit)
     try:
         p = subprocess.run(
             [
                 "systemctl",
                 "show",
-                unit,
+                normalized,
                 "--property=ActiveState,SubState,ActiveEnterTimestamp",
             ],
             capture_output=True,
@@ -163,18 +277,41 @@ def check_unit(unit: str) -> tuple[bool, str, str]:
         return False, "unknown", ""
 
 
+def _open_snapshot_db(db_path: Path) -> sqlite3.Connection:
+    """只读打开快照连接（避免每 10 秒轮询争抢写锁），仅当旧库缺表/缺列时自动降级补齐结构。"""
+    if db_path.is_file():
+        conn = open_db(db_path, read_only=True)
+        try:
+            tables = {
+                r["name"]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            user_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if (
+                {"server_settings", "online_presence", "admin_events"}.issubset(tables)
+                and "force_prevent_screenshot" in user_cols
+                and "force_prevent_screen_recording" in user_cols
+            ):
+                return conn
+        except sqlite3.OperationalError:
+            pass
+        conn.close()
+    return open_db(db_path, read_only=False)
+
+
 def collect_snapshot(app_dir: Path, service_name: str) -> dict:
     db_path = app_dir / "data" / "chat.db"
     att_dir = app_dir / "data" / "attachments"
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    main_py = app_dir / "app" / "main.py"
-    live_supported = False
-    if main_py.is_file():
-        txt = main_py.read_text(encoding="utf-8", errors="ignore")
-        live_supported = ("_config_watch_loop" in txt) and ("pop_admin_events" in txt)
+    live_supported = _detect_live_features_supported(app_dir)
 
-    with closing(open_db(db_path)) as conn:
+    with closing(_open_snapshot_db(db_path)) as conn:
         features = read_features(conn)
         user_rows = conn.execute(
             """
@@ -182,6 +319,8 @@ def collect_snapshot(app_dir: Path, service_name: str) -> dict:
                 u.id,
                 u.username,
                 u.created_at,
+                u.force_prevent_screenshot,
+                u.force_prevent_screen_recording,
                 op.connected_at AS online_since,
                 (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at >= ?) AS active_sessions,
                 (SELECT COUNT(*) FROM pending_messages pm WHERE pm.to_user_id = u.id) AS pending_count,
@@ -202,6 +341,8 @@ def collect_snapshot(app_dir: Path, service_name: str) -> dict:
                 "active_sessions": int(r["active_sessions"]),
                 "pending_count": int(r["pending_count"]),
                 "has_keys": bool(r["has_keys"]),
+                "force_prevent_screenshot": bool(r["force_prevent_screenshot"]),
+                "force_prevent_screen_recording": bool(r["force_prevent_screen_recording"]),
             }
             for r in user_rows
         ]
@@ -344,23 +485,23 @@ def main() -> None:
             return
 
         if action == "create_user":
-            from app.security import hash_password
-
-            username = str(req.get("username") or "").strip()
+            raw_username = str(req.get("username") or "")
             password = str(req.get("password") or "")
-            if not username:
-                respond(False, error="用户名不能为空")
+            try:
+                username = _validate_username(raw_username)
+            except ValueError as exc:
+                respond(False, error=str(exc))
                 return
             if len(password) < 8:
                 respond(False, error="密码长度至少需要 8 位")
                 return
-            with closing(open_db(db_path)) as conn:
+            from app.security import hash_password
+            with db_tx(db_path, immediate=True) as conn:
                 try:
                     conn.execute(
                         "INSERT INTO users (username, password_hash) VALUES (?, ?)",
                         (username, hash_password(password)),
                     )
-                    conn.commit()
                 except sqlite3.IntegrityError:
                     respond(False, error=f"用户 {username} 已存在")
                     return
@@ -376,7 +517,7 @@ def main() -> None:
             if len(password) < 8:
                 respond(False, error="新密码长度至少需要 8 位")
                 return
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
                     (username,),
@@ -392,14 +533,13 @@ def main() -> None:
                 if revoke:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
                     enqueue_event(conn, "kick_user", {"user_id": uid, "username": username})
-                conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
         if action == "kick_user":
             username = str(req.get("username") or "").strip()
             revoke = req.get("revoke_tokens") is not False
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
                     (username,),
@@ -411,14 +551,13 @@ def main() -> None:
                 if revoke:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
                 enqueue_event(conn, "kick_user", {"user_id": uid, "username": username})
-                conn.commit()
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
         if action == "delete_user":
             username = str(req.get("username") or "").strip()
             att_ids = []
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
                     (username,),
@@ -444,15 +583,17 @@ def main() -> None:
                 for extra_tbl in ("one_time_prekeys", "one_time_kyber_prekeys"):
                     try:
                         conn.execute(f"DELETE FROM {extra_tbl} WHERE user_id = ?", (uid,))
-                    except Exception:
-                        pass
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" not in str(exc).lower():
+                            raise
                 try:
                     conn.execute(
                         "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
                         (uid, uid),
                     )
-                except Exception:
-                    pass
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).lower():
+                        raise
                 conn.execute("DELETE FROM online_presence WHERE user_id = ?", (uid,))
 
                 gids = {
@@ -480,6 +621,21 @@ def main() -> None:
                         ).fetchall()
                     ]
                     if not remain:
+                        try:
+                            att_ids.extend(
+                                r["id"]
+                                for r in conn.execute(
+                                    "SELECT id FROM attachments WHERE target_group_id = ?",
+                                    (gid,),
+                                ).fetchall()
+                            )
+                            conn.execute(
+                                "DELETE FROM attachments WHERE target_group_id = ?",
+                                (gid,),
+                            )
+                        except sqlite3.OperationalError as exc:
+                            if "no such column" not in str(exc).lower():
+                                raise
                         conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (gid,))
                         conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
                     else:
@@ -499,7 +655,6 @@ def main() -> None:
                         "affected_groups": affected_groups,
                     },
                 )
-                conn.commit()
 
             for aid in att_ids:
                 try:
@@ -512,7 +667,10 @@ def main() -> None:
         if action == "set_features":
             show_users = req.get("show_users")
             show_online = req.get("show_online")
-            with closing(open_db(db_path)) as conn:
+            force_screen = req.get("force_screen_security")
+            force_ss = req.get("force_prevent_screenshot")
+            force_sr = req.get("force_prevent_screen_recording")
+            with db_tx(db_path, immediate=True) as conn:
                 if isinstance(show_users, bool):
                     conn.execute(
                         """
@@ -529,13 +687,65 @@ def main() -> None:
                         """,
                         ("1" if show_online else "0",),
                     )
-                conn.commit()
+                if isinstance(force_screen, bool):
+                    if not isinstance(force_ss, bool):
+                        force_ss = force_screen
+                    if not isinstance(force_sr, bool):
+                        force_sr = force_screen
+                if isinstance(force_ss, bool):
+                    conn.execute(
+                        """
+                        INSERT INTO server_settings (key, value) VALUES ('force_prevent_screenshot', ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        ("1" if force_ss else "0",),
+                    )
+                if isinstance(force_sr, bool):
+                    conn.execute(
+                        """
+                        INSERT INTO server_settings (key, value) VALUES ('force_prevent_screen_recording', ?)
+                        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                        """,
+                        ("1" if force_sr else "0",),
+                    )
+                cur = read_features(conn)
+                conn.execute(
+                    """
+                    INSERT INTO server_settings (key, value) VALUES ('force_screen_security', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    ("1" if (cur["force_prevent_screenshot"] and cur["force_prevent_screen_recording"]) else "0",),
+                )
+            respond(True, data=collect_snapshot(app_dir, service_name))
+            return
+
+        if action == "set_user_security":
+            username = str(req.get("username") or "").strip()
+            force_ss = req.get("force_prevent_screenshot")
+            force_sr = req.get("force_prevent_screen_recording")
+            with db_tx(db_path, immediate=True) as conn:
+                row = conn.execute(
+                    "SELECT id, force_prevent_screenshot, force_prevent_screen_recording FROM users WHERE username = ?",
+                    (username,),
+                ).fetchone()
+                if row is None:
+                    respond(False, error=f"用户 {username} 不存在")
+                    return
+                uid = int(row["id"])
+                next_ss = force_ss if isinstance(force_ss, bool) else bool(row["force_prevent_screenshot"])
+                next_sr = force_sr if isinstance(force_sr, bool) else bool(row["force_prevent_screen_recording"])
+                conn.execute(
+                    "UPDATE users SET force_prevent_screenshot = ?, force_prevent_screen_recording = ? WHERE id = ?",
+                    (1 if next_ss else 0, 1 if next_sr else 0, uid),
+                )
+                enqueue_event(conn, "user_config_updated", {"user_id": uid, "username": username})
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
         if action == "dissolve_group":
             gid = str(req.get("group_id") or "").strip()
-            with closing(open_db(db_path)) as conn:
+            grp_att_ids = []
+            with db_tx(db_path, immediate=True) as conn:
                 g = conn.execute("SELECT id FROM groups WHERE id = ?", (gid,)).fetchone()
                 if g is None:
                     respond(False, error="该群组不存在或已被解散")
@@ -547,6 +757,21 @@ def main() -> None:
                         (gid,),
                     ).fetchall()
                 ]
+                try:
+                    grp_att_ids = [
+                        r["id"]
+                        for r in conn.execute(
+                            "SELECT id FROM attachments WHERE target_group_id = ?",
+                            (gid,),
+                        ).fetchall()
+                    ]
+                    conn.execute(
+                        "DELETE FROM attachments WHERE target_group_id = ?",
+                        (gid,),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such column" not in str(exc).lower():
+                        raise
                 conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (gid,))
                 conn.execute("DELETE FROM group_members WHERE group_id = ?", (gid,))
                 conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
@@ -555,7 +780,11 @@ def main() -> None:
                     "group_dissolved",
                     {"group_id": gid, "member_ids": member_ids},
                 )
-                conn.commit()
+            for aid in grp_att_ids:
+                try:
+                    (att_dir / f"{aid}.bin").unlink(missing_ok=True)
+                except OSError:
+                    pass
             respond(True, data=collect_snapshot(app_dir, service_name))
             return
 
@@ -564,7 +793,7 @@ def main() -> None:
             clear_all_attachments = req.get("clear_all_attachments") is True
             now_iso = datetime.now(timezone.utc).isoformat()
             removed_att_ids = []
-            with closing(open_db(db_path)) as conn:
+            with db_tx(db_path, immediate=True) as conn:
                 removed_sess = conn.execute(
                     "DELETE FROM sessions WHERE expires_at < ?",
                     (now_iso,),
@@ -591,7 +820,6 @@ def main() -> None:
                 valid_ids = {
                     r["id"] for r in conn.execute("SELECT id FROM attachments").fetchall()
                 }
-                conn.commit()
 
             for aid in removed_att_ids:
                 try:
@@ -601,9 +829,15 @@ def main() -> None:
 
             orphan_files = 0
             if att_dir.is_dir():
-                for f in att_dir.glob("*.bin"):
-                    if f.stem not in valid_ids:
+                now_ts = time.time()
+                grace_seconds = 600.0
+                for pattern in ("*.bin", "*.tmp"):
+                    for f in att_dir.glob(pattern):
+                        if pattern == "*.bin" and f.stem in valid_ids:
+                            continue
                         try:
+                            if now_ts - f.stat().st_mtime < grace_seconds:
+                                continue
                             f.unlink(missing_ok=True)
                             orphan_files += 1
                         except OSError:
@@ -614,6 +848,7 @@ def main() -> None:
                 "removed_sessions": int(removed_sess),
                 "removed_pending": int(removed_pm),
                 "removed_attachments": len(removed_att_ids),
+                "removed_orphan_files": orphan_files,
                 "removed_orphans": orphan_files,
             }
             respond(True, data=snap)
@@ -626,11 +861,50 @@ def main() -> None:
                 os.chmod(str(bak_dir), 0o750)
             except OSError:
                 pass
+            # 清扫 1 小时前残留的历史临时快照
+            now_ts = time.time()
+            for old in bak_dir.glob("chat_backup_*.db"):
+                try:
+                    if now_ts - old.stat().st_mtime > 3600.0:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
             tmp_file = bak_dir / f"chat_backup_{uuid.uuid4().hex}.db"
-            with closing(sqlite3.connect(str(db_path), timeout=10.0)) as src:
-                with closing(sqlite3.connect(str(tmp_file))) as dst:
-                    src.backup(dst)
-            os.chmod(str(tmp_file), 0o640)
+            try:
+                # 先以 0o640 原子建文件，杜绝备份期间出现短暂 0o644 全局可读窗口
+                fd = os.open(
+                    str(tmp_file),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                    0o640,
+                )
+                try:
+                    if hasattr(os, "fchmod"):
+                        try:
+                            os.fchmod(fd, 0o640)
+                        except OSError:
+                            pass
+                finally:
+                    os.close(fd)
+                # 只读模式打开源库（使用 Path.as_uri 正确编码路径字符），避免争抢写锁及非 root 只读用户失败
+                with closing(
+                    sqlite3.connect(
+                        f"{db_path.resolve().as_uri()}?mode=ro",
+                        uri=True,
+                        timeout=10.0,
+                    )
+                ) as src:
+                    with closing(sqlite3.connect(str(tmp_file))) as dst:
+                        src.backup(dst)
+                try:
+                    os.chmod(str(tmp_file), 0o640)
+                except OSError:
+                    pass
+            except BaseException:
+                try:
+                    tmp_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             respond(
                 True,
                 data={

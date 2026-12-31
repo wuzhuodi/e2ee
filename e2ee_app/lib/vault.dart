@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -8,6 +9,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
+
+import 'account_storage.dart';
 
 /// 解锁方式枚举。
 enum UnlockMethod {
@@ -283,6 +286,12 @@ class HardwareBiometricAdapter implements BiometricAdapter {
       if (e.code == 'UNSUPPORTED') {
         throw const VaultBiometricFailedException('当前设备不支持硬件生物验证，请改用主密码或 PIN 码');
       }
+      if (e.code == 'AUTH_CANCELED') {
+        throw const VaultBiometricFailedException('已取消生物验证，未启用');
+      }
+      if (e.code == 'AUTH_LOCKOUT') {
+        throw const VaultBiometricFailedException('生物验证失败次数过多已被系统临时锁定，请稍后再试');
+      }
       if (e.code == 'AUTH_FAILED') {
         throw const VaultBiometricFailedException('生物验证未通过，未启用');
       }
@@ -322,6 +331,12 @@ class HardwareBiometricAdapter implements BiometricAdapter {
       if (e.code == 'KEY_INVALIDATED' || e.code == 'UNSUPPORTED') {
         throw const VaultBiometricInvalidatedException();
       }
+      if (e.code == 'AUTH_CANCELED') {
+        throw const VaultBiometricFailedException('已取消生物验证，请重试或改用主密码解锁');
+      }
+      if (e.code == 'AUTH_LOCKOUT') {
+        throw const VaultBiometricFailedException('生物验证尝试次数过多已被系统锁定，请改用主密码解锁');
+      }
       throw const VaultBiometricFailedException();
     }
   }
@@ -344,10 +359,13 @@ class KdfParams {
   });
 
   factory KdfParams.fromJson(Map<String, dynamic> j) {
+    final mem = (j['memory_kib'] as int? ?? 32768).clamp(1024, 262144);
+    final iter = (j['iterations'] as int? ?? 3).clamp(1, 16);
+    final par = (j['parallelism'] as int? ?? 1).clamp(1, 8);
     return KdfParams(
-      memoryKib: j['memory_kib'] as int? ?? 32768,
-      iterations: j['iterations'] as int? ?? 3,
-      parallelism: j['parallelism'] as int? ?? 1,
+      memoryKib: mem,
+      iterations: iter,
+      parallelism: par,
     );
   }
 
@@ -415,6 +433,8 @@ class VaultManager {
   String _prefsKey(String user) => 'vault_prefs_$user';
   String _onboardingDoneKey(String user) => 'onboarding_done_$user';
   String _legacyUserDbKey(String user) => 'db_key_$user';
+  String _legacyAadOwnerKey(String user) =>
+      AccountStorageMigrator.legacyAadOwnerKey(user);
   static const String _legacyGlobalDbKey = 'db_key';
 
   KdfParams get _kdfParams => defaultKdfParams ?? KdfParams.platformDefault();
@@ -559,21 +579,26 @@ class VaultManager {
   }
 
   /// 统一带持久化失败计数与渐进退避的主密码解封入口，防止经由改密/开PIN/开生物等路径绕过退避锁定。
-  Future<Uint8List> _unwrapDekWithPasswordGuarded(
+  Future<({Uint8List dek, bool needsRewrap})> _unwrapDekWithPasswordGuardedMeta(
     String username,
-    String password,
-  ) async {
+    String password, {
+    String? serverBase,
+  }) async {
     await _ensureMasterFailStateLoaded(username);
     final remain = masterBackoffRemainingSeconds(username);
     if (remain > 0) {
       throw VaultRateLimitedException(remain);
     }
     try {
-      final dek = await _unwrapDekWithPassword(username, password);
+      final result = await _unwrapDekWithPasswordMeta(
+        username,
+        password,
+        serverBase: serverBase,
+      );
       _masterFailCount.remove(username);
       _masterLockoutUntil.remove(username);
       await _store.delete(_masterFailStateKey(username));
-      return dek;
+      return result;
     } on VaultWrongPasswordException {
       final fails = (_masterFailCount[username] ?? 0) + 1;
       _masterFailCount[username] = fails;
@@ -595,27 +620,83 @@ class VaultManager {
     }
   }
 
-  /// 用本地主密码解锁保险库（内置跨重启持久化的渐进式错误退避延迟）。
-  Future<VaultSession> unlock(String username, String password) async {
-    final dek = await _unwrapDekWithPasswordGuarded(username, password);
-    return await _buildSession(username, dek);
+  Future<Uint8List> _unwrapDekWithPasswordGuarded(
+    String username,
+    String password, {
+    String? serverBase,
+  }) async {
+    final res = await _unwrapDekWithPasswordGuardedMeta(
+      username,
+      password,
+      serverBase: serverBase,
+    );
+    return res.dek;
   }
 
-  /// 重新包裹 DEK 并自动失效旧的 PIN / 生物快捷解锁槽位，防止旧快捷槽位绕过改密。
+  /// 用本地主密码解锁保险库（内置跨重启持久化的渐进式错误退避延迟）。
+  /// 若该信封来自旧版迁移（携带旧版 `aad_name` 或旧版本），解锁成功后自动以当前 [username] 重封装。
+  Future<VaultSession> unlock(
+    String username,
+    String password, {
+    String? serverBase,
+  }) async {
+    final res = await _unwrapDekWithPasswordGuardedMeta(
+      username,
+      password,
+      serverBase: serverBase,
+    );
+    if (res.needsRewrap) {
+      try {
+        await _writeVaultMeta(username, res.dek, password);
+        await _cleanupLegacyAadOwnerIfDone(username);
+      } catch (e) {
+        debugPrint('自动重封装旧版保险库信封失败（不影响本次解锁）: $e');
+      }
+    }
+    return await _buildSession(username, res.dek);
+  }
+
+  /// 按用户串行化 PIN 校验与启停操作，杜绝并发修改 pin_fail_count 弱化 5 次锁定限制。
+  final Map<String, Future<void>> _pinLocks = {};
+
+  Future<T> _withPinLock<T>(String username, Future<T> Function() fn) {
+    final prev = _pinLocks[username] ?? Future<void>.value();
+    final done = Completer<void>();
+    final next = prev.then((_) => done.future);
+    _pinLocks[username] = next;
+    return prev.then((_) async {
+      try {
+        return await fn();
+      } finally {
+        done.complete();
+        if (identical(_pinLocks[username], next)) {
+          _pinLocks.remove(username);
+        }
+      }
+    });
+  }
+
+  /// 重新包裹 DEK 并先失效旧的 PIN / 生物快捷解锁槽位，防止中途崩溃残留旧快捷槽位。
   Future<void> changePassword(
     String username,
     String oldPassword,
-    String newPassword,
-  ) async {
+    String newPassword, {
+    String? serverBase,
+  }) async {
     if (newPassword.length < minMasterPasswordLength) {
       throw ArgumentError('新密码长度至少 $minMasterPasswordLength 位');
     }
-    final dek = await _unwrapDekWithPasswordGuarded(username, oldPassword);
+    final dek = await _unwrapDekWithPasswordGuarded(
+      username,
+      oldPassword,
+      serverBase: serverBase,
+    );
     try {
-      await _writeVaultMeta(username, dek, newPassword);
-      // 改密后强制失效旧的 PIN 与生物识别快捷解锁槽位，要求用户按需重新绑定
+      // 先失效旧的 PIN 与生物识别快捷解锁槽位，再写入新主密码信封，杜绝改密中途崩溃残留旧槽位
       await disablePinUnlock(username);
       await disableBiometricUnlock(username);
+      await _writeVaultMeta(username, dek, newPassword);
+      await _cleanupLegacyAadOwnerIfDone(username);
     } finally {
       dek.fillRange(0, dek.length, 0);
     }
@@ -625,47 +706,52 @@ class VaultManager {
   Future<void> enablePinUnlock(
     String username,
     String masterPassword,
-    String pin,
-  ) async {
-    if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
-      throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
-    }
-    final dek = await _unwrapDekWithPasswordGuarded(username, masterPassword);
-    final deviceSecret = _randomBytes(32);
-    final salt = _randomBytes(16);
-    final nonce = _randomBytes(12);
-    final kdf = _kdfParams;
-    Uint8List? pinKdfKey;
-    Uint8List? wrapKey;
-    try {
-      pinKdfKey = await _deriveArgon2id(pin, salt, kdf);
-      wrapKey = await _hkdfCombine(pinKdfKey, deviceSecret, _pinCombineInfo);
-      final aad = _aadFor(username, 'pin', _currentEnvelopeVersion);
-      final wrapped = _aesWrap(wrapKey, nonce, dek, aad: aad);
+    String pin, {
+    String? serverBase,
+  }) =>
+      _withPinLock(username, () async {
+        if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
+          throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
+        }
+        final dek = await _unwrapDekWithPasswordGuarded(
+          username,
+          masterPassword,
+          serverBase: serverBase,
+        );
+        final deviceSecret = _randomBytes(32);
+        final salt = _randomBytes(16);
+        final nonce = _randomBytes(12);
+        final kdf = _kdfParams;
+        Uint8List? pinKdfKey;
+        Uint8List? wrapKey;
+        try {
+          pinKdfKey = await _deriveArgon2id(pin, salt, kdf);
+          wrapKey = await _hkdfCombine(pinKdfKey, deviceSecret, _pinCombineInfo);
+          final aad = _aadFor(username, 'pin', _currentEnvelopeVersion);
+          final wrapped = _aesWrap(wrapKey, nonce, dek, aad: aad);
 
-      await _store.write(_pinDeviceKey(username), base64Encode(deviceSecret));
-      await _store.write(
-        _pinWrappedKey(username),
-        jsonEncode({
-          'version': _currentEnvelopeVersion,
-          'kdf': 'argon2id',
-          'salt': base64Encode(salt),
-          'kdf_params': kdf.toJson(),
-          'nonce': base64Encode(nonce),
-          'wrapped_dek': base64Encode(wrapped),
-        }),
-      );
-      await _store.delete(_pinFailCountKey(username));
-    } finally {
-      dek.fillRange(0, dek.length, 0);
-      deviceSecret.fillRange(0, deviceSecret.length, 0);
-      pinKdfKey?.fillRange(0, pinKdfKey.length, 0);
-      wrapKey?.fillRange(0, wrapKey.length, 0);
-    }
-  }
+          await _store.write(_pinDeviceKey(username), base64Encode(deviceSecret));
+          await _store.write(
+            _pinWrappedKey(username),
+            jsonEncode({
+              'version': _currentEnvelopeVersion,
+              'kdf': 'argon2id',
+              'salt': base64Encode(salt),
+              'kdf_params': kdf.toJson(),
+              'nonce': base64Encode(nonce),
+              'wrapped_dek': base64Encode(wrapped),
+            }),
+          );
+          await _store.delete(_pinFailCountKey(username));
+        } finally {
+          dek.fillRange(0, dek.length, 0);
+          deviceSecret.fillRange(0, deviceSecret.length, 0);
+          pinKdfKey?.fillRange(0, pinKdfKey.length, 0);
+          wrapKey?.fillRange(0, wrapKey.length, 0);
+        }
+      });
 
-  /// 关闭 PIN 码快捷解锁并删除相关槽位。
-  Future<void> disablePinUnlock(String username) async {
+  Future<void> _disablePinUnlockInternal(String username) async {
     await _store.delete(_pinWrappedKey(username));
     await _store.delete(_pinDeviceKey(username));
     await _store.delete(_pinFailCountKey(username));
@@ -678,10 +764,25 @@ class VaultManager {
     }
   }
 
+  /// 关闭 PIN 码快捷解锁并删除相关槽位。
+  Future<void> disablePinUnlock(String username) =>
+      _withPinLock(username, () => _disablePinUnlockInternal(username));
+
   /// 使用 PIN 码解锁；仅在明确的密文认证失败（LibSignalException）时递增失败计数，
   /// 连续失败达 5 次时自动删除 pin_wrapped_dek 并强制回退主密码；
   /// JSON 损坏、IO 或 Isolate 异常将独立抛出而不误扣尝试次数。
-  Future<VaultSession> unlockWithPin(String username, String pin) async {
+  Future<VaultSession> unlockWithPin(
+    String username,
+    String pin, {
+    String? serverBase,
+  }) =>
+      _withPinLock(username, () => _unlockWithPinUnlocked(username, pin, serverBase: serverBase));
+
+  Future<VaultSession> _unlockWithPinUnlocked(
+    String username,
+    String pin, {
+    String? serverBase,
+  }) async {
     final metaRaw = await _store.read(_pinWrappedKey(username));
     final devRaw = await _store.read(_pinDeviceKey(username));
     if (metaRaw == null || devRaw == null) {
@@ -717,7 +818,11 @@ class VaultManager {
     try {
       pinKdfKey = await _deriveArgon2id(pin, salt, kdf);
       wrapKey = await _hkdfCombine(pinKdfKey, deviceSecret, _pinCombineInfo);
-      final aadName = (meta['aad_name'] as String?) ?? username;
+      final aadName = await _resolveVerifiedAadName(
+        username,
+        meta,
+        serverBase: serverBase,
+      );
       final aad = _aadFor(aadName, 'pin', version);
 
       final Uint8List dek;
@@ -729,7 +834,7 @@ class VaultManager {
                     0) +
                 1;
         if (currentFails >= maxPinAttempts) {
-          await disablePinUnlock(username);
+          await _disablePinUnlockInternal(username);
           throw const VaultPinLockedException();
         }
         await _store.write(_pinFailCountKey(username), '$currentFails');
@@ -737,6 +842,28 @@ class VaultManager {
       }
 
       await _store.delete(_pinFailCountKey(username));
+      // 旧版迁移的 PIN 信封成功解包后，立即用当前命名空间重新封装并清除旧 aad_name
+      if (aadName != username || version < _currentEnvelopeVersion) {
+        try {
+          final newNonce = _randomBytes(12);
+          final newAad = _aadFor(username, 'pin', _currentEnvelopeVersion);
+          final newWrapped = _aesWrap(wrapKey, newNonce, dek, aad: newAad);
+          await _store.write(
+            _pinWrappedKey(username),
+            jsonEncode({
+              'version': _currentEnvelopeVersion,
+              'kdf': 'argon2id',
+              'salt': base64Encode(salt),
+              'kdf_params': kdf.toJson(),
+              'nonce': base64Encode(newNonce),
+              'wrapped_dek': base64Encode(newWrapped),
+            }),
+          );
+          await _cleanupLegacyAadOwnerIfDone(username);
+        } catch (e) {
+          debugPrint('自动重封装旧版 PIN 信封失败（不影响本次解锁）: $e');
+        }
+      }
       return await _buildSession(username, dek);
     } finally {
       deviceSecret.fillRange(0, deviceSecret.length, 0);
@@ -748,14 +875,19 @@ class VaultManager {
   /// 启用硬件绑定生物验证解锁（Android Keystore CryptoObject / iOS Keychain biometryCurrentSet）。
   Future<void> enableBiometricUnlock(
     String username,
-    String masterPassword,
-  ) async {
+    String masterPassword, {
+    String? serverBase,
+  }) async {
     if (!await _biometrics.isAvailable()) {
       throw const VaultBiometricFailedException(
         '当前设备不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码',
       );
     }
-    final dek = await _unwrapDekWithPasswordGuarded(username, masterPassword);
+    final dek = await _unwrapDekWithPasswordGuarded(
+      username,
+      masterPassword,
+      serverBase: serverBase,
+    );
     try {
       final alias = _bioKeyAlias(username);
       final hwMeta = await _biometrics.wrapDek(
@@ -764,15 +896,20 @@ class VaultManager {
         reason: '验证生物特征以启用硬件级快捷解锁',
       );
       await _store.delete(_legacyBioWrapSecretKey(username));
-      await _store.write(
-        _bioWrappedKey(username),
-        jsonEncode({
-          'version': _currentEnvelopeVersion,
-          'hardware_bound': true,
-          'alias': alias,
-          'meta': hwMeta,
-        }),
-      );
+      try {
+        await _store.write(
+          _bioWrappedKey(username),
+          jsonEncode({
+            'version': _currentEnvelopeVersion,
+            'hardware_bound': true,
+            'alias': alias,
+            'meta': hwMeta,
+          }),
+        );
+      } catch (_) {
+        await _biometrics.deleteKey(alias);
+        rethrow;
+      }
     } finally {
       dek.fillRange(0, dek.length, 0);
     }
@@ -860,6 +997,7 @@ class VaultManager {
     await _store.delete(_prefsKey(username));
     await _store.delete(_onboardingDoneKey(username));
     await _store.delete(_legacyUserDbKey(username));
+    await _store.delete(_legacyAadOwnerKey(username));
     if (deleteLegacyGlobalKey) {
       await _store.delete(_legacyGlobalDbKey);
     }
@@ -882,6 +1020,54 @@ class VaultManager {
     } catch (_) {}
     for (final a in aliases) {
       await _biometrics.deleteKey(a);
+    }
+  }
+
+  /// 严格验证旧版迁移的 `aad_name`，拒绝任意跨命名空间伪造覆盖：
+  /// 1. 与当前命名空间一致或满足旧格式 `*_rawAadName`；
+  /// 2. 提供了 [serverBase] 且密码学哈希 `accountStorageId(serverBase, rawAadName) == username`；
+  /// 3. 本机迁移写入的可信锚点 `legacy_aad_owner_<username>` 与 `rawAadName` 精确匹配。
+  Future<String> _resolveVerifiedAadName(
+    String username,
+    Map<String, dynamic> meta, {
+    String? serverBase,
+  }) async {
+    final rawAadName = meta['aad_name'] as String?;
+    if (rawAadName == null || rawAadName.isEmpty || rawAadName == username) {
+      return username;
+    }
+    if (!username.startsWith('acct_') && username.endsWith('_$rawAadName')) {
+      return rawAadName;
+    }
+    if (serverBase != null &&
+        serverBase.isNotEmpty &&
+        accountStorageId(serverBase, rawAadName) == username) {
+      return rawAadName;
+    }
+    final trustedLegacyOwner = await _store.read(_legacyAadOwnerKey(username));
+    if (trustedLegacyOwner != null && trustedLegacyOwner == rawAadName) {
+      return rawAadName;
+    }
+    return username;
+  }
+
+  Future<void> _cleanupLegacyAadOwnerIfDone(String username) async {
+    bool hasLegacyAad(String? raw) {
+      if (raw == null || raw.isEmpty) return false;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          final aad = decoded['aad_name'];
+          return aad is String && aad.isNotEmpty && aad != username;
+        }
+      } catch (_) {}
+      return false;
+    }
+
+    final vaultRaw = await _store.read(_vaultMetaKey(username));
+    final pinRaw = await _store.read(_pinWrappedKey(username));
+    if (!hasLegacyAad(vaultRaw) && !hasLegacyAad(pinRaw)) {
+      await _store.delete(_legacyAadOwnerKey(username));
     }
   }
 
@@ -918,34 +1104,50 @@ class VaultManager {
     }
   }
 
-  Future<Uint8List> _unwrapDekWithPassword(
+  Future<({Uint8List dek, bool needsRewrap})> _unwrapDekWithPasswordMeta(
     String username,
-    String password,
-  ) async {
+    String password, {
+    String? serverBase,
+  }) async {
     final raw = await _store.read(_vaultMetaKey(username));
     if (raw == null) {
       throw const VaultWrongPasswordException('尚未初始化本地保险库');
     }
-    final meta = jsonDecode(raw) as Map<String, dynamic>;
-    final version = (meta['version'] as int?) ?? 1;
-    final salt = Uint8List.fromList(base64Decode(meta['salt'] as String));
-    final nonce = Uint8List.fromList(base64Decode(meta['nonce'] as String));
-    final wrapped =
-        Uint8List.fromList(base64Decode(meta['wrapped_dek'] as String));
-    final kdf =
-        KdfParams.fromJson(meta['kdf_params'] as Map<String, dynamic>);
+    final Map<String, dynamic> meta;
+    final int version;
+    final Uint8List salt;
+    final Uint8List nonce;
+    final Uint8List wrapped;
+    final KdfParams kdf;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('本地保险库元数据格式损坏');
+      }
+      meta = decoded;
+      version = (meta['version'] as int?) ?? 1;
+      salt = Uint8List.fromList(base64Decode(meta['salt'] as String));
+      nonce = Uint8List.fromList(base64Decode(meta['nonce'] as String));
+      wrapped =
+          Uint8List.fromList(base64Decode(meta['wrapped_dek'] as String));
+      kdf = KdfParams.fromJson(meta['kdf_params'] as Map<String, dynamic>);
+    } catch (e) {
+      debugPrint('本地保险库元数据读取异常: $e');
+      throw const FormatException('本地保险库数据损坏，无法解析，请重置本地数据');
+    }
 
     final kek = await _deriveArgon2id(password, salt, kdf);
     try {
-      // 仅允许同一账号的合法旧版迁移 aad_name（格式：<plainUser> 对应当前 <serverHash>_<plainUser>），拒绝任意跨命名空间覆盖
-      final rawAadName = meta['aad_name'] as String?;
-      final aadName = (rawAadName != null &&
-              rawAadName.isNotEmpty &&
-              (rawAadName == username || username.endsWith('_$rawAadName')))
-          ? rawAadName
-          : username;
+      final aadName = await _resolveVerifiedAadName(
+        username,
+        meta,
+        serverBase: serverBase,
+      );
       final aad = _aadFor(aadName, 'vault', version);
-      return _aesUnwrap(kek, nonce, wrapped, aad: aad);
+      final dek = _aesUnwrap(kek, nonce, wrapped, aad: aad);
+      final needsRewrap =
+          aadName != username || version < _currentEnvelopeVersion;
+      return (dek: dek, needsRewrap: needsRewrap);
     } on LibSignalException {
       throw const VaultWrongPasswordException();
     } finally {

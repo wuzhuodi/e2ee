@@ -804,7 +804,48 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
           body: Column(
             children: [
-              if (!connected)
+              if (widget.client.upgradeRequired)
+                Material(
+                  color: cs.errorContainer,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.system_update,
+                          size: 18,
+                          color: cs.onErrorContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.client.error ??
+                                '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+                            style: TextStyle(
+                              color: cs.onErrorContainer,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: () =>
+                              UpdateChecker.promptUpgradeCheck(context),
+                          style: TextButton.styleFrom(
+                            foregroundColor: cs.onErrorContainer,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            minimumSize: const Size(0, 32),
+                          ),
+                          child: const Text('检查更新'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (!connected)
                 Material(
                   color: cs.errorContainer,
                   child: InkWell(

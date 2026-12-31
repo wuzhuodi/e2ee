@@ -182,7 +182,8 @@ Future<void> main() async {
       final buf = StringBuffer();
       for (var i = 0; i < s.length; i += 5) {
         if (i > 0) buf.write(' ');
-        buf.write(s.substring(i, i + 5));
+        final end = i + 5 > s.length ? s.length : i + 5;
+        buf.write(s.substring(i, end));
       }
       return buf.toString();
     };

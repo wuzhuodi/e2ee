@@ -7,32 +7,57 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
-/// 服务器管理员配置的功能开关（两项独立控制）。
+import 'app_info.dart';
+
+/// 服务器管理员配置的功能开关（各项独立控制）。
 class ServerFeatures {
   const ServerFeatures({
     this.showUsers = false,
     this.showOnline = false,
+    this.forcePreventScreenshot = false,
+    this.forcePreventScreenRecording = false,
   });
 
   factory ServerFeatures.fromJson(Map<String, dynamic> j) {
+    final legacy = j['force_screen_security'] == true;
+    final forceSs = j.containsKey('force_prevent_screenshot')
+        ? j['force_prevent_screenshot'] == true
+        : legacy;
+    final forceSr = j.containsKey('force_prevent_screen_recording')
+        ? j['force_prevent_screen_recording'] == true
+        : legacy;
     return ServerFeatures(
       showUsers: j['show_users'] == true,
       showOnline: j['show_online'] == true,
+      forcePreventScreenshot: forceSs,
+      forcePreventScreenRecording: forceSr,
     );
   }
 
   final bool showUsers;
   final bool showOnline;
+  final bool forcePreventScreenshot;
+  final bool forcePreventScreenRecording;
+
+  bool get forceScreenSecurity =>
+      forcePreventScreenshot && forcePreventScreenRecording;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is ServerFeatures &&
           other.showUsers == showUsers &&
-          other.showOnline == showOnline;
+          other.showOnline == showOnline &&
+          other.forcePreventScreenshot == forcePreventScreenshot &&
+          other.forcePreventScreenRecording == forcePreventScreenRecording;
 
   @override
-  int get hashCode => Object.hash(showUsers, showOnline);
+  int get hashCode => Object.hash(
+        showUsers,
+        showOnline,
+        forcePreventScreenshot,
+        forcePreventScreenRecording,
+      );
 }
 
 /// 服务器成员条目（当管理员关闭「显示在线状态」时 [online] 为 null）。
@@ -129,6 +154,15 @@ class Api {
   static const Duration _timeout = Duration(seconds: 15);
   static const Duration _attachmentTimeout = Duration(seconds: 120);
   static final RegExp _safeAttachmentIdRe = RegExp(r'^[0-9a-f]{32}$');
+  static const List<String> clientCapabilities = [
+    'split_force_screen_security',
+    'implicit_watermark',
+  ];
+
+  static Map<String, String> get clientHeaders => {
+        'X-E2EE-Client-Version': kAppVersion,
+        'X-E2EE-Client-Caps': clientCapabilities.join(','),
+      };
 
   /// 校验对端传来的附件 ID（严格 32 位小写十六进制，防止 URL 路径穿越或 SSRF）。
   static String validateAttachmentId(String attachmentId) {
@@ -145,6 +179,51 @@ class Api {
     return id.substring(0, maxLen);
   }
 
+  /// 判断给定主机是否为本机回环或 RFC1918/IPv6 本地私有地址（允许明文 http://）。
+  static bool isLocalOrPrivateHost(String rawHost) {
+    final host = rawHost.trim().toLowerCase();
+    if (host.isEmpty) return false;
+    if (host == 'localhost' || host == '127.0.0.1' || host == '::1') {
+      return true;
+    }
+    final cleanHost = host.startsWith('[') && host.endsWith(']')
+        ? host.substring(1, host.length - 1)
+        : host;
+    final ip = InternetAddress.tryParse(cleanHost);
+    if (ip != null && ip.type == InternetAddressType.IPv4) {
+      final b = ip.rawAddress;
+      return b[0] == 127 ||
+          b[0] == 10 ||
+          (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+          (b[0] == 192 && b[1] == 168) ||
+          (b[0] == 169 && b[1] == 254);
+    }
+    if (ip != null && ip.type == InternetAddressType.IPv6) {
+      final b = ip.rawAddress;
+      final isUniqueLocal = (b[0] & 0xfe) == 0xfc;
+      final isLinkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
+      final isV4Mapped = b[0] == 0 &&
+          b[1] == 0 &&
+          b[2] == 0 &&
+          b[3] == 0 &&
+          b[4] == 0 &&
+          b[5] == 0 &&
+          b[6] == 0 &&
+          b[7] == 0 &&
+          b[8] == 0 &&
+          b[9] == 0 &&
+          b[10] == 0xff &&
+          b[11] == 0xff &&
+          (b[12] == 127 ||
+              b[12] == 10 ||
+              (b[12] == 172 && b[13] >= 16 && b[13] <= 31) ||
+              (b[12] == 192 && b[13] == 168) ||
+              (b[12] == 169 && b[13] == 254));
+      return isUniqueLocal || isLinkLocal || isV4Mapped;
+    }
+    return false;
+  }
+
   /// 校验服务器基础地址：公网域名强制使用 https://，仅本机回环或私有局域网 IP 允许明文 http://。
   static void validateServerBaseUrl(String rawBase) {
     final uri = Uri.tryParse(rawBase.trim());
@@ -156,16 +235,7 @@ class Api {
     if (scheme != 'http') {
       throw const FormatException('仅支持 https:// 或本地局域网 http:// 地址');
     }
-    final host = uri.host.toLowerCase();
-    if (host == 'localhost' || host == '127.0.0.1' || host == '::1') return;
-    final ip = InternetAddress.tryParse(host);
-    if (ip != null && ip.type == InternetAddressType.IPv4) {
-      final b = ip.rawAddress;
-      final isPrivate = b[0] == 10 ||
-          (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
-          (b[0] == 192 && b[1] == 168);
-      if (isPrivate) return;
-    }
+    if (isLocalOrPrivateHost(uri.host)) return;
     throw const FormatException('公网服务器必须使用 https:// 加密连接');
   }
 
@@ -229,8 +299,16 @@ class Api {
     final resp = await _runWithOneShotClient(
       (c) => c.post(
         Uri.parse(url),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'username': username, 'password': password}),
+        headers: {
+          'Content-Type': 'application/json',
+          ...clientHeaders,
+        },
+        body: jsonEncode({
+          'username': username,
+          'password': password,
+          'client_version': kAppVersion,
+          'client_caps': clientCapabilities,
+        }),
       ),
       url,
       _timeout,
@@ -242,13 +320,18 @@ class Api {
     return Api(base, token);
   }
 
-  Map<String, String> get _auth => {'Authorization': 'Bearer $token'};
+  Map<String, String> get _auth => {
+        'Authorization': 'Bearer $token',
+        ...clientHeaders,
+      };
 
   Future<void> logout() async {
     try {
       final url = '$base/api/logout';
-      await _runWithClient(
-        (c) => c.post(Uri.parse(url), headers: _auth),
+      final headers = _auth;
+      // 使用独立一次性 HTTP 客户端，确保 ChatClient.dispose() 立即 close() 时不中断登出吊销请求
+      await _runWithOneShotClient(
+        (c) => c.post(Uri.parse(url), headers: headers),
         url,
         const Duration(seconds: 3),
       );
@@ -339,7 +422,11 @@ class Api {
   }
 
   /// 上传客户端已加密的附件密文（内存态，兼容 v1），返回服务端分配的 attachment_id。
-  Future<String> uploadAttachment(Uint8List ciphertext) async {
+  Future<String> uploadAttachment(
+    Uint8List ciphertext, {
+    String? targetUsername,
+    String? targetGroupId,
+  }) async {
     final url = '$base/api/attachments';
     final resp = await _runWithClient(
       (c) => c.post(
@@ -347,6 +434,10 @@ class Api {
         headers: {
           ..._auth,
           'Content-Type': 'application/octet-stream',
+          if (targetUsername != null && targetUsername.isNotEmpty)
+            'X-Attachment-Target-User': targetUsername,
+          if (targetGroupId != null && targetGroupId.isNotEmpty)
+            'X-Attachment-Target-Group': targetGroupId,
         },
         body: ciphertext,
       ),
@@ -360,7 +451,11 @@ class Api {
   }
 
   /// 流式上传已加密的附件密文文件（v2 推荐路径，避免大附件整块读入内存）。
-  Future<String> uploadAttachmentFile(File encryptedFile) async {
+  Future<String> uploadAttachmentFile(
+    File encryptedFile, {
+    String? targetUsername,
+    String? targetGroupId,
+  }) async {
     final url = '$base/api/attachments';
     final length = await encryptedFile.length();
     final resp = await _runWithClient((c) async {
@@ -368,10 +463,23 @@ class Api {
       req.headers.addAll({
         ..._auth,
         'Content-Type': 'application/octet-stream',
+        if (targetUsername != null && targetUsername.isNotEmpty)
+          'X-Attachment-Target-User': targetUsername,
+        if (targetGroupId != null && targetGroupId.isNotEmpty)
+          'X-Attachment-Target-Group': targetGroupId,
       });
       req.contentLength = length;
       final sendFuture = c.send(req);
-      await encryptedFile.openRead().pipe(req.sink);
+      // 提前挂接错误处理器，防止 pipe 抛出异常时 sendFuture 成为未捕获的异步异常
+      unawaited(sendFuture.catchError((Object _) => http.StreamedResponse(const Stream.empty(), 599)));
+      try {
+        await encryptedFile.openRead().pipe(req.sink);
+      } catch (pipeErr) {
+        try {
+          await req.sink.close();
+        } catch (_) {}
+        rethrow;
+      }
       final streamed = await sendFuture;
       return http.Response.fromStream(streamed);
     }, url, _attachmentTimeout);
@@ -396,28 +504,40 @@ class Api {
     return resp.bodyBytes;
   }
 
-  /// 流式下载加密附件密文直接落盘，避免大文件占满内存。
+  /// 流式下载加密附件密文直接落盘，避免大文件占满内存；写入中途失败时自动清理半成品文件。
   Future<void> downloadAttachmentToFile(
     String attachmentId,
     File destination,
   ) async {
     final safeId = validateAttachmentId(attachmentId);
     final url = '$base/api/attachments/${Uri.encodeComponent(safeId)}';
-    await _runWithClient((c) async {
-      final req = http.Request('GET', Uri.parse(url));
-      req.headers.addAll(_auth);
-      final streamed = await c.send(req);
-      if (streamed.statusCode != 200) {
-        final body = await streamed.stream.bytesToString();
-        throw ApiException.fromResponse(streamed.statusCode, '下载文件失败', body);
+    var completed = false;
+    try {
+      await _runWithClient((c) async {
+        final req = http.Request('GET', Uri.parse(url));
+        req.headers.addAll(_auth);
+        final streamed = await c.send(req);
+        if (streamed.statusCode != 200) {
+          final body = await streamed.stream.bytesToString();
+          throw ApiException.fromResponse(streamed.statusCode, '下载文件失败', body);
+        }
+        final sink = destination.openWrite();
+        try {
+          await streamed.stream.pipe(sink);
+          completed = true;
+        } finally {
+          await sink.close();
+        }
+      }, url, _attachmentTimeout);
+    } finally {
+      if (!completed) {
+        try {
+          if (await destination.exists()) {
+            await destination.delete();
+          }
+        } catch (_) {}
       }
-      final sink = destination.openWrite();
-      try {
-        await streamed.stream.pipe(sink);
-      } finally {
-        await sink.close();
-      }
-    }, url, _attachmentTimeout);
+    }
   }
 
   Future<GroupInfo> createGroup(String name, List<String> members) async {

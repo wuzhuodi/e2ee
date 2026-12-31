@@ -192,7 +192,11 @@ class _UnlockPageState extends State<UnlockPage> {
     });
     VaultSession? session;
     try {
-      session = await VaultManager.instance.unlock(_sid, pwd);
+      session = await VaultManager.instance.unlock(
+        _sid,
+        pwd,
+        serverBase: widget.serverBase,
+      );
       if (!mounted) {
         session.lock();
         return;
@@ -228,7 +232,11 @@ class _UnlockPageState extends State<UnlockPage> {
     });
     VaultSession? session;
     try {
-      session = await VaultManager.instance.unlockWithPin(_sid, pin);
+      session = await VaultManager.instance.unlockWithPin(
+        _sid,
+        pin,
+        serverBase: widget.serverBase,
+      );
       if (!mounted) {
         session.lock();
         return;

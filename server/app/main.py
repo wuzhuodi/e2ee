@@ -8,12 +8,13 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import messaging, security
@@ -27,6 +28,7 @@ from .db import (
     clear_online_presence,
     consume_user_key_bundle,
     get_conn,
+    get_effective_server_features_for_user,
     get_known_contact_ids,
     get_prekey_counts,
     get_server_features,
@@ -35,8 +37,8 @@ from .db import (
     init_db,
     list_user_sessions,
     pop_admin_events,
-    record_user_contact,
     revoke_user_session,
+    touch_session_last_seen,
     upsert_key_bundle_and_opks,
 )
 
@@ -52,6 +54,12 @@ _SAFE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # 并发上传配额预占锁（防止 TOCTOU 竞态绕过单用户空间配额）
 _quota_lock = threading.Lock()
 _inflight_upload_bytes: dict[int, int] = {}
+_CHUNKED_QUOTA_STEP_BYTES = 1 * 1024 * 1024  # 流式无 Content-Length 上传按 1 MB 增量预占
+
+# 会话 last_seen_at 节流更新缓存（同一 token 每 60 秒最多写盘一次）
+_last_seen_lock = threading.Lock()
+_last_seen_touch_mono: dict[str, float] = {}
+_LAST_SEEN_TOUCH_INTERVAL_S = 60.0
 
 # 仅在显式设置 E2EE_ENABLE_DOCS=1 时暴露 Swagger / OpenAPI 文档
 _ENABLE_DOCS = os.environ.get("E2EE_ENABLE_DOCS", "").strip().lower() in (
@@ -163,6 +171,10 @@ async def _config_watch_loop() -> None:
                             gid,
                             [int(x) for x in mids if isinstance(x, int)],
                         )
+                elif ev_type == "user_config_updated":
+                    uid = payload.get("user_id")
+                    if isinstance(uid, int):
+                        await messaging.push_user_server_config(uid)
         except Exception:
             logger.exception("config watch loop error")
 
@@ -195,10 +207,15 @@ app = FastAPI(
 # ---------- 认证与客户端真实 IP 提取 ----------
 
 _TRUSTED_LOCAL_PEERS = {"127.0.0.1", "::1", "localhost", "testclient"}
+_trusted_proxy_cache_raw: str | None = None
+_trusted_proxy_cache_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
 
 
 def _parse_trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    global _trusted_proxy_cache_raw, _trusted_proxy_cache_nets
     raw = os.environ.get("TRUSTED_PROXY_CIDRS", "127.0.0.1/32,::1/128")
+    if raw == _trusted_proxy_cache_raw:
+        return _trusted_proxy_cache_nets
     nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for part in raw.split(","):
         part = part.strip()
@@ -208,6 +225,8 @@ def _parse_trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IP
             nets.append(ipaddress.ip_network(part, strict=False))
         except ValueError:
             pass
+    _trusted_proxy_cache_raw = raw
+    _trusted_proxy_cache_nets = nets
     return nets
 
 
@@ -265,6 +284,23 @@ def _validate_token(token: str) -> dict | None:
         return None
     if datetime.fromisoformat(row["expires_at"]) < datetime.now(timezone.utc):
         return None
+    now_mono = time.monotonic()
+    should_touch = False
+    with _last_seen_lock:
+        prev = _last_seen_touch_mono.get(token_hash)
+        if prev is None or (now_mono - prev) >= _LAST_SEEN_TOUCH_INTERVAL_S:
+            if len(_last_seen_touch_mono) > 4096:
+                cutoff = now_mono - _LAST_SEEN_TOUCH_INTERVAL_S
+                stale = [k for k, v in _last_seen_touch_mono.items() if v < cutoff]
+                for k in stale:
+                    _last_seen_touch_mono.pop(k, None)
+            _last_seen_touch_mono[token_hash] = now_mono
+            should_touch = True
+    if should_touch:
+        try:
+            touch_session_last_seen(token_hash)
+        except Exception:
+            pass
     return {
         "user_id": int(row["user_id"]),
         "username": row["username"],
@@ -272,12 +308,47 @@ def _validate_token(token: str) -> dict | None:
     }
 
 
-def get_current_user(authorization: str | None = Header(default=None)) -> dict:
+def _parse_client_caps(headers, extra_caps=None) -> set[str]:
+    """解析客户端上报的能力列表（支持 HTTP/WS 请求头 X-E2EE-Client-Caps 及 JSON body/auth 帧）。"""
+    caps: set[str] = set()
+    raw_hdr = (headers.get("x-e2ee-client-caps") or "").strip()
+    if raw_hdr:
+        for item in raw_hdr.split(","):
+            name = item.strip()[:64]
+            if name:
+                caps.add(name)
+    if isinstance(extra_caps, (list, tuple, set)):
+        for item in list(extra_caps)[:32]:
+            if isinstance(item, str):
+                name = item.strip()[:64]
+                if name:
+                    caps.add(name)
+    return caps
+
+
+def _enforce_screen_security_client_cap(user_id: int, client_caps: set[str]) -> None:
+    """当全局或单用户开启了强制禁止截屏/录屏策略时，强制拦截未声明支持全部必需能力（含暗纹水印）的旧版客户端（HTTP 426）。"""
+    eff = get_effective_server_features_for_user(user_id)
+    if eff["force_prevent_screenshot"] or eff["force_prevent_screen_recording"]:
+        if not messaging.REQUIRED_SCREEN_SECURITY_CAPS.issubset(client_caps):
+            raise HTTPException(
+                status_code=426,
+                detail=messaging.UPGRADE_REQUIRED_DETAIL,
+            )
+
+
+def get_current_user(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="缺少令牌")
     user = _validate_token(authorization[len("Bearer "):])
     if user is None:
         raise HTTPException(status_code=401, detail="无效或已过期的令牌")
+    _enforce_screen_security_client_cap(
+        user["user_id"], _parse_client_caps(request.headers)
+    )
     return user
 
 
@@ -286,6 +357,8 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict:
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=256)
+    client_version: str | None = Field(default=None, max_length=32)
+    client_caps: list[str] = Field(default_factory=list)
 
 
 class LoginResponse(BaseModel):
@@ -319,6 +392,11 @@ def login(req: LoginRequest, request: Request) -> LoginResponse:
 
     security.reset_attempts(username, client_ip)
 
+    _enforce_screen_security_client_cap(
+        int(row["id"]),
+        _parse_client_caps(request.headers, req.client_caps),
+    )
+
     token = security.generate_token()
     token_hash = security.hash_token(token)
     session_id = uuid.uuid4().hex[:16]
@@ -351,16 +429,19 @@ def get_my_sessions(user: dict = Depends(get_current_user)) -> list[dict]:
 
 
 @app.delete("/api/sessions/{session_id}")
-def delete_my_session(
+async def delete_my_session(
     session_id: str,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    """吊销当前用户的指定登录会话。"""
+    """吊销当前用户的指定登录会话，并立即断开该会话对应的活跃 WebSocket 连接。"""
     if not re.match(r"^[0-9a-f]{16}$", session_id):
         raise HTTPException(status_code=400, detail="无效的会话 ID")
-    removed = revoke_user_session(user["user_id"], session_id)
-    if not removed:
+    revoked_hash = await asyncio.to_thread(
+        revoke_user_session, user["user_id"], session_id
+    )
+    if revoked_hash is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+    await messaging.kick_live_session(user["user_id"], revoked_hash)
     return {"status": "ok"}
 
 
@@ -372,15 +453,15 @@ class PresenceQueryRequest(BaseModel):
 
 @app.get("/api/server-config")
 def server_config(user: dict = Depends(get_current_user)) -> dict:
-    """返回服务器管理员配置的功能开关（是否显示成员列表、是否显示在线状态）。"""
-    return get_server_features()
+    """返回对当前用户最终生效的功能开关（叠加全局开关与单用户强制策略）。"""
+    return get_effective_server_features_for_user(user["user_id"])
 
 
 @app.get("/api/users")
 def list_server_users(user: dict = Depends(get_current_user)) -> dict:
     """获取服务器内人员列表；仅当管理员开启 show_users 时可用，online 字段受 show_online 独立控制。"""
     with get_conn() as conn:
-        features = get_server_features(conn)
+        features = get_effective_server_features_for_user(user["user_id"], conn=conn)
         if not features["show_users"]:
             raise HTTPException(
                 status_code=403,
@@ -401,6 +482,9 @@ def list_server_users(user: dict = Depends(get_current_user)) -> dict:
     return {
         "show_users": True,
         "show_online": show_online,
+        "force_prevent_screenshot": features["force_prevent_screenshot"],
+        "force_prevent_screen_recording": features["force_prevent_screen_recording"],
+        "force_screen_security": features["force_screen_security"],
         "users": users,
     }
 
@@ -411,6 +495,9 @@ def query_users_presence(
     user: dict = Depends(get_current_user),
 ) -> dict:
     """查询已知联系人的在线状态（受 show_online 独立控制，即使关闭 show_users 也可查询已知会话联系人）。"""
+    if not security.check_and_record_presence_query(user["user_id"]):
+        raise HTTPException(status_code=429, detail="查询在线状态过于频繁，请稍后再试")
+
     cleaned: list[str] = []
     seen: set[str] = set()
     for raw_name in req.usernames:
@@ -423,8 +510,6 @@ def query_users_presence(
         cleaned.append(name)
         if len(cleaned) >= 200:
             break
-
-    messaging.manager.set_watched(user["user_id"], cleaned)
 
     with get_conn() as conn:
         features = get_server_features(conn)
@@ -439,11 +524,16 @@ def query_users_presence(
             tuple(cleaned),
         ).fetchall()
 
-    online_names = {
-        r["username"]
+    allowed_rows = [
+        r
         for r in rows
         if (known_ids is None or int(r["id"]) in known_ids or int(r["id"]) == user["user_id"])
-        and messaging.manager.is_online(r["id"])
+    ]
+
+    online_names = {
+        r["username"]
+        for r in allowed_rows
+        if messaging.manager.is_online(r["id"])
     }
     return {
         "show_online": True,
@@ -451,13 +541,24 @@ def query_users_presence(
     }
 
 
+def _delete_session_and_get_uid_sync(token_hash: str) -> int | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM sessions WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+    return int(row["user_id"]) if row is not None else None
+
+
 @app.post("/api/logout")
-def logout(authorization: str | None = Header(default=None)) -> dict:
+async def logout(authorization: str | None = Header(default=None)) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="缺少令牌")
     token_hash = security.hash_token(authorization[len("Bearer "):])
-    with get_conn() as conn:
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+    uid = await asyncio.to_thread(_delete_session_and_get_uid_sync, token_hash)
+    if uid is not None:
+        await messaging.kick_live_session(uid, token_hash)
     return {"status": "ok"}
 
 
@@ -517,10 +618,15 @@ def _check_key_id(field_name: str, val: int) -> int:
 
 @app.post("/api/keys")
 def upload_keys(req: KeyBundleUpload, user: dict = Depends(get_current_user)) -> dict:
+    if not security.check_and_record_key_upload(user["user_id"]):
+        raise HTTPException(status_code=429, detail="上传公钥过于频繁，请稍后再试")
     if len(req.one_time_prekeys) > 128 or len(req.one_time_kyber_prekeys) > 128:
         raise HTTPException(status_code=400, detail="单次上传预钥数量超出上限")
 
     _check_key_id("registration_id", req.registration_id)
+    _check_key_id("device_id", req.device_id)
+    if req.device_id <= 0:
+        raise HTTPException(status_code=400, detail="device_id 必须为正整数")
     _check_key_id("signed_prekey_id", req.signed_prekey_id)
     _check_key_id("kyber_prekey_id", req.kyber_prekey_id)
 
@@ -608,6 +714,8 @@ async def get_keys_identity_only(
     user: dict = Depends(get_current_user),
 ) -> dict:
     """只读检查目标用户的身份公钥与能力声明，绝不消耗对方的一次性预钥（OPK）。"""
+    if not security.check_and_record_identity_check(user["user_id"]):
+        raise HTTPException(status_code=429, detail="查询身份公钥过于频繁，请稍后再试")
     info = await asyncio.to_thread(get_user_identity_only, username)
     if info is None:
         raise HTTPException(status_code=404, detail="未找到该用户的公钥包")
@@ -631,7 +739,6 @@ async def get_keys(
         raise HTTPException(status_code=404, detail="未找到该用户的公钥包")
 
     bundle, target_uid, counts = consumed
-    await asyncio.to_thread(record_user_contact, user["user_id"], target_uid)
     if (
         counts["opk_remaining"] < LOW_PREKEY_THRESHOLD
         or counts["kyber_opk_remaining"] < LOW_PREKEY_THRESHOLD
@@ -646,11 +753,87 @@ async def get_keys(
 
 # ---------- 加密附件（视频 / 文件密文暂存，非阻塞流式写盘 + 配额控制） ----------
 
-def _record_attachment_db_sync(att_id: str, uploader_id: int, total: int) -> None:
+def _validate_attachment_target_sync(
+    uploader_id: int,
+    *,
+    target_username: str | None = None,
+    target_group_id: str | None = None,
+) -> None:
+    """在流式接收 50 MB 附件落盘前预先校验目标用户/群组成员身份，避免无效上传白占磁盘与带宽。"""
+    if target_username and target_group_id:
+        raise HTTPException(
+            status_code=400,
+            detail="不能同时指定 X-Attachment-Target-User 与 X-Attachment-Target-Group",
+        )
+    if not target_username and not target_group_id:
+        return
     with get_conn() as conn:
+        if target_group_id:
+            in_grp = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (target_group_id, uploader_id),
+            ).fetchone()
+            if in_grp is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="无权向目标群组上传附件（群组不存在或非群成员）",
+                )
+        elif target_username:
+            u_row = conn.execute(
+                "SELECT id FROM users WHERE username = ?",
+                (target_username,),
+            ).fetchone()
+            if u_row is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="目标接收用户不存在，拒绝上传附件",
+                )
+
+
+def _record_attachment_db_sync(
+    att_id: str,
+    uploader_id: int,
+    total: int,
+    *,
+    target_username: str | None = None,
+    target_group_id: str | None = None,
+) -> None:
+    if target_username and target_group_id:
+        raise HTTPException(
+            status_code=400,
+            detail="不能同时指定 X-Attachment-Target-User 与 X-Attachment-Target-Group",
+        )
+    with get_conn() as conn:
+        target_uid: int | None = None
+        bound_gid: str | None = None
+        if target_group_id:
+            in_grp = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?",
+                (target_group_id, uploader_id),
+            ).fetchone()
+            if in_grp is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="无权向目标群组上传附件（群组不存在或非群成员）",
+                )
+            bound_gid = target_group_id
+        elif target_username:
+            u_row = conn.execute(
+                "SELECT id FROM users WHERE username = ?",
+                (target_username,),
+            ).fetchone()
+            if u_row is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="目标接收用户不存在，拒绝上传附件",
+                )
+            target_uid = int(u_row["id"])
         conn.execute(
-            "INSERT INTO attachments (id, uploader_id, size) VALUES (?, ?, ?)",
-            (att_id, uploader_id, total),
+            """
+            INSERT INTO attachments (id, uploader_id, size, target_user_id, target_group_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (att_id, uploader_id, total, target_uid, bound_gid),
         )
 
 
@@ -681,9 +864,6 @@ async def upload_attachment(
     user: dict = Depends(get_current_user),
 ) -> dict:
     """上传客户端已端到端加密的二进制密文，服务端不保存文件名与明文。"""
-    if not security.check_and_record_attachment_upload(user["user_id"]):
-        raise HTTPException(status_code=429, detail="上传附件过于频繁，请稍后再试")
-
     raw_cl = request.headers.get("content-length")
     expected_len = 0
     if raw_cl and raw_cl.isdigit():
@@ -693,25 +873,56 @@ async def upload_attachment(
                 status_code=413,
                 detail=f"附件过大，上限 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB",
             )
-    reserve_bytes = expected_len if expected_len > 0 else MAX_ATTACHMENT_BYTES
+    is_chunked = expected_len == 0
+    initial_reserve = (
+        expected_len
+        if expected_len > 0
+        else min(_CHUNKED_QUOTA_STEP_BYTES, MAX_ATTACHMENT_BYTES)
+    )
+    raw_target_username = (request.headers.get("x-attachment-target-user") or "").strip()
+    raw_target_group_id = (request.headers.get("x-attachment-target-group") or "").strip()
+    if len(raw_target_username) > 64 or len(raw_target_group_id) > 64:
+        raise HTTPException(status_code=400, detail="附件目标标识过长（上限 64 字符）")
+    target_username = raw_target_username or None
+    target_group_id = raw_target_group_id or None
+
+    # 独立的高阈值前置限流：在查库校验目标用户之前拦截高速用户名枚举与线程池刷屏
+    if not security.check_and_record_attachment_upload_attempt(user["user_id"]):
+        raise HTTPException(status_code=429, detail="附件上传请求过于频繁，请稍后再试")
+
+    # 先校验体积与目标作用域再计入严格上传频控和预占配额，避免少量非法参数误扣上传配额
+    await asyncio.to_thread(
+        _validate_attachment_target_sync,
+        user["user_id"],
+        target_username=target_username,
+        target_group_id=target_group_id,
+    )
+
+    if not security.check_and_record_attachment_upload(user["user_id"]):
+        raise HTTPException(status_code=429, detail="上传附件过于频繁，请稍后再试")
+
     ok, _ = await asyncio.to_thread(
-        _reserve_upload_quota_sync, user["user_id"], reserve_bytes
+        _reserve_upload_quota_sync, user["user_id"], initial_reserve
     )
     if not ok:
         raise HTTPException(
             status_code=413,
             detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
         )
+    reserved_bytes = initial_reserve
 
-    ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
     att_id = uuid.uuid4().hex
-    target = ATTACHMENTS_DIR / f"{att_id}.bin"
+    tmp_target = ATTACHMENTS_DIR / f"{att_id}.tmp"
+    final_target = ATTACHMENTS_DIR / f"{att_id}.bin"
     total = 0
     buf = bytearray()
     flush_threshold = 512 * 1024  # 512 KB 聚合下放工作线程写盘
+    f = None
+    committed = False
 
-    f = await asyncio.to_thread(target.open, "wb")
     try:
+        await asyncio.to_thread(ATTACHMENTS_DIR.mkdir, parents=True, exist_ok=True)
+        f = await asyncio.to_thread(tmp_target.open, "wb")
         async for chunk in request.stream():
             if not chunk:
                 continue
@@ -721,11 +932,26 @@ async def upload_attachment(
                     status_code=413,
                     detail=f"附件过大，上限 {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB",
                 )
-            if total > reserve_bytes:
-                raise HTTPException(
-                    status_code=413,
-                    detail="上传字节数超出声明大小",
+            if total > reserved_bytes:
+                if not is_chunked:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="上传字节数超出声明大小",
+                    )
+                needed = total - reserved_bytes
+                step = min(
+                    max(_CHUNKED_QUOTA_STEP_BYTES, needed),
+                    MAX_ATTACHMENT_BYTES - reserved_bytes,
                 )
+                ok_more, _ = await asyncio.to_thread(
+                    _reserve_upload_quota_sync, user["user_id"], step
+                )
+                if not ok_more:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
+                    )
+                reserved_bytes += step
             buf.extend(chunk)
             if len(buf) >= flush_threshold:
                 to_write = bytes(buf)
@@ -734,29 +960,42 @@ async def upload_attachment(
         if buf:
             await asyncio.to_thread(f.write, bytes(buf))
             buf.clear()
-    except HTTPException:
         await asyncio.to_thread(f.close)
-        await asyncio.to_thread(target.unlink, True)
-        _release_upload_quota(user["user_id"], reserve_bytes)
+        f = None
+
+        if total == 0:
+            raise HTTPException(status_code=400, detail="附件为空")
+
+        await asyncio.to_thread(os.replace, tmp_target, final_target)
+        await asyncio.to_thread(
+            _record_attachment_db_sync,
+            att_id,
+            user["user_id"],
+            total,
+            target_username=target_username,
+            target_group_id=target_group_id,
+        )
+        committed = True
+        return {"id": att_id, "size": total}
+    except HTTPException:
+        raise
+    except asyncio.CancelledError:
         raise
     except Exception:
-        await asyncio.to_thread(f.close)
-        await asyncio.to_thread(target.unlink, True)
-        _release_upload_quota(user["user_id"], reserve_bytes)
         raise HTTPException(status_code=500, detail="上传附件失败")
-    else:
-        await asyncio.to_thread(f.close)
-
-    if total == 0:
-        await asyncio.to_thread(target.unlink, True)
-        _release_upload_quota(user["user_id"], reserve_bytes)
-        raise HTTPException(status_code=400, detail="附件为空")
-
-    try:
-        await asyncio.to_thread(_record_attachment_db_sync, att_id, user["user_id"], total)
     finally:
-        _release_upload_quota(user["user_id"], reserve_bytes)
-    return {"id": att_id, "size": total}
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+        if not committed:
+            for p in (tmp_target, final_target):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        _release_upload_quota(user["user_id"], reserved_bytes)
 
 
 @app.get("/api/attachments/{attachment_id}")
@@ -772,11 +1011,40 @@ def download_attachment(
         raise HTTPException(status_code=400, detail="无效的附件 ID")
     exists, allowed = can_user_access_attachment(user["user_id"], attachment_id)
     target = ATTACHMENTS_DIR / f"{attachment_id}.bin"
-    if not exists or not target.is_file():
+    if not exists:
         raise HTTPException(status_code=404, detail="附件不存在或已过期")
     if not allowed:
         raise HTTPException(status_code=403, detail="无权访问该附件")
-    return FileResponse(target, media_type="application/octet-stream")
+    try:
+        fh = target.open("rb")
+    except (FileNotFoundError, IsADirectoryError):
+        raise HTTPException(status_code=404, detail="附件不存在或已过期")
+    try:
+        file_size = os.fstat(fh.fileno()).st_size
+    except OSError:
+        fh.close()
+        raise HTTPException(status_code=404, detail="附件不存在或已过期")
+
+    def _stream_attachment():
+        try:
+            while True:
+                chunk = fh.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            fh.close()
+
+    return StreamingResponse(
+        _stream_attachment(),
+        media_type="application/octet-stream",
+        headers={
+            "Accept-Ranges": "none",
+            "Content-Length": str(file_size),
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{attachment_id}.bin"',
+        },
+    )
 
 
 # ---------- 群组管理（仅存成员关系元数据，消息端到端加密） ----------
@@ -869,6 +1137,8 @@ async def create_group(
     req: CreateGroupRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
+    if not security.check_and_record_group_write(user["user_id"]):
+        raise HTTPException(status_code=429, detail="群组操作过于频繁，请稍后再试")
     name = req.name.strip()
     if not name or len(name) > 64:
         raise HTTPException(status_code=400, detail="群名称长度需在 1~64 字符之间")
@@ -922,8 +1192,8 @@ def get_group(group_id: str, user: dict = Depends(get_current_user)) -> dict:
         return g
 
 
-def _add_group_member_sync(actor_id: int, group_id: str, target_name: str) -> tuple[dict, list[int]]:
-    with get_conn() as conn:
+def _add_group_member_sync(actor_id: int, group_id: str, target_name: str) -> tuple[dict, list[int], bool]:
+    with get_conn(immediate=True) as conn:
         features = get_server_features(conn)
         g_row = conn.execute(
             "SELECT created_by FROM groups WHERE id = ?",
@@ -957,10 +1227,11 @@ def _add_group_member_sync(actor_id: int, group_id: str, target_name: str) -> tu
                 else "无法添加该成员，请核对用户名"
             )
             raise HTTPException(status_code=404, detail=detail)
-        conn.execute(
+        cur = conn.execute(
             "INSERT OR IGNORE INTO group_members (group_id, user_id) VALUES (?, ?)",
             (group_id, target["id"]),
         )
+        added = cur.rowcount > 0
         member_ids = [
             int(r["user_id"])
             for r in conn.execute(
@@ -969,7 +1240,7 @@ def _add_group_member_sync(actor_id: int, group_id: str, target_name: str) -> tu
             ).fetchall()
         ]
         result = _serialize_group(conn, group_id)
-        return result, member_ids
+        return result, member_ids, added
 
 
 @app.post("/api/groups/{group_id}/members")
@@ -978,18 +1249,22 @@ async def add_group_member(
     req: AddMemberRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
+    if not security.check_and_record_group_write(user["user_id"]):
+        raise HTTPException(status_code=429, detail="群组操作过于频繁，请稍后再试")
     target_name = req.username.strip()
     if not target_name:
         raise HTTPException(status_code=400, detail="用户名不能为空")
-    result, member_ids = await asyncio.to_thread(
+    result, member_ids, added = await asyncio.to_thread(
         _add_group_member_sync, user["user_id"], group_id, target_name
     )
-    await messaging.notify_group_updated(group_id, member_ids)
+    if added:
+        await messaging.notify_group_updated(group_id, member_ids)
     return result
 
 
 def _leave_group_sync(user_id: int, group_id: str) -> list[int]:
-    with get_conn() as conn:
+    removed_att_ids: list[str] = []
+    with get_conn(immediate=True) as conn:
         conn.execute(
             "DELETE FROM group_members WHERE group_id = ? AND user_id = ?",
             (group_id, user_id),
@@ -1010,13 +1285,27 @@ def _leave_group_sync(user_id: int, group_id: str) -> list[int]:
             ).fetchall()
         ]
         if not remain_ids:
+            removed_att_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM attachments WHERE target_group_id = ?",
+                    (group_id,),
+                ).fetchall()
+            ]
+            conn.execute("DELETE FROM attachments WHERE target_group_id = ?", (group_id,))
+            conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (group_id,))
             conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
         else:
             conn.execute(
                 "UPDATE groups SET created_by = ? WHERE id = ? AND created_by = ?",
                 (remain_ids[0], group_id, user_id),
             )
-        return remain_ids
+    for att_id in removed_att_ids:
+        try:
+            (ATTACHMENTS_DIR / f"{att_id}.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
+    return remain_ids
 
 
 @app.delete("/api/groups/{group_id}/members/me")
@@ -1031,7 +1320,8 @@ async def leave_group(group_id: str, user: dict = Depends(get_current_user)) -> 
 
 def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, int]:
     notify_map: dict[str, list[int]] = {}
-    with get_conn() as conn:
+    removed_att_ids: list[str] = []
+    with get_conn(immediate=True) as conn:
         gids = [
             r["group_id"]
             for r in conn.execute(
@@ -1056,6 +1346,15 @@ def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, 
                 ).fetchall()
             ]
             if not remain_ids:
+                removed_att_ids.extend(
+                    r["id"]
+                    for r in conn.execute(
+                        "SELECT id FROM attachments WHERE target_group_id = ?",
+                        (gid,),
+                    ).fetchall()
+                )
+                conn.execute("DELETE FROM attachments WHERE target_group_id = ?", (gid,))
+                conn.execute("DELETE FROM pending_messages WHERE group_id = ?", (gid,))
                 conn.execute("DELETE FROM groups WHERE id = ?", (gid,))
             else:
                 conn.execute(
@@ -1064,11 +1363,21 @@ def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, 
                 )
                 notify_map[gid] = remain_ids
 
+        conn.execute(
+            "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+            (user_id, user_id),
+        )
         cur = conn.execute(
             "DELETE FROM pending_messages WHERE to_user_id = ?",
             (user_id,),
         )
-        return notify_map, len(gids), cur.rowcount
+        cleared_pending = cur.rowcount
+    for att_id in removed_att_ids:
+        try:
+            (ATTACHMENTS_DIR / f"{att_id}.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
+    return notify_map, len(gids), cleared_pending
 
 
 @app.delete("/api/me/conversations")
@@ -1097,12 +1406,14 @@ _WS_MAX_AUTH_FRAME_BYTES = 4096
 async def ws_endpoint(websocket: WebSocket):
     # 严禁通过 URL 查询参数传递令牌，防止令牌落入 Nginx / CDN 访问日志
     if websocket.query_params.get("token"):
+        await websocket.accept()
         await websocket.close(code=4401)
         return
 
     peer = websocket.client.host if websocket.client else "unknown"
     client_ip = _extract_client_ip_from_headers(peer, websocket.headers)
     if security.is_ws_auth_rate_limited(client_ip):
+        await websocket.accept()
         await websocket.close(code=4429)
         return
 
@@ -1110,10 +1421,12 @@ async def ws_endpoint(websocket: WebSocket):
     auth_header = websocket.headers.get("authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[len("Bearer "):]
+    client_caps = _parse_client_caps(websocket.headers)
 
     accepted = False
     if not token:
         if not security.acquire_unauth_ws(client_ip):
+            await websocket.accept()
             await websocket.close(code=4429)
             return
         try:
@@ -1139,13 +1452,39 @@ async def ws_endpoint(websocket: WebSocket):
                 await websocket.close(code=4401)
                 return
             token = str(data.get("token") or "")
+            client_caps |= _parse_client_caps({}, data.get("client_caps"))
         finally:
             security.release_unauth_ws(client_ip)
 
     user = await asyncio.to_thread(_validate_token, token)
     if user is None:
         security.record_ws_auth_failure(client_ip)
+        if not accepted:
+            await websocket.accept()
         await websocket.close(code=4401)
+        return
+
+    eff = await asyncio.to_thread(
+        get_effective_server_features_for_user, user["user_id"]
+    )
+    if (
+        eff["force_prevent_screenshot"] or eff["force_prevent_screen_recording"]
+    ) and not messaging.REQUIRED_SCREEN_SECURITY_CAPS.issubset(client_caps):
+        if not accepted:
+            await websocket.accept()
+        try:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "code": "upgrade_required",
+                        "detail": messaging.UPGRADE_REQUIRED_DETAIL,
+                    }
+                )
+            )
+        except Exception:
+            pass
+        await websocket.close(code=messaging.WS_CLOSE_UPGRADE_REQUIRED)
         return
 
     await messaging.handle_ws(
@@ -1153,4 +1492,6 @@ async def ws_endpoint(websocket: WebSocket):
         user["user_id"],
         user["username"],
         already_accepted=accepted,
+        token_hash=user["token_hash"],
+        client_caps=client_caps,
     )

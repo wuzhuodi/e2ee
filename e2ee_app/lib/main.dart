@@ -7,6 +7,7 @@ import 'app_info.dart';
 import 'pages/login_page.dart';
 import 'screen_security.dart';
 import 'temp_cleanup.dart';
+import 'widgets/implicit_watermark.dart';
 import 'window_prefs.dart';
 
 void main() async {
@@ -45,6 +46,15 @@ class MyApp extends StatelessWidget {
         return Stack(
           children: [
             child ?? const SizedBox.shrink(),
+            ValueListenableBuilder<WatermarkIdentity?>(
+              valueListenable: ScreenSecurity.watermarkIdentityNotifier,
+              builder: (ctx, identity, _) {
+                if (identity == null) return const SizedBox.shrink();
+                return Positioned.fill(
+                  child: ImplicitWatermarkOverlay(identity: identity),
+                );
+              },
+            ),
             ValueListenableBuilder<bool>(
               valueListenable: ScreenSecurity.showRecordingPrivacyOverlay,
               builder: (ctx, blocked, _) {

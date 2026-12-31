@@ -230,8 +230,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     RemoveTrayIcon();
   }
 
-  // Allow Windows logoff/shutdown to exit cleanly.
-  if (message == WM_QUERYENDSESSION || message == WM_ENDSESSION) {
+  // Allow Windows logoff/shutdown to exit cleanly only when the session is actually ending.
+  if (message == WM_ENDSESSION && wparam == TRUE) {
     allow_exit_ = true;
     RemoveTrayIcon();
   }
@@ -262,7 +262,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
     case WM_DISPLAYCHANGE:
     case WM_DWMCOMPOSITIONCHANGED:

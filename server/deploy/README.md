@@ -7,8 +7,13 @@
 | 文件 | 用途 |
 |---|---|
 | `chat.service` | systemd 服务文件（开机自启 + 崩溃重启） |
-| `nginx-chat.conf` | Nginx 反向代理配置（HTTPS + WebSocket） |
-| `deploy.sh` | 一键部署脚本 |
+| `nginx-chat.conf` | Nginx 反向代理配置（HTTPS + WebSocket + 附件流式传输） |
+| `deploy.sh` | 一键部署/热更新脚本（服务运行中时自动重启生效） |
+| `setup_systemd.sh` | 单独安装并重启 `chat.service` 的运维脚本 |
+| `setup_nginx.sh` | 一键配置 Nginx 反向代理与 Let's Encrypt HTTPS 证书 |
+| `create_users.sh` | 安全批量创建测试/正式账号（通过 stdin 传入随机密码） |
+| `list_users.sh` | 以 `chat` 服务用户身份查看现有账号列表 |
+| `reset_users.sh` | 测试/初始化专用：按外键顺序清空旧数据、清理磁盘附件并重建账号 |
 
 ## 前置条件
 
@@ -136,10 +141,13 @@ sudo -u chat venv/bin/python manage.py reset_password bob
 sudo -u chat venv/bin/python manage.py kick_user bob
 sudo -u chat venv/bin/python manage.py delete_user bob
 
-# 2. 查看或分开设置两项功能开关
+# 2. 查看或分开设置服务器功能与强制屏幕保护开关
 sudo -u chat venv/bin/python manage.py config
 sudo -u chat venv/bin/python manage.py config --show-users on|off
 sudo -u chat venv/bin/python manage.py config --show-online on|off
+sudo -u chat venv/bin/python manage.py config --force-prevent-screenshot on|off
+sudo -u chat venv/bin/python manage.py config --force-prevent-screen-recording on|off
+sudo -u chat venv/bin/python manage.py user_security bob --force-prevent-screenshot on|off --force-prevent-screen-recording on|off
 
 # 3. 群聊、存储统计、清理与在线备份
 sudo -u chat venv/bin/python manage.py list_groups
@@ -149,11 +157,11 @@ sudo -u chat venv/bin/python manage.py cleanup
 sudo -u chat venv/bin/python manage.py backup /tmp/chat-$(date +%F).db
 ```
 
-## 每日备份（只需备份数据库文件）
+## 每日备份（WAL 模式下请使用 SQLite 在线备份 API）
 
 ```bash
-# 数据库只有账号、公钥、离线密文（无明文），单文件易备份
-sudo -u chat cp /opt/chat/data/chat.db /tmp/chat-$(date +%F).db
+# 数据库只有账号、公钥、离线密文（无明文），WAL 模式下切勿直接 cp chat.db，请使用在线一致性备份命令：
+sudo -u chat /opt/chat/venv/bin/python /opt/chat/manage.py backup /tmp/chat-$(date +%F).db
 # 建议用 cron 每天执行，或 scp 到本地
 ```
 
@@ -163,7 +171,7 @@ sudo -u chat cp /opt/chat/data/chat.db /tmp/chat-$(date +%F).db
 - [ ] 防火墙只开 22 / 80 / 443
 - [ ] 应用以 chat 用户运行（systemd 已配置）
 - [ ] HTTPS 证书有效，HTTP 自动跳转 HTTPS
-- [ ] 登录接口有限流（代码内已实现）
+- [ ] 登录接口有限流（代码内已实现）；若自定义 `TRUSTED_PROXY_CIDRS`，请确保边缘反代强制覆盖 `X-Real-IP` 为真实连接 IP，防止客户端伪造 `X-Forwarded-For`
 - [ ] 日志不记录消息内容和密码（uvicorn 默认不打印 body）
 - [ ] 服务器上无任何明文聊天记录（数据库只存密文）
 

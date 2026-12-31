@@ -99,14 +99,27 @@
       }
 
       const assets = Array.isArray(data.assets) ? data.assets : [];
-      document.querySelectorAll("[data-asset-name]").forEach((card) => {
-        const expected = card.getAttribute("data-asset-name");
+      const shaAsset = assets.find((a) => a.name === "SHA256SUMS.txt");
+      const shaLink = document.getElementById("sha256-link");
+      if (shaLink) {
+        shaLink.href = shaAsset ? shaAsset.browser_download_url : (data.html_url || RELEASE_FALLBACK);
+      }
+      document.querySelectorAll("[data-asset-name]").forEach((el) => {
+        const expected = el.getAttribute("data-asset-name");
         const match = assets.find((a) => a.name === expected);
-        const link = card.querySelector("a.dl-link");
-        const sizeEl = card.querySelector(".dl-size");
+        const link = el.matches("a.dl-link") ? el : el.querySelector("a.dl-link");
+        const sizeEl = el.matches("a.dl-link")
+          ? document.querySelector(`[data-asset-meta="${expected}"]`)
+          : el.querySelector(".dl-size");
         if (match && link) {
           link.href = match.browser_download_url;
-          if (sizeEl) sizeEl.textContent = `${expected} · ${formatSize(match.size)}`;
+          if (sizeEl) {
+            const labelPrefix =
+              sizeEl.textContent && sizeEl.textContent.includes("：")
+                ? `${sizeEl.textContent.split("：")[0]}：`
+                : "";
+            sizeEl.textContent = `${labelPrefix}${expected} · ${formatSize(match.size)}`;
+          }
         } else if (link) {
           link.href = data.html_url || RELEASE_FALLBACK;
         }

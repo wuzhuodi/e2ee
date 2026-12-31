@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
@@ -18,6 +19,7 @@ import '../image_utils.dart';
 import '../message_payload.dart';
 import '../notifications.dart';
 import '../temp_cleanup.dart';
+import '../update_checker.dart';
 import 'video_player_page.dart';
 
 class _PendingAttachment {
@@ -840,22 +842,26 @@ class _ChatPageState extends State<ChatPage> {
     final attId = m.attachmentId;
     if (attId == null || _downloadingAttachments.contains(attId)) return;
 
+    final fileName = sanitizeAttachmentFileName(
+      m.imageName,
+      fallbackExt: m.isVideo ? '.mp4' : '.bin',
+    );
+
     setState(() => _downloadingAttachments.add(attId));
     try {
-      final bytes = await widget.client.downloadAndDecryptAttachment(m);
-      if (!mounted) return;
-      final fileName = sanitizeAttachmentFileName(
-        m.imageName,
-        fallbackExt: m.isVideo ? '.mp4' : '.bin',
-      );
-
-      // 桌面端：严禁通过 cmd /c start 执行未知文件；仅安全白名单类型允许 Uri.file 预览，其余走另存为
+      // 桌面端：全程流式下载解密落盘，避免大文件占满内存；严禁直接运行未知文件，仅白名单允许预览
       if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
         if (openDirectly && isSafeDirectPreviewFileName(fileName)) {
           final tmpFile = await TempPreviewCleaner.createTempFile(
             '${Api.safeShortId(attId)}_$fileName',
           );
-          await tmpFile.writeAsBytes(bytes, flush: true);
+          try {
+            await widget.client.downloadAndDecryptAttachmentToFile(m, tmpFile);
+          } catch (_) {
+            await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+            rethrow;
+          }
+          if (!mounted) return;
           final launched = await launchUrl(Uri.file(tmpFile.path));
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
@@ -897,10 +903,13 @@ class _ChatPageState extends State<ChatPage> {
             if (ext.isNotEmpty) XTypeGroup(label: '文件', extensions: [ext]),
           ],
         );
-        if (location == null) return;
-        await File(location.path).writeAsBytes(bytes, flush: true);
-        if (!mounted) return;
+        if (location == null || !mounted) return;
         final savedPath = location.path;
+        await widget.client.downloadAndDecryptAttachmentToFile(
+          m,
+          File(savedPath),
+        );
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('已保存到: $savedPath'),
@@ -909,7 +918,7 @@ class _ChatPageState extends State<ChatPage> {
                     label: '打开所在目录',
                     onPressed: () {
                       if (Platform.isWindows) {
-                        Process.run('explorer.exe', ['/select,$savedPath']);
+                        Process.run('explorer.exe', ['/select,', savedPath]);
                       } else if (Platform.isMacOS) {
                         Process.run('open', ['-R', savedPath]);
                       }
@@ -921,13 +930,18 @@ class _ChatPageState extends State<ChatPage> {
         return;
       }
 
-      // 移动端（Android / iOS）
+      // 移动端（Android / iOS）：流式下载解密到临时文件，避免 50MB 大附件整块解密 OOM
       if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+        final tmpFile = await TempPreviewCleaner.createTempFile(
+          '${Api.safeShortId(attId)}_$fileName',
+        );
+        try {
+          await widget.client.downloadAndDecryptAttachmentToFile(m, tmpFile);
+        } catch (_) {
+          await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+          rethrow;
+        }
         if (m.isVideo) {
-          final tmpFile = await TempPreviewCleaner.createTempFile(
-            '${Api.safeShortId(attId)}_$fileName',
-          );
-          await tmpFile.writeAsBytes(bytes, flush: true);
           if (openDirectly) {
             if (!mounted) {
               await TempPreviewCleaner.deleteFileQuietly(tmpFile);
@@ -941,6 +955,7 @@ class _ChatPageState extends State<ChatPage> {
                   file: tmpFile,
                   title: fileName,
                   deleteFileOnDispose: true,
+                  client: widget.client,
                   onSave: (feedbackCtx) => _saveVideoFileToGallery(
                     tmpFile.path,
                     feedbackContext: feedbackCtx,
@@ -959,18 +974,46 @@ class _ChatPageState extends State<ChatPage> {
           return;
         }
 
-        // 移动端通用文件：调起系统原生保存对话框（Android SAF / iOS 文件 App），由用户自由选择保存位置
-        final savedUri = await FilePicker.saveFile(
-          dialogTitle: '选择文件保存位置',
-          fileName: fileName,
-          bytes: bytes,
-          mimeType: m.imageMime ?? 'application/octet-stream',
-        );
-        if (!mounted) return;
-        if (savedUri == null) return; // 用户取消保存
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已保存文件: $fileName')),
-        );
+        // 移动端通用文件：通过原生流式文件导出通道（Android SAF / iOS UIDocumentPicker）直接按路径保存，
+        // 避免将最高 50 MB 附件全量读入 Dart 堆内存触发 OOM；仅在无原生实现且文件 <= 16 MiB 时回退 FilePicker.saveFile。
+        try {
+          if (!mounted) return;
+          final mime = m.imageMime ?? 'application/octet-stream';
+          bool saved = false;
+          try {
+            const exportChannel =
+                MethodChannel('io.github.wuzhuodi.e2ee/file_export');
+            final ok = await exportChannel.invokeMethod<bool>(
+              'saveFileFromPath',
+              {
+                'sourcePath': tmpFile.path,
+                'fileName': fileName,
+                'mimeType': mime,
+              },
+            );
+            saved = ok == true;
+          } on MissingPluginException {
+            final len = await tmpFile.length();
+            if (len > 16 * 1024 * 1024) {
+              throw Exception('当前设备不支持大文件流式导出，请升级应用版本');
+            }
+            final bytes = await tmpFile.readAsBytes();
+            final savedUri = await FilePicker.saveFile(
+              dialogTitle: '选择文件保存位置',
+              fileName: fileName,
+              bytes: bytes,
+              mimeType: mime,
+            );
+            saved = savedUri != null;
+          }
+          if (!mounted) return;
+          if (!saved) return; // 用户取消保存
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已保存文件: $fileName')),
+          );
+        } finally {
+          await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+        }
       }
     } catch (e) {
       debugPrint('下载/解密附件失败: $e');
@@ -1277,7 +1320,54 @@ class _ChatPageState extends State<ChatPage> {
           ),
           body: Column(
             children: [
-              if (!connected)
+              if (widget.client.upgradeRequired)
+                Material(
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.system_update,
+                          size: 16,
+                          color: Theme.of(context).colorScheme.onErrorContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.client.error ??
+                                '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onErrorContainer,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        TextButton(
+                          onPressed: () =>
+                              UpdateChecker.promptUpgradeCheck(context),
+                          style: TextButton.styleFrom(
+                            foregroundColor:
+                                Theme.of(context).colorScheme.onErrorContainer,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 28),
+                          ),
+                          child: const Text(
+                            '检查更新',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (!connected)
                 Material(
                   color: Theme.of(context).colorScheme.errorContainer,
                   child: InkWell(

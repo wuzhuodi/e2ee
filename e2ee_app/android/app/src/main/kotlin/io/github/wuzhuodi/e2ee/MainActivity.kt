@@ -1,6 +1,8 @@
 package io.github.wuzhuodi.e2ee
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
@@ -8,13 +10,19 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.view.WindowManager
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileInputStream
 import java.security.KeyStore
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Consumer
 import javax.crypto.Cipher
@@ -26,6 +34,8 @@ class MainActivity : FlutterFragmentActivity() {
     companion object {
         private const val BIO_CHANNEL = "com.example.e2ee_app/biometric_key"
         private const val SCREEN_SECURITY_CHANNEL = "io.github.wuzhuodi.e2ee/screen_security"
+        private const val FILE_EXPORT_CHANNEL = "io.github.wuzhuodi.e2ee/file_export"
+        private const val STATE_PENDING_EXPORT_SOURCE_PATH = "e2ee_pending_export_source_path"
         private const val FLUTTER_PREFS_NAME = "FlutterSharedPreferences"
         private const val KEY_PREVENT_SCREENSHOT = "flutter.prevent_screenshot"
         private const val KEY_PREVENT_RECORDING = "flutter.prevent_screen_recording"
@@ -37,8 +47,16 @@ class MainActivity : FlutterFragmentActivity() {
     private var preventScreenshot: Boolean = true
     @Volatile
     private var preventScreenRecording: Boolean = true
+    @Volatile
+    private var isScreenRecordingActive: Boolean = false
     private var screenSecurityChannel: MethodChannel? = null
     private var recordingCallback: Consumer<Int>? = null
+    private val exportExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var isFlutterEngineAttached: Boolean = false
+    private var pendingExportResult: MethodChannel.Result? = null
+    private var pendingExportSourcePath: String? = null
+    private lateinit var saveFileLauncher: ActivityResultLauncher<Intent>
 
     private fun shouldBlockCapture(): Boolean = preventScreenshot || preventScreenRecording
 
@@ -60,9 +78,36 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingExportSourcePath = savedInstanceState?.getString(STATE_PENDING_EXPORT_SOURCE_PATH)
+        saveFileLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { activityResult ->
+            handleSaveFileActivityResult(activityResult.resultCode, activityResult.data)
+        }
         // 冷启动第一时间读取持久化偏好并应用防截屏/防录屏，避免首帧闪漏
         loadSavedScreenSecurityPrefs()
         applyFlagSecure()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val pendingPath = pendingExportSourcePath
+        if (!pendingPath.isNullOrEmpty()) {
+            outState.putString(STATE_PENDING_EXPORT_SOURCE_PATH, pendingPath)
+        }
+    }
+
+    override fun onDestroy() {
+        val pending = pendingExportResult
+        pendingExportResult = null
+        if (pending != null) {
+            try {
+                pending.error("CANCELED", "导出界面已关闭，请重试", null)
+            } catch (_: Throwable) {
+            }
+        }
+        exportExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onStart() {
@@ -94,6 +139,7 @@ class MainActivity : FlutterFragmentActivity() {
         try {
             val cb = Consumer<Int> { state ->
                 val isVisible = state == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+                isScreenRecordingActive = isVisible
                 runOnUiThread {
                     screenSecurityChannel?.invokeMethod("onScreenRecordingChanged", isVisible)
                 }
@@ -101,6 +147,7 @@ class MainActivity : FlutterFragmentActivity() {
             val initialState = windowManager.addScreenRecordingCallback(mainExecutor, cb)
             recordingCallback = cb
             val isVisible = initialState == WindowManager.SCREEN_RECORDING_STATE_VISIBLE
+            isScreenRecordingActive = isVisible
             screenSecurityChannel?.invokeMethod("onScreenRecordingChanged", isVisible)
         } catch (_: Throwable) {
         }
@@ -118,6 +165,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        isFlutterEngineAttached = true
         val screenChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             SCREEN_SECURITY_CHANNEL
@@ -131,9 +179,45 @@ class MainActivity : FlutterFragmentActivity() {
                     applyFlagSecure()
                     result.success(true)
                 }
+                "getScreenRecordingState" -> {
+                    result.success(isScreenRecordingActive)
+                }
                 else -> result.notImplemented()
             }
         }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FILE_EXPORT_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "saveFileFromPath") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val sourcePath = call.argument<String>("sourcePath")
+                val fileName = sanitizeExportFileName(call.argument<String>("fileName"))
+                val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                val allowedFile = resolveAllowedExportFile(sourcePath)
+                if (allowedFile == null) {
+                    result.error("INVALID_ARGS", "待导出的源文件不存在或不在允许的临时目录中", null)
+                    return@setMethodCallHandler
+                }
+                if (pendingExportResult != null) {
+                    result.error("BUSY", "当前已有正在进行的文件导出操作", null)
+                    return@setMethodCallHandler
+                }
+                pendingExportResult = result
+                pendingExportSourcePath = allowedFile.path
+                try {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = mimeType
+                        putExtra(Intent.EXTRA_TITLE, fileName)
+                    }
+                    saveFileLauncher.launch(intent)
+                } catch (e: Exception) {
+                    pendingExportResult = null
+                    pendingExportSourcePath = null
+                    result.error("LAUNCH_ERROR", "无法打开系统文件保存选择器", e.message)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BIO_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -239,6 +323,7 @@ class MainActivity : FlutterFragmentActivity() {
                 init(Cipher.ENCRYPT_MODE, key)
             }
         } catch (e: Exception) {
+            plaintext.fill(0)
             deleteKeystoreAlias(alias)
             result.error("KEY_ERROR", "启用生物验证失败，请稍后重试", e.message)
             return
@@ -281,11 +366,19 @@ class MainActivity : FlutterFragmentActivity() {
                     if (!replied.compareAndSet(false, true)) return
                     plaintext.fill(0)
                     deleteKeystoreAlias(alias)
-                    result.error("AUTH_FAILED", errString.toString(), null)
+                    result.error(mapBiometricErrorCode(errorCode), errString.toString(), null)
                 }
             }
         )
-        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (e: Exception) {
+            plaintext.fill(0)
+            deleteKeystoreAlias(alias)
+            if (replied.compareAndSet(false, true)) {
+                result.error("KEY_ERROR", "启动生物识别验证失败，请稍后重试", e.message)
+            }
+        }
     }
 
     private fun unwrapWithBiometric(
@@ -325,7 +418,7 @@ class MainActivity : FlutterFragmentActivity() {
             result.error("KEY_INVALIDATED", "检测到设备生物特征变更，硬件密钥已自动失效", null)
             return
         } catch (e: Exception) {
-            result.error("KEY_INVALIDATED", "生物验证密钥已失效，请使用本地主密码解锁", e.message)
+            result.error("CRYPTO_ERROR", "初始化生物验证密钥失败，请重试或改用主密码", null)
             return
         }
 
@@ -357,10 +450,175 @@ class MainActivity : FlutterFragmentActivity() {
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                     if (!replied.compareAndSet(false, true)) return
-                    result.error("AUTH_FAILED", errString.toString(), null)
+                    result.error(mapBiometricErrorCode(errorCode), errString.toString(), null)
                 }
             }
         )
-        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        try {
+            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+        } catch (e: Exception) {
+            if (replied.compareAndSet(false, true)) {
+                result.error("AUTH_FAILED", "启动生物识别验证失败，请稍后重试", e.message)
+            }
+        }
+    }
+
+    private fun mapBiometricErrorCode(errorCode: Int): String {
+        return when (errorCode) {
+            BiometricPrompt.ERROR_USER_CANCELED,
+            BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+            BiometricPrompt.ERROR_CANCELED -> "AUTH_CANCELED"
+            BiometricPrompt.ERROR_LOCKOUT,
+            BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> "AUTH_LOCKOUT"
+            else -> "AUTH_FAILED"
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        val pending = pendingExportResult
+        pendingExportResult = null
+        if (pending != null) {
+            try {
+                pending.error("CANCELED", "导出界面已关闭，请重试", null)
+            } catch (_: Throwable) {
+            }
+        }
+        isFlutterEngineAttached = false
+        screenSecurityChannel = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun sanitizeExportFileName(rawName: String?): String {
+        val trimmed = rawName?.trim().orEmpty()
+        val base = trimmed.substringAfterLast('/').substringAfterLast('\\')
+        var cleaned = base
+            .replace('/', '_')
+            .replace('\\', '_')
+            .replace('\u0000', '_')
+            .trim()
+        while (cleaned.startsWith('.')) {
+            cleaned = cleaned.substring(1)
+        }
+        if (cleaned.isEmpty()) {
+            return "attachment.bin"
+        }
+        if (cleaned.length > 120) {
+            val dotIdx = cleaned.lastIndexOf('.')
+            val ext = if (dotIdx > 0 && dotIdx < cleaned.length - 1) cleaned.substring(dotIdx + 1) else ""
+            if (ext.isNotEmpty() && ext.length <= 16) {
+                val stem = cleaned.substring(0, dotIdx)
+                val maxStem = (120 - ext.length - 1).coerceAtLeast(1)
+                cleaned = stem.take(maxStem) + "." + ext
+            } else {
+                cleaned = cleaned.take(120)
+            }
+        }
+        return cleaned
+    }
+
+    private fun resolveAllowedExportFile(rawPath: String?): File? {
+        if (rawPath.isNullOrBlank()) return null
+        return try {
+            val allowedDir = File(cacheDir, "e2ee_preview").canonicalFile
+            val candidate = File(rawPath).canonicalFile
+            val allowedPrefix = allowedDir.path + File.separator
+            if (candidate.isFile && candidate.path.startsWith(allowedPrefix)) {
+                candidate
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun safeReplySuccess(res: MethodChannel.Result?, value: Any?) {
+        if (res == null) return
+        runOnUiThread {
+            if (isDestroyed || isFinishing || !isFlutterEngineAttached) return@runOnUiThread
+            try {
+                res.success(value)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun safeReplyError(
+        res: MethodChannel.Result?,
+        code: String,
+        message: String,
+        details: Any? = null
+    ) {
+        if (res == null) return
+        runOnUiThread {
+            if (isDestroyed || isFinishing || !isFlutterEngineAttached) return@runOnUiThread
+            try {
+                res.error(code, message, details)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun handleSaveFileActivityResult(resultCode: Int, data: Intent?) {
+        val res = pendingExportResult
+        val srcPath = pendingExportSourcePath
+        pendingExportResult = null
+        pendingExportSourcePath = null
+        val destUri = data?.data
+        if (resultCode != Activity.RESULT_OK || destUri == null) {
+            if (res == null) {
+                resolveAllowedExportFile(srcPath)?.delete()
+            } else {
+                safeReplySuccess(res, false)
+            }
+            return
+        }
+        val srcFile = resolveAllowedExportFile(srcPath)
+        if (srcFile == null) {
+            safeReplyError(res, "INVALID_ARGS", "待导出的临时文件不可用或路径非法")
+            return
+        }
+        val resolver = applicationContext.contentResolver
+        try {
+            // 使用受管单线程执行器以 64 KiB 缓冲区流式拷贝，杜绝 50 MB 附件 OOM 与 Activity 强引用泄漏
+            exportExecutor.execute {
+                try {
+                    val outStream = resolver.openOutputStream(destUri)
+                        ?: throw IllegalStateException("无法打开目标文件输出流")
+                    FileInputStream(srcFile).use { input ->
+                        outStream.use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                if (Thread.currentThread().isInterrupted) {
+                                    throw InterruptedException("文件导出已中断")
+                                }
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    }
+                    safeReplySuccess(res, true)
+                } catch (e: Exception) {
+                    safeReplyError(res, "IO_ERROR", "保存文件失败", e.message)
+                } finally {
+                    if (res == null) {
+                        try {
+                            srcFile.delete()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            if (res == null) {
+                try {
+                    srcFile.delete()
+                } catch (_: Throwable) {
+                }
+            }
+            safeReplyError(res, "IO_ERROR", "无法启动文件导出任务", e.message)
+        }
     }
 }

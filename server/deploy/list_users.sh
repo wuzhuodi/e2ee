@@ -1,8 +1,6 @@
-#!/bin/bash
-# 查看现有用户
+#!/usr/bin/env bash
+# 查看现有用户（以 chat 服务用户调用 manage.py，避免 root 直接打开或创建 chat.db 污染权限）
+set -euo pipefail
+
 cd /opt/chat
-venv/bin/python - <<'PYEOF'
-import sqlite3
-c = sqlite3.connect('data/chat.db')
-print("现有用户：", c.execute('SELECT id, username, created_at FROM users').fetchall())
-PYEOF
+sudo -u chat venv/bin/python manage.py list_users

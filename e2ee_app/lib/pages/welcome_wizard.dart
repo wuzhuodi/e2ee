@@ -271,7 +271,12 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           }
           _createdVaultPwd = masterPwd;
         } else if (_createdVaultPwd != null && _createdVaultPwd != masterPwd) {
-          await vm.changePassword(sid, _createdVaultPwd!, masterPwd);
+          await vm.changePassword(
+            sid,
+            _createdVaultPwd!,
+            masterPwd,
+            serverBase: widget.serverBase,
+          );
           _createdVaultPwd = masterPwd;
         }
         session = _createdSession!;
@@ -289,11 +294,20 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         if (widget.needsVaultCreation ||
             !widget.hasExistingPin ||
             pin.isNotEmpty) {
-          await vm.enablePinUnlock(sid, masterPwd!, pin);
+          await vm.enablePinUnlock(
+            sid,
+            masterPwd!,
+            pin,
+            serverBase: widget.serverBase,
+          );
         }
       } else if (_unlockMethod == UnlockMethod.biometric) {
         if (widget.needsVaultCreation || !widget.hasExistingBiometric) {
-          await vm.enableBiometricUnlock(sid, masterPwd!);
+          await vm.enableBiometricUnlock(
+            sid,
+            masterPwd!,
+            serverBase: widget.serverBase,
+          );
         }
       }
 
@@ -313,14 +327,14 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         await WindowCloseBehavior.setCloseToTray(_closeToTray);
       }
 
-      // 5. 标记该账号在本客户端已完成欢迎引导并进入主页
-      await vm.markOnboardingCompleted(sid);
+      // 5. 先移交解锁会话并完成主页面跳转，成功后再落盘欢迎引导完成标记
       _handedOffSession = true;
       if (!mounted) {
         session.lock();
         return;
       }
       await widget.onCompleted(session);
+      await vm.markOnboardingCompleted(sid);
     } catch (e) {
       debugPrint('完成欢迎向导设置失败: $e');
       if (!mounted) return;

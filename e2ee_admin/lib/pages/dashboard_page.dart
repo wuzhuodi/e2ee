@@ -160,8 +160,10 @@ class _DashboardPageState extends State<DashboardPage> {
         },
       ),
     );
-    userCtrl.dispose();
-    pwdCtrl.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      userCtrl.dispose();
+      pwdCtrl.dispose();
+    });
 
     if (createdInfo == null || !mounted) return;
     await showDialog<void>(
@@ -320,11 +322,23 @@ class _DashboardPageState extends State<DashboardPage> {
         },
       ),
     );
-    pwdCtrl.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      pwdCtrl.dispose();
+    });
 
     if (updatedPwd == null || !mounted) return;
-    await Clipboard.setData(ClipboardData(text: updatedPwd));
-    _snack('已重置 ${user.username} 的密码，并将新密码复制到剪贴板');
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已重置 ${user.username} 的密码'),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: '复制新密码',
+          onPressed: () {
+            Clipboard.setData(ClipboardData(text: updatedPwd));
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _confirmKickUser(AdminUserItem user) async {
@@ -419,11 +433,132 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
-  Future<void> _toggleFeature({bool? showUsers, bool? showOnline}) async {
+  Future<void> _showUserScreenSecurityDialog(
+    AdminUserItem user,
+    ServerFeaturesState globalFeatures,
+  ) async {
+    var forceSs = user.forcePreventScreenshot;
+    var forceSr = user.forcePreventScreenRecording;
+    var submitting = false;
+    String? inlineError;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          Future<void> submit() async {
+            if (submitting) return;
+            setDialogState(() {
+              submitting = true;
+              inlineError = null;
+            });
+            try {
+              await widget.controller.updateUserScreenSecurity(
+                user.username,
+                forcePreventScreenshot: forceSs,
+                forcePreventScreenRecording: forceSr,
+              );
+              if (ctx.mounted) Navigator.pop(ctx, true);
+            } catch (e) {
+              if (ctx.mounted) {
+                setDialogState(() {
+                  submitting = false;
+                  inlineError = friendlyAdminError(e, fallback: '更新用户屏幕保护策略失败');
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            title: Text('单用户屏幕保护：${user.username}'),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 420, maxWidth: 460),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '仅对该账号生效，与服务器全局强制开关按逻辑或叠加（任一开启即生效）；保存后约 2 秒内自动推送至该用户在线客户端。',
+                    style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 12),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: forceSs,
+                    onChanged: submitting
+                        ? null
+                        : (v) => setDialogState(() => forceSs = v),
+                    title: const Text('单独强制禁止截屏'),
+                    subtitle: Text(
+                      globalFeatures.forcePreventScreenshot
+                          ? '当前服务器已全局强制禁止截屏（此项关闭后仍受全局策略约束）'
+                          : '开启后该用户无法在客户端设置中自行关闭禁止截屏',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: forceSr,
+                    onChanged: submitting
+                        ? null
+                        : (v) => setDialogState(() => forceSr = v),
+                    title: const Text('单独强制禁止录屏'),
+                    subtitle: Text(
+                      globalFeatures.forcePreventScreenRecording
+                          ? '当前服务器已全局强制禁止录屏（此项关闭后仍受全局策略约束）'
+                          : '开启后该用户无法在客户端设置中自行关闭禁止录屏',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (inlineError != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      inlineError!,
+                      style: TextStyle(color: cs.error, fontSize: 13),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: submitting ? null : () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: submitting ? null : submit,
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('保存并推送'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (saved == true && mounted) {
+      _snack('已更新 ${user.username} 的单独屏幕保护策略，在线客户端将在约 2 秒内同步生效');
+    }
+  }
+
+  Future<void> _toggleFeature({
+    bool? showUsers,
+    bool? showOnline,
+    bool? forcePreventScreenshot,
+    bool? forcePreventScreenRecording,
+  }) async {
     try {
       await widget.controller.updateServerFeatures(
         showUsers: showUsers,
         showOnline: showOnline,
+        forcePreventScreenshot: forcePreventScreenshot,
+        forcePreventScreenRecording: forcePreventScreenRecording,
       );
       _snack('服务器功能开关已更新，在线客户端将在约 2 秒内自动同步生效');
     } catch (e) {
@@ -533,10 +668,13 @@ class _DashboardPageState extends State<DashboardPage> {
         clearAllPending: clearAllPending,
         clearAllAttachments: clearAllAttachments,
       );
+      final removedOrphans =
+          summary['removed_orphan_files'] ?? summary['removed_orphans'] ?? 0;
       _snack(
         '清理完成：过期会话 ${summary['removed_sessions'] ?? 0} 条，'
         '离线密文 ${summary['removed_pending'] ?? 0} 条，'
-        '加密附件 ${summary['removed_attachments'] ?? 0} 个',
+        '加密附件 ${summary['removed_attachments'] ?? 0} 个，'
+        '残留附件文件 $removedOrphans 个',
       );
     } catch (e) {
       _snack(friendlyAdminError(e, fallback: '清理失败'));
@@ -708,7 +846,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    '提示：检测到远程服务器上的 /opt/chat 仍为旧版服务端代码，账号增删改密仍可正常写入数据库，但实时在线状态与免重启开关推送需将最新 server/ 目录更新至服务器后生效。',
+                    '提示：检测到远程服务器上的 ${widget.controller.activeProfile?.appDir ?? '/opt/chat'} 仍为旧版服务端代码，账号增删改密仍可正常写入数据库，但实时在线状态与免重启开关推送需将最新 server/ 目录更新至服务器后生效。',
                     style: TextStyle(
                       fontSize: 12,
                       color: cs.onTertiaryContainer,
@@ -799,7 +937,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   children: [
                     for (var i = 0; i < filtered.length; i++) ...[
                       if (i > 0) const Divider(height: 1),
-                      _buildUserRow(context, filtered[i], busy),
+                      _buildUserRow(context, filtered[i], snap.features, busy),
                     ],
                   ],
                 ),
@@ -808,7 +946,12 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _buildUserRow(BuildContext context, AdminUserItem u, bool busy) {
+  Widget _buildUserRow(
+    BuildContext context,
+    AdminUserItem u,
+    ServerFeaturesState globalFeatures,
+    bool busy,
+  ) {
     final cs = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
@@ -819,7 +962,9 @@ class _DashboardPageState extends State<DashboardPage> {
             children: [
               CircleAvatar(
                 child: Text(
-                  u.username.characters.first.toUpperCase(),
+                  u.username.isEmpty
+                      ? '?'
+                      : u.username.characters.first.toUpperCase(),
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
               ),
@@ -909,12 +1054,54 @@ class _DashboardPageState extends State<DashboardPage> {
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
+                if (u.forcePreventScreenshot)
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: cs.errorContainer.withValues(alpha: 0.7),
+                    avatar: Icon(
+                      Icons.screenshot_monitor_outlined,
+                      size: 14,
+                      color: cs.onErrorContainer,
+                    ),
+                    label: Text(
+                      '强制禁截屏',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cs.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                if (u.forcePreventScreenRecording)
+                  Chip(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: cs.errorContainer.withValues(alpha: 0.7),
+                    avatar: Icon(
+                      Icons.videocam_off_outlined,
+                      size: 14,
+                      color: cs.onErrorContainer,
+                    ),
+                    label: Text(
+                      '强制禁录屏',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cs.onErrorContainer,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
+              OutlinedButton.icon(
+                onPressed: busy
+                    ? null
+                    : () => _showUserScreenSecurityDialog(u, globalFeatures),
+                icon: const Icon(Icons.security_outlined, size: 17),
+                label: const Text('屏幕保护'),
+              ),
+              const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: busy ? null : () => _showResetPasswordDialog(u),
                 icon: const Icon(Icons.lock_reset, size: 17),
@@ -945,6 +1132,8 @@ class _DashboardPageState extends State<DashboardPage> {
     final busy = widget.controller.isBusy;
     final showUsers = snap.features.showUsers;
     final showOnline = snap.features.showOnline;
+    final forceSs = snap.features.forcePreventScreenshot;
+    final forceSr = snap.features.forcePreventScreenRecording;
 
     final matrixSummary = switch ((showUsers, showOnline)) {
       (true, true) =>
@@ -1058,6 +1247,102 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
             value: showOnline,
             onChanged: busy ? null : (v) => _toggleFeature(showOnline: v),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Card(
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(
+              color: forceSs ? cs.error.withValues(alpha: 0.5) : cs.outlineVariant,
+            ),
+          ),
+          child: SwitchListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 20,
+              vertical: 10,
+            ),
+            secondary: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.errorContainer.withValues(alpha: 0.7),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(Icons.screenshot_monitor_outlined, color: cs.onErrorContainer),
+            ),
+            title: Row(
+              children: [
+                const Text(
+                  '强制禁止截屏 (force_prevent_screenshot)',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(width: 10),
+                Chip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text(forceSs ? '已强制开启' : '未强制'),
+                ),
+              ],
+            ),
+            subtitle: const Padding(
+              padding: EdgeInsets.only(top: 6),
+              child: Text(
+                '开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止截屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n'
+                '关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许截屏。',
+              ),
+            ),
+            value: forceSs,
+            onChanged: busy
+                ? null
+                : (v) => _toggleFeature(forcePreventScreenshot: v),
+          ),
+        ),
+        const SizedBox(height: 14),
+        Card(
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(
+              color: forceSr ? cs.error.withValues(alpha: 0.5) : cs.outlineVariant,
+            ),
+          ),
+          child: SwitchListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 20,
+              vertical: 10,
+            ),
+            secondary: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.errorContainer.withValues(alpha: 0.7),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(Icons.videocam_off_outlined, color: cs.onErrorContainer),
+            ),
+            title: Row(
+              children: [
+                const Text(
+                  '强制禁止录屏 (force_prevent_screen_recording)',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(width: 10),
+                Chip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text(forceSr ? '已强制开启' : '未强制'),
+                ),
+              ],
+            ),
+            subtitle: const Padding(
+              padding: EdgeInsets.only(top: 6),
+              child: Text(
+                '开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止录屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n'
+                '关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许录屏。',
+              ),
+            ),
+            value: forceSr,
+            onChanged: busy
+                ? null
+                : (v) => _toggleFeature(forcePreventScreenRecording: v),
           ),
         ),
         const SizedBox(height: 18),
@@ -1357,7 +1642,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '聊天后端服务 ($serviceName.service)：${ov.chatServiceStatus}',
+                                  '聊天后端服务 (${serviceName.endsWith('.service') ? serviceName : '$serviceName.service'})：${ov.chatServiceStatus}',
                                   style: const TextStyle(
                                     fontWeight: FontWeight.w600,
                                   ),
@@ -1501,16 +1786,29 @@ class _DashboardPageState extends State<DashboardPage> {
               selected: {_logLines},
               onSelectionChanged: widget.controller.isLoadingLogs
                   ? null
-                  : (s) {
+                  : (s) async {
                       setState(() => _logLines = s.first);
-                      widget.controller.fetchServiceLogs(lines: s.first);
+                      try {
+                        await widget.controller.fetchServiceLogs(lines: s.first);
+                      } catch (e) {
+                        if (!mounted) return;
+                        _snack(friendlyAdminError(e));
+                      }
                     },
             ),
             const SizedBox(width: 10),
             OutlinedButton.icon(
               onPressed: widget.controller.isLoadingLogs
                   ? null
-                  : () => widget.controller.fetchServiceLogs(lines: _logLines),
+                  : () async {
+                      try {
+                        await widget.controller
+                            .fetchServiceLogs(lines: _logLines);
+                      } catch (e) {
+                        if (!mounted) return;
+                        _snack(friendlyAdminError(e));
+                      }
+                    },
               icon: const Icon(Icons.refresh, size: 18),
               label: const Text('刷新日志'),
             ),

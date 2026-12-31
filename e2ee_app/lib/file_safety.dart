@@ -47,6 +47,31 @@ const Set<String> kDangerousExecutableExtensions = {
   '.pyw',
   '.rb',
   '.pl',
+  '.svg',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.apk',
+  '.dmg',
+  '.pkg',
+  '.appx',
+  '.msix',
+  '.appimage',
+  '.docm',
+  '.xlsm',
+  '.pptm',
+  '.rtf',
+  '.chm',
+  '.mht',
+  '.mhtml',
+  '.xml',
+  '.xsl',
+  '.xslt',
+  '.desktop',
+  '.webloc',
+  '.plist',
+  '.dylib',
+  '.so',
 };
 
 /// 允许通过系统默认阅读器/播放器安全预览的静态媒体与文档白名单。
@@ -145,7 +170,7 @@ String sanitizeAttachmentFileName(
     ext = normalizedFallback;
   } else {
     ext = ext.replaceAll(RegExp(r'[^.A-Za-z0-9_-]'), '');
-    if (ext.isEmpty || ext == '.') {
+    if (ext.isEmpty || ext == '.' || ext.length > 16) {
       ext = normalizedFallback;
     }
   }
@@ -164,12 +189,15 @@ bool isDangerousExecutableFileName(String fileName) {
   if (kDangerousExecutableExtensions.contains(ext)) {
     return true;
   }
-  // 检查双扩展名（例如 invoice.pdf.lnk / setup.exe.cmd）
+  // 检查多扩展名伪装（例如 invoice.exe.txt、invoice.pdf.lnk、report.docm.zip）
   final parts = cleaned.toLowerCase().split('.');
   if (parts.length >= 3) {
-    final lastExt = '.${parts.last}';
-    if (kDangerousExecutableExtensions.contains(lastExt)) {
-      return true;
+    for (var i = 1; i < parts.length; i++) {
+      final seg = parts[i].trim();
+      if (seg.isEmpty) continue;
+      if (kDangerousExecutableExtensions.contains('.$seg')) {
+        return true;
+      }
     }
   }
   return false;

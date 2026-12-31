@@ -41,6 +41,7 @@ String friendlyErrorMessage(
       404 => '未找到目标账号、群聊或文件',
       409 => '操作冲突，请刷新后重试',
       413 => '文件过大，超出服务器允许的上限',
+      426 => '当前服务器已开启强制屏幕保护，请升级 E2EE App 至最新版本后再使用',
       429 => '操作过于频繁，请稍后再试',
       >= 500 => '服务器暂时不可用，请稍后再试',
       _ => fallback,
@@ -121,6 +122,10 @@ String friendlyErrorMessage(
         return '未获得相机权限，请在系统设置中允许访问相机';
       case 'photo_access_denied':
         return '未获得相册权限，请在系统设置中允许访问相册';
+      case 'AUTH_CANCELED':
+        return '已取消生物识别验证';
+      case 'AUTH_LOCKOUT':
+        return '生物识别失败次数过多已暂时锁定，请稍后再试或使用本地主密码';
       case 'AUTH_FAILED':
         return '生物验证未通过或已取消';
       case 'KEY_INVALIDATED':
