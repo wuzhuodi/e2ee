@@ -1,0 +1,102 @@
+name: Build Web
+
+on:
+  push:
+    branches: [dev]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+']
+    paths:
+      - 'e2ee_web/**'
+      - '.github/workflows/web.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify preview tag is based on dev
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/dev; then
+            echo '::error::Web preview tags must point to a commit in dev history.'
+            exit 1
+          fi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+          cache: true
+
+      - name: Analyze, test and build Web
+        working-directory: e2ee_web
+        env:
+          WEB_REF_TYPE: ${{ github.ref_type }}
+          WEB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test --no-pub
+
+          build_args=(--release --no-pub --no-web-resources-cdn --no-wasm-dry-run)
+          if [[ "$WEB_REF_TYPE" == "tag" ]]; then
+            build_args+=("--dart-define=APP_VERSION=${WEB_REF_NAME#v}")
+          fi
+          flutter build web "${build_args[@]}"
+
+      - name: Package the Web build
+        working-directory: e2ee_web/build/web
+        run: |
+          test -s index.html
+          test -s main.dart.js
+          test -s pkg/libsignal_frb_bg.wasm
+          mkdir -p "$RUNNER_TEMP/e2ee-web"
+          zip -qr "$RUNNER_TEMP/e2ee-web/e2ee_web.zip" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2ee-web
+          path: ${{ runner.temp }}/e2ee-web/e2ee_web.zip
+          if-no-files-found: error
+
+  upload-web:
+    if: github.ref_type == 'tag'
+    needs: build-web
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: e2ee-web
+
+      - name: Attach ZIP to the existing prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEB_REPOSITORY: ${{ github.repository }}
+          WEB_TAG: ${{ github.ref_name }}
+        run: |
+          # The native release workflow or a maintainer creates the Release.
+          for attempt in {1..30}; do
+            if prerelease=$(gh release view "$WEB_TAG" --repo "$WEB_REPOSITORY" --json isPrerelease --jq .isPrerelease); then
+              if [[ "$prerelease" != true ]]; then
+                echo '::error::The matching release is not marked as a prerelease.'
+                exit 1
+              fi
+              gh release upload "$WEB_TAG" e2ee_web.zip --repo "$WEB_REPOSITORY" --clobber
+              exit 0
+            fi
+            if [[ "$attempt" -lt 30 ]]; then
+              sleep 60
+            fi
+          done
+          echo '::error::The matching prerelease was not created. The ZIP is available in the workflow artifacts.'
+          exit 1
