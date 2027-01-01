@@ -27,10 +27,15 @@ on:
           - macos-15-intel
           - macos-15
   push:
+    branches:
+      - dev
     tags:
       - 'v*'
+    paths:
+      - 'e2ee_web/**'
+      - '.github/workflows/release.yml'
 
-# 顶层严格遵循最小权限原则：所有测试/构建 Job 仅读权限，仅 publish-release 授予 contents: write
+# 测试与构建任务使用只读权限，上传 Release 的任务使用写权限。
 permissions:
   contents: read
 
@@ -40,6 +45,7 @@ concurrency:
 
 jobs:
   test-gate:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -62,7 +68,7 @@ jobs:
           cd ../e2ee_admin && flutter pub get && flutter analyze && flutter test
 
   android:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'android'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -135,7 +141,7 @@ jobs:
           retention-days: 14
 
   windows:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows'))
     runs-on: windows-latest
     defaults:
       run:
@@ -211,7 +217,7 @@ jobs:
           retention-days: 14
 
   ios:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'ios'))
     runs-on: ${{ inputs.ios_runner || 'macos-15-intel' }}
     env:
       COCOAPODS_DISABLE_STATS: 'true'
@@ -300,9 +306,48 @@ jobs:
 
   web:
     if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.release_tag != ''
-    uses: ./.github/workflows/web.yml
-    with:
-      release_tag: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+          cache: true
+
+      - name: Analyze, test and build Web
+        working-directory: e2ee_web
+        env:
+          WEB_RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test --no-pub
+
+          build_args=(--release --no-pub --no-web-resources-cdn --no-wasm-dry-run)
+          if [[ "$WEB_RELEASE_TAG" == v* ]]; then
+            build_args+=("--dart-define=APP_VERSION=${WEB_RELEASE_TAG#v}")
+          fi
+          flutter build web "${build_args[@]}"
+
+      - name: Package the Web build
+        working-directory: e2ee_web/build/web
+        run: |
+          test -s index.html
+          test -s main.dart.js
+          test -s pkg/libsignal_frb_bg.wasm
+          mkdir -p "$RUNNER_TEMP/e2ee-web"
+          zip -qr "$RUNNER_TEMP/e2ee-web/e2ee_web.zip" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2ee-web
+          path: ${{ runner.temp }}/e2ee-web/e2ee_web.zip
+          if-no-files-found: error
 
   # 仅在 test-gate 通过后统一发布 Release 与 SHA256SUMS.txt，兼顾并行提速与质量门禁
   publish-release:
