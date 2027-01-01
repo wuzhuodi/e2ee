@@ -461,9 +461,9 @@ void main() {
       );
     });
 
-    test('Round 5 M-3: default kAppVersion matches pubspec 1.4.0 without RC drift', () {
-      expect(kAppVersion, '1.4.0');
-      expect(UpdateChecker.compareVersions('v1.4.0', kAppVersion), 0);
+    test('Round 5 M-3: default kAppVersion matches pubspec 1.5.0 without RC drift', () {
+      expect(kAppVersion, '1.5.0');
+      expect(UpdateChecker.compareVersions('v1.5.0', kAppVersion), 0);
     });
   });
 

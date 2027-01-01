@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../account_storage.dart';
 import '../api.dart';
@@ -27,6 +29,9 @@ class _LoginPageState extends State<LoginPage> {
   bool _restoring = true;
   bool _obscurePassword = true;
   bool _autoLogin = true;
+  static const _storage = FlutterSecureStorage();
+  static const _recentKey = 'app_recent_servers';
+  final List<String> _recent = [];
   String? _error;
 
   @override
@@ -34,6 +39,19 @@ class _LoginPageState extends State<LoginPage> {
     super.initState();
     _server.addListener(_onServerChanged);
     _tryRestore();
+  }
+
+  Future<void> _rememberServer(String server) async {
+    _recent.remove(server);
+    _recent.insert(0, server);
+    try {
+      await _storage.write(
+        key: _recentKey,
+        value: jsonEncode(_recent.take(6).toList()),
+      );
+    } catch (_) {
+      // 保存最近服务器历史失败不影响正常登录流程
+    }
   }
 
   void _onServerChanged() {
@@ -54,6 +72,12 @@ class _LoginPageState extends State<LoginPage> {
   /// - 若未勾选「自动登录」，token 从未落盘，冷启动必回到登录页（保留上次填写的服务器地址和用户名方便回填）。
   Future<void> _tryRestore() async {
     final autoLoginPref = await ChatClient.readAutoLoginPref();
+    try {
+      final recent = await _storage.read(key: _recentKey);
+      if (recent != null) {
+        _recent.addAll((jsonDecode(recent) as List).whereType<String>());
+      }
+    } catch (_) {}
     final hints = await ChatClient.readLastLoginHints();
     final saved = await ChatClient.readSavedSession();
     if (!mounted) return;
@@ -207,6 +231,8 @@ class _LoginPageState extends State<LoginPage> {
         autoLogin: _autoLogin,
       );
       if (!mounted) return;
+      await _rememberServer(saved.base);
+      if (!mounted) return;
       _goToUnlock(saved, allowOffline: false);
     } catch (e) {
       debugPrint('登录失败: $e');
@@ -225,135 +251,246 @@ class _LoginPageState extends State<LoginPage> {
       );
     }
     final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    InputDecoration field(
+      String label,
+      IconData icon, {
+      String? hint,
+      Widget? suffix,
+    }) =>
+        InputDecoration(
+          labelText: label,
+          hintText: hint,
+          prefixIcon: Icon(icon, size: 21),
+          suffixIcon: suffix,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+        );
+
     return Scaffold(
-      appBar: AppBar(title: const Text(kAppName)),
-      body: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 400),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                TextField(
-                  controller: _server,
-                  keyboardType: TextInputType.url,
-                  textInputAction: TextInputAction.next,
-                  decoration: const InputDecoration(
-                    labelText: '服务器地址',
-                    hintText: 'https://chat.example.com',
-                    border: OutlineInputBorder(),
+      body: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              cs.primaryContainer.withValues(alpha: 0.52),
+              cs.surface,
+              cs.secondaryContainer.withValues(alpha: 0.45),
+            ],
+          ),
+        ),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: Material(
+                  color: cs.surface,
+                  elevation: 8,
+                  shadowColor: cs.shadow.withValues(alpha: 0.16),
+                  shape: RoundedRectangleBorder(
+                    side: BorderSide(
+                      color: cs.outlineVariant.withValues(alpha: 0.6),
+                    ),
+                    borderRadius: BorderRadius.circular(24),
                   ),
-                ),
-                if (_isInsecureRemoteHttp) ...[
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
+                  child: Padding(
+                    padding: EdgeInsets.all(
+                      MediaQuery.sizeOf(context).width < 450 ? 22 : 36,
                     ),
-                    decoration: BoxDecoration(
-                      color: cs.tertiaryContainer,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Icon(
-                          Icons.warning_amber_rounded,
-                          size: 18,
-                          color: cs.onTertiaryContainer,
+                        Row(
+                          children: [
+                            Container(
+                              width: 44,
+                              height: 44,
+                              decoration: BoxDecoration(
+                                color: cs.primary,
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              child: Icon(
+                                Icons.forum_rounded,
+                                color: cs.onPrimary,
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            Text(
+                              kAppName,
+                              style: tt.headlineSmall?.copyWith(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            '当前使用明文 HTTP 连接非本机服务器，登录凭据可能被网络嗅探；公网部署请务必使用 HTTPS。',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: cs.onTertiaryContainer,
+                        const SizedBox(height: 22),
+                        Text(
+                          '连接到你的聊天服务器',
+                          style: tt.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '请使用管理员提供的服务器地址和账号。',
+                          style: tt.bodyMedium?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 24),
+                        TextField(
+                          controller: _server,
+                          enabled: !_loading,
+                          autocorrect: false,
+                          keyboardType: TextInputType.url,
+                          textInputAction: TextInputAction.next,
+                          decoration: field(
+                            '服务器地址',
+                            Icons.dns_outlined,
+                            hint: 'https://chat.example.com',
+                            suffix: _recent.isEmpty
+                                ? null
+                                : PopupMenuButton<String>(
+                                    tooltip: '最近登录的服务器',
+                                    icon: const Icon(Icons.history),
+                                    onSelected: (base) {
+                                      _server.text = base;
+                                      _username.clear();
+                                      _password.clear();
+                                    },
+                                    itemBuilder: (_) => [
+                                      for (final base in _recent)
+                                        PopupMenuItem(
+                                          value: base,
+                                          child: Text(base),
+                                        ),
+                                    ],
+                                  ),
+                          ),
+                        ),
+                        if (_isInsecureRemoteHttp) ...[
+                          const SizedBox(height: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: cs.tertiaryContainer,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(
+                                  Icons.warning_amber_rounded,
+                                  size: 18,
+                                  color: cs.onTertiaryContainer,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    '当前使用明文 HTTP 连接非本机服务器，登录凭据可能被网络嗅探；公网部署请务必使用 HTTPS。',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: cs.onTertiaryContainer,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
+                        ],
+                        const SizedBox(height: 16),
+                        TextField(
+                          controller: _username,
+                          enabled: !_loading,
+                          autocorrect: false,
+                          textInputAction: TextInputAction.next,
+                          decoration: field('用户名', Icons.person_outline),
+                        ),
+                        const SizedBox(height: 16),
+                        TextField(
+                          controller: _password,
+                          enabled: !_loading,
+                          obscureText: _obscurePassword,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          textInputAction: TextInputAction.done,
+                          decoration: field(
+                            '密码',
+                            Icons.lock_outline,
+                            suffix: IconButton(
+                              tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
+                              icon: Icon(
+                                _obscurePassword
+                                    ? Icons.visibility_off_outlined
+                                    : Icons.visibility_outlined,
+                              ),
+                              onPressed: () => setState(
+                                () => _obscurePassword = !_obscurePassword,
+                              ),
+                            ),
+                          ),
+                          onSubmitted: (_) {
+                            if (!_loading) _login();
+                          },
+                        ),
+                        const SizedBox(height: 4),
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          title: const Text('自动登录'),
+                          subtitle: Text(
+                            _autoLogin
+                                ? '清后台重启后自动恢复会话并进入解锁页'
+                                : '令牌不落盘，清后台或退出后立即退出登录（保留本地加密记录）',
+                            style: tt.bodySmall,
+                          ),
+                          value: _autoLogin,
+                          onChanged: _loading
+                              ? null
+                              : (v) {
+                                  final next = v ?? true;
+                                  setState(() => _autoLogin = next);
+                                  unawaited(ChatClient.saveAutoLoginPref(next));
+                                },
+                        ),
+                        const SizedBox(height: 12),
+                        if (_error != null) ...[
+                          Text(
+                            _error!,
+                            style: tt.bodyMedium?.copyWith(color: cs.error),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        FilledButton(
+                          onPressed: _loading ? null : _login,
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size.fromHeight(48),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: _loading
+                              ? SizedBox.square(
+                                  dimension: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: cs.onPrimary,
+                                  ),
+                                )
+                              : const Text('登录'),
                         ),
                       ],
                     ),
                   ),
-                ],
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _username,
-                  textInputAction: TextInputAction.next,
-                  decoration: const InputDecoration(
-                    labelText: '用户名',
-                    border: OutlineInputBorder(),
-                  ),
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _password,
-                  obscureText: _obscurePassword,
-                  textInputAction: TextInputAction.done,
-                  decoration: InputDecoration(
-                    labelText: '密码',
-                    border: const OutlineInputBorder(),
-                    suffixIcon: IconButton(
-                      tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
-                      icon: Icon(
-                        _obscurePassword
-                            ? Icons.visibility_off
-                            : Icons.visibility,
-                      ),
-                      onPressed: () =>
-                          setState(() => _obscurePassword = !_obscurePassword),
-                    ),
-                  ),
-                  onSubmitted: (_) {
-                    if (!_loading) _login();
-                  },
-                ),
-                const SizedBox(height: 4),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  title: const Text('自动登录'),
-                  subtitle: Text(
-                    _autoLogin
-                        ? '清后台重启后自动恢复会话并进入解锁页'
-                        : '令牌不落盘，清后台或退出后立即退出登录（保留本地加密记录）',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  value: _autoLogin,
-                  onChanged: _loading
-                      ? null
-                      : (v) {
-                          final next = v ?? true;
-                          setState(() => _autoLogin = next);
-                          unawaited(ChatClient.saveAutoLoginPref(next));
-                        },
-                ),
-                const SizedBox(height: 16),
-                if (_error != null) ...[
-                  Text(
-                    _error!,
-                    style: TextStyle(color: cs.error),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 12),
-                ],
-                FilledButton(
-                  onPressed: _loading ? null : _login,
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(double.infinity, 48),
-                  ),
-                  child: _loading
-                      ? const SizedBox(
-                          height: 20,
-                          width: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Text('登录'),
-                ),
-              ],
+              ),
             ),
           ),
         ),

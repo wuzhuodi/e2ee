@@ -13,8 +13,9 @@ on:
           - ios
           - android
           - windows
+          - web
       release_tag:
-        description: '可选：手动触发时将产物上传到指定 Release 标签（如 v1.4.0-rc.2）'
+        description: '可选：手动触发时将产物上传到指定 Release 标签（如 v1.5.0-rc.1）'
         required: false
         default: ''
         type: string
@@ -27,10 +28,15 @@ on:
           - macos-15-intel
           - macos-15
   push:
+    branches:
+      - dev
     tags:
       - 'v*'
+    paths:
+      - 'e2ee_web/**'
+      - '.github/workflows/release.yml'
 
-# 顶层严格遵循最小权限原则：所有测试/构建 Job 仅读权限，仅 publish-release 授予 contents: write
+# 测试与构建任务使用只读权限，上传 Release 的任务使用写权限。
 permissions:
   contents: read
 
@@ -40,6 +46,7 @@ concurrency:
 
 jobs:
   test-gate:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -62,7 +69,7 @@ jobs:
           cd ../e2ee_admin && flutter pub get && flutter analyze && flutter test
 
   android:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'android'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -135,7 +142,7 @@ jobs:
           retention-days: 14
 
   windows:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows'))
     runs-on: windows-latest
     defaults:
       run:
@@ -211,7 +218,7 @@ jobs:
           retention-days: 14
 
   ios:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios'
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'ios'))
     runs-on: ${{ inputs.ios_runner || 'macos-15-intel' }}
     env:
       COCOAPODS_DISABLE_STATS: 'true'
@@ -298,16 +305,62 @@ jobs:
           path: e2ee_app/e2ee_app-unsigned.ipa
           retention-days: 14
 
+  web:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'web'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+          cache: true
+
+      - name: Analyze, test and build Web
+        working-directory: e2ee_web
+        env:
+          WEB_RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test --no-pub
+
+          build_args=(--release --no-pub --no-web-resources-cdn --no-wasm-dry-run)
+          if [[ "$WEB_RELEASE_TAG" == v* ]]; then
+            build_args+=("--dart-define=APP_VERSION=${WEB_RELEASE_TAG#v}")
+          fi
+          flutter build web "${build_args[@]}"
+
+      - name: Package the Web build
+        working-directory: e2ee_web/build/web
+        run: |
+          test -s index.html
+          test -s main.dart.js
+          test -s pkg/libsignal_frb_bg.wasm
+          mkdir -p "$RUNNER_TEMP/e2ee-web"
+          zip -qr "$RUNNER_TEMP/e2ee-web/e2ee_web.zip" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2ee-web
+          path: ${{ runner.temp }}/e2ee-web/e2ee_web.zip
+          retention-days: 14
+          if-no-files-found: error
+
   # 仅在 test-gate 通过后统一发布 Release 与 SHA256SUMS.txt，兼顾并行提速与质量门禁
   publish-release:
-    needs: [test-gate, android, windows, ios]
+    needs: [test-gate, android, windows, ios, web]
     permissions:
       contents: write
     if: >-
       always() && !cancelled()
       && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
       && needs.test-gate.result == 'success'
-      && (needs.android.result == 'success' || needs.windows.result == 'success' || needs.ios.result == 'success')
+      && (needs.android.result == 'success' || needs.windows.result == 'success' || needs.ios.result == 'success' || needs.web.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -345,7 +398,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ steps.vars.outputs.tag }}
           IS_PRERELEASE: ${{ steps.vars.outputs.is_prerelease }}
-          ALL_PLATFORMS_OK: ${{ needs.android.result == 'success' && needs.windows.result == 'success' && needs.ios.result == 'success' }}
+          ALL_PLATFORMS_OK: ${{ needs.android.result == 'success' && needs.windows.result == 'success' && needs.ios.result == 'success' && needs.web.result == 'success' }}
         run: |
           if ! gh release view "${TARGET_TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             EXTRA_ARGS=()
@@ -359,14 +412,14 @@ jobs:
               --repo "${{ github.repository }}" \
               --draft \
               "${EXTRA_ARGS[@]}" \
-              --notes "构建产物（Android 分架构 APK / iOS 未签名 IPA / Windows 聊天客户端 zip / Windows 远程服务器管理端 zip）"
+              --notes "构建产物（Android 分架构 APK / iOS 未签名 IPA / Windows 聊天客户端 zip / Windows 远程服务器管理端 zip / Web 静态包 zip）"
           fi
 
           mkdir -p flat
           find dist-artifacts -type f \( -name '*.apk' -o -name '*.ipa' -o -name '*.zip' \) -exec cp {} flat/ \;
           ls -lh flat/
           if [ "$ALL_PLATFORMS_OK" = "true" ]; then
-            (cd flat && sha256sum * > SHA256SUMS.txt)
+            (cd flat && shopt -s nullglob && files=(*.apk *.ipa *.zip) && sha256sum -- "${files[@]}" | LC_ALL=C sort -k2) > flat/SHA256SUMS.txt
           else
             # 局部平台重构建时，合并更新既有 SHA256SUMS.txt，避免校验和过期或丢失其他平台条目
             mkdir -p prev-sums
@@ -378,11 +431,11 @@ jobs:
                 awk -v f="${bn}" '{n=$2; sub(/^\*/,"",n); if (n != f) print}' flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt.tmp || true
                 mv flat/SHA256SUMS.txt.tmp flat/SHA256SUMS.txt.prev
               done
-              (cd flat && sha256sum *.apk *.ipa *.zip 2>/dev/null || true) >> flat/SHA256SUMS.txt.prev
+              (cd flat && shopt -s nullglob && files=(*.apk *.ipa *.zip) && [ "${#files[@]}" -gt 0 ] && sha256sum -- "${files[@]}") >> flat/SHA256SUMS.txt.prev
               LC_ALL=C sort -k2 flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt
               rm -f flat/SHA256SUMS.txt.prev
             else
-              (cd flat && sha256sum * > SHA256SUMS.txt)
+              (cd flat && shopt -s nullglob && files=(*.apk *.ipa *.zip) && sha256sum -- "${files[@]}" | LC_ALL=C sort -k2) > flat/SHA256SUMS.txt
             fi
           fi
           cat flat/SHA256SUMS.txt
