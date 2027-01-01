@@ -1,8 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: 报告安全漏洞（私密通道）
-    url: https://github.com/wuzhuodi/e2ee/security/advisories/new
-    about: 请勿在公开 Issue 中披露安全漏洞细节，请通过 GitHub Security Advisories 私密提交。
   - name: 社区讨论与使用问答
     url: https://github.com/wuzhuodi/e2ee/discussions
     about: 部署咨询、使用交流或开放式想法请前往 Discussions。
