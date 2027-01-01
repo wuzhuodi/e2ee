@@ -13,8 +13,9 @@ on:
           - ios
           - android
           - windows
+          - web
       release_tag:
-        description: '可选：手动触发时将产物上传到指定 Release 标签（如 v1.4.0-rc.2）'
+        description: '可选：手动触发时将产物上传到指定 Release 标签（如 v1.5.0-rc.1）'
         required: false
         default: ''
         type: string
@@ -305,7 +306,7 @@ jobs:
           retention-days: 14
 
   web:
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.release_tag != ''
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'web'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -347,18 +348,19 @@ jobs:
         with:
           name: e2ee-web
           path: ${{ runner.temp }}/e2ee-web/e2ee_web.zip
+          retention-days: 14
           if-no-files-found: error
 
   # 仅在 test-gate 通过后统一发布 Release 与 SHA256SUMS.txt，兼顾并行提速与质量门禁
   publish-release:
-    needs: [test-gate, android, windows, ios]
+    needs: [test-gate, android, windows, ios, web]
     permissions:
       contents: write
     if: >-
       always() && !cancelled()
       && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
       && needs.test-gate.result == 'success'
-      && (needs.android.result == 'success' || needs.windows.result == 'success' || needs.ios.result == 'success')
+      && (needs.android.result == 'success' || needs.windows.result == 'success' || needs.ios.result == 'success' || needs.web.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -390,14 +392,13 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: dist-artifacts
-          pattern: '!e2ee-web'
 
       - name: Ensure release exists and upload artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_TAG: ${{ steps.vars.outputs.tag }}
           IS_PRERELEASE: ${{ steps.vars.outputs.is_prerelease }}
-          ALL_PLATFORMS_OK: ${{ needs.android.result == 'success' && needs.windows.result == 'success' && needs.ios.result == 'success' }}
+          ALL_PLATFORMS_OK: ${{ needs.android.result == 'success' && needs.windows.result == 'success' && needs.ios.result == 'success' && needs.web.result == 'success' }}
         run: |
           if ! gh release view "${TARGET_TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             EXTRA_ARGS=()
@@ -411,14 +412,14 @@ jobs:
               --repo "${{ github.repository }}" \
               --draft \
               "${EXTRA_ARGS[@]}" \
-              --notes "构建产物（Android 分架构 APK / iOS 未签名 IPA / Windows 聊天客户端 zip / Windows 远程服务器管理端 zip）"
+              --notes "构建产物（Android 分架构 APK / iOS 未签名 IPA / Windows 聊天客户端 zip / Windows 远程服务器管理端 zip / Web 静态包 zip）"
           fi
 
           mkdir -p flat
           find dist-artifacts -type f \( -name '*.apk' -o -name '*.ipa' -o -name '*.zip' \) -exec cp {} flat/ \;
           ls -lh flat/
           if [ "$ALL_PLATFORMS_OK" = "true" ]; then
-            (cd flat && sha256sum * > SHA256SUMS.txt)
+            (cd flat && shopt -s nullglob && files=(*.apk *.ipa *.zip) && sha256sum -- "${files[@]}" | LC_ALL=C sort -k2) > flat/SHA256SUMS.txt
           else
             # 局部平台重构建时，合并更新既有 SHA256SUMS.txt，避免校验和过期或丢失其他平台条目
             mkdir -p prev-sums
@@ -430,34 +431,12 @@ jobs:
                 awk -v f="${bn}" '{n=$2; sub(/^\*/,"",n); if (n != f) print}' flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt.tmp || true
                 mv flat/SHA256SUMS.txt.tmp flat/SHA256SUMS.txt.prev
               done
-              (cd flat && sha256sum *.apk *.ipa *.zip 2>/dev/null || true) >> flat/SHA256SUMS.txt.prev
+              (cd flat && shopt -s nullglob && files=(*.apk *.ipa *.zip) && [ "${#files[@]}" -gt 0 ] && sha256sum -- "${files[@]}") >> flat/SHA256SUMS.txt.prev
               LC_ALL=C sort -k2 flat/SHA256SUMS.txt.prev > flat/SHA256SUMS.txt
               rm -f flat/SHA256SUMS.txt.prev
             else
-              (cd flat && sha256sum * > SHA256SUMS.txt)
+              (cd flat && shopt -s nullglob && files=(*.apk *.ipa *.zip) && sha256sum -- "${files[@]}" | LC_ALL=C sort -k2) > flat/SHA256SUMS.txt
             fi
           fi
           cat flat/SHA256SUMS.txt
           gh release upload "${TARGET_TAG}" flat/* --repo "${{ github.repository }}" --clobber
-
-  publish-web:
-    needs: [web, publish-release]
-    if: >-
-      always() && !cancelled()
-      && needs.web.result == 'success'
-      && (github.ref_type == 'tag' || inputs.release_tag != '')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          name: e2ee-web
-
-      - name: Attach Web ZIP to the existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WEB_REPOSITORY: ${{ github.repository }}
-          WEB_TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: |
-          gh release upload "$WEB_TAG" e2ee_web.zip --repo "$WEB_REPOSITORY" --clobber
