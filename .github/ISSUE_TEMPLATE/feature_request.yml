@@ -1,0 +1,40 @@
+name: 功能建议
+description: 提出新功能构想、体验优化或架构改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: module
+    attributes:
+      label: 目标模块
+      options:
+        - 全端 / 通信协议
+        - Android / iOS / Windows 客户端 (e2ee_app)
+        - Web 浏览器客户端 (e2ee_web)
+        - Windows 远程管理端 (e2ee_admin)
+        - FastAPI 服务端 / 部署运维 (server)
+        - 文档 / CI 工程化
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 需求背景与痛点
+      description: 描述你希望解决什么问题或使用场景
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方案
+      description: 描述你期望的交互方式、配置项或行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: security_impact
+    attributes:
+      label: 安全与隐私影响（可选）
+      description: 该功能是否会影响端到端加密、服务端零明文原则或跨平台兼容性？

@@ -1,0 +1,79 @@
+name: Bug 报告
+description: 报告程序崩溃、功能异常或跨平台兼容性问题（安全漏洞请走私密通道）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题。**若涉及安全漏洞，请勿在此提交，请前往 [Security Advisories](https://github.com/wuzhuodi/e2ee/security/advisories/new) 私密报告。**
+        提交日志或截图前，请务必移除真实密码、Token、私钥及私有服务器敏感信息。
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 受影响模块 / 平台
+      options:
+        - Android 客户端 (e2ee_app)
+        - iOS 客户端 (e2ee_app)
+        - Windows 聊天客户端 (e2ee_app)
+        - Windows 远程管理端 (e2ee_admin)
+        - Web 浏览器客户端 (e2ee_web)
+        - FastAPI 服务端 / 部署脚本 (server)
+        - CI / 构建流水线
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本与系统环境
+      description: 请填写客户端/服务端版本号（或 Commit SHA）及操作系统版本
+      placeholder: 例如：v1.4.0，Android 15 / Windows 11 / Debian 12
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简明描述遇到了什么异常行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 一步步列出如何复现该问题
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为与实际结果
+      description: 说明你预期的正常结果以及实际发生了什么
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或补充信息
+      description: 可粘贴关键报错日志或截图（请先删除敏感信息）
+      render: text
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认该问题不属于未公开的安全漏洞
+          required: true
+        - label: 我已确认提交内容不包含真实密码、Token、私钥或未脱敏的私服凭据
+          required: true
