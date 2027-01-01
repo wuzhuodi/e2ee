@@ -298,6 +298,12 @@ jobs:
           path: e2ee_app/e2ee_app-unsigned.ipa
           retention-days: 14
 
+  web:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.release_tag != ''
+    uses: ./.github/workflows/web.yml
+    with:
+      release_tag: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+
   # 仅在 test-gate 通过后统一发布 Release 与 SHA256SUMS.txt，兼顾并行提速与质量门禁
   publish-release:
     needs: [test-gate, android, windows, ios]
@@ -339,6 +345,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: dist-artifacts
+          pattern: '!e2ee-web'
 
       - name: Ensure release exists and upload artifacts
         env:
@@ -387,3 +394,25 @@ jobs:
           fi
           cat flat/SHA256SUMS.txt
           gh release upload "${TARGET_TAG}" flat/* --repo "${{ github.repository }}" --clobber
+
+  publish-web:
+    needs: [web, publish-release]
+    if: >-
+      always() && !cancelled()
+      && needs.web.result == 'success'
+      && (github.ref_type == 'tag' || inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: e2ee-web
+
+      - name: Attach Web ZIP to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEB_REPOSITORY: ${{ github.repository }}
+          WEB_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          gh release upload "$WEB_TAG" e2ee_web.zip --repo "$WEB_REPOSITORY" --clobber
