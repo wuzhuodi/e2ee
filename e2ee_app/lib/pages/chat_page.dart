@@ -41,10 +41,21 @@ class _PendingAttachment {
 }
 
 class ChatPage extends StatefulWidget {
-  const ChatPage({super.key, required this.client, required this.peer});
+  const ChatPage({
+    super.key,
+    required this.client,
+    required this.peer,
+    this.onClose,
+    this.promoteToWideBreakpoint,
+  });
 
   final ChatClient client;
   final String peer;
+  final VoidCallback? onClose;
+
+  /// 仅在由窄屏路由 push 打开时设置：当窗口被拉宽至该阈值以上时，
+  /// 自动退出独立页面并交由 HomePage 在右侧双列中继续展示当前会话。
+  final double? promoteToWideBreakpoint;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -59,6 +70,7 @@ class _ChatPageState extends State<ChatPage> {
   bool _preparingMedia = false;
   bool _sending = false;
   bool _loadingMore = false;
+  bool _promotedToWide = false;
 
   bool get _isGroup => ChatClient.isGroupConversation(widget.peer);
 
@@ -66,13 +78,17 @@ class _ChatPageState extends State<ChatPage> {
   void initState() {
     super.initState();
     NotificationService.instance.activeConversationId = widget.peer;
-    widget.client.markConversationRead(widget.peer);
-    widget.client.ensureMessagesLoaded(widget.peer);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.client.markConversationRead(widget.peer);
+      widget.client.ensureMessagesLoaded(widget.peer);
+    });
   }
 
   @override
   void dispose() {
-    if (NotificationService.instance.activeConversationId == widget.peer) {
+    if (!_promotedToWide &&
+        NotificationService.instance.activeConversationId == widget.peer) {
       NotificationService.instance.activeConversationId = null;
     }
     _input.dispose();
@@ -725,7 +741,13 @@ class _ChatPageState extends State<ChatPage> {
                           Navigator.pop(ctx);
                           try {
                             await widget.client.leaveGroup(group.id);
-                            if (mounted) Navigator.pop(context);
+                            if (mounted) {
+                              if (widget.onClose != null) {
+                                widget.onClose!();
+                              } else if (Navigator.of(context).canPop()) {
+                                Navigator.pop(context);
+                              }
+                            }
                           } catch (e) {
                             debugPrint('退出群聊失败: $e');
                             if (!mounted) return;
@@ -1241,14 +1263,33 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  void _maybePromoteToWide(BuildContext context) {
+    final breakpoint = widget.promoteToWideBreakpoint;
+    if (_promotedToWide || widget.onClose != null || breakpoint == null) return;
+    if (MediaQuery.sizeOf(context).width < breakpoint) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isCurrent) return;
+    _promotedToWide = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final nav = Navigator.of(context);
+      if (nav.canPop()) {
+        nav.pop(true);
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    _maybePromoteToWide(context);
     return ListenableBuilder(
       listenable: widget.client,
       builder: (context, _) {
         if (widget.client.isLocked) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && Navigator.of(context).canPop()) {
+            if (mounted &&
+                widget.onClose == null &&
+                Navigator.of(context).canPop()) {
               Navigator.of(context).pop();
             }
           });
@@ -1275,6 +1316,7 @@ class _ChatPageState extends State<ChatPage> {
 
         return Scaffold(
           appBar: AppBar(
+            automaticallyImplyLeading: widget.onClose == null,
             title: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -1315,6 +1357,12 @@ class _ChatPageState extends State<ChatPage> {
                   icon: const Icon(Icons.verified_user_outlined),
                   tooltip: '安全码',
                   onPressed: () => _showSafetyNumber(widget.peer),
+                ),
+              if (widget.onClose != null)
+                IconButton(
+                  tooltip: '关闭会话',
+                  icon: const Icon(Icons.close),
+                  onPressed: widget.onClose,
                 ),
             ],
           ),
@@ -1423,59 +1471,63 @@ class _ChatPageState extends State<ChatPage> {
                   ),
                 ),
               Expanded(
-                child: ListView.builder(
-                  reverse: true,
-                  padding: const EdgeInsets.all(8),
-                  itemCount: totalCount,
-                  itemBuilder: (context, i) {
-                    if (hasMore && i == msgs.length) {
-                      return Center(
-                        child: TextButton(
-                          onPressed: _loadingMore ? null : _loadMore,
-                          child: _loadingMore
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final bubbleMaxWidth =
+                        (constraints.maxWidth * 0.72).clamp(0.0, 560.0);
+                    return ListView.builder(
+                      reverse: true,
+                      padding: const EdgeInsets.all(8),
+                      itemCount: totalCount,
+                      itemBuilder: (context, i) {
+                        if (hasMore && i == msgs.length) {
+                          return Center(
+                            child: TextButton(
+                              onPressed: _loadingMore ? null : _loadMore,
+                              child: _loadingMore
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Text('加载更早消息'),
+                            ),
+                          );
+                        }
+                        final m = msgs[msgs.length - 1 - i];
+                        return Align(
+                          alignment: m.outgoing
+                              ? Alignment.centerRight
+                              : Alignment.centerLeft,
+                          child: Column(
+                            crossAxisAlignment: m.outgoing
+                                ? CrossAxisAlignment.end
+                                : CrossAxisAlignment.start,
+                            children: [
+                              if (_isGroup && !m.outgoing && m.sender != null)
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.only(left: 6, top: 4),
+                                  child: Text(
+                                    m.sender!,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelSmall
+                                        ?.copyWith(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .primary,
+                                          fontWeight: FontWeight.w600,
+                                        ),
                                   ),
-                                )
-                              : const Text('加载更早消息'),
-                        ),
-                      );
-                    }
-                    final m = msgs[msgs.length - 1 - i];
-                    return Align(
-                      alignment: m.outgoing
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: Column(
-                        crossAxisAlignment: m.outgoing
-                            ? CrossAxisAlignment.end
-                            : CrossAxisAlignment.start,
-                        children: [
-                          if (_isGroup && !m.outgoing && m.sender != null)
-                            Padding(
-                              padding: const EdgeInsets.only(left: 6, top: 4),
-                              child: Text(
-                                m.sender!,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .labelSmall
-                                    ?.copyWith(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .primary,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                              ),
-                            ),
-                          Container(
-                            margin: const EdgeInsets.only(top: 4),
-                            constraints: BoxConstraints(
-                              maxWidth:
-                                  MediaQuery.of(context).size.width * 0.72,
-                            ),
+                                ),
+                              Container(
+                                margin: const EdgeInsets.only(top: 4),
+                                constraints: BoxConstraints(
+                                  maxWidth: bubbleMaxWidth,
+                                ),
                             decoration: BoxDecoration(
                               color: m.isImage
                                   ? Colors.transparent
@@ -1548,6 +1600,8 @@ class _ChatPageState extends State<ChatPage> {
                           ),
                         ],
                       ),
+                    );
+                      },
                     );
                   },
                 ),

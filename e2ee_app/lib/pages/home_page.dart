@@ -7,6 +7,7 @@ import '../api.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../notifications.dart';
 import '../update_checker.dart';
 import 'chat_page.dart';
 import 'login_page.dart';
@@ -23,8 +24,42 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+  static const double _wideBreakpoint = 840;
+
+  final _searchCtrl = TextEditingController();
+  String? _active;
+  String _search = '';
   bool _wasLocked = false;
   bool _privacyBlurActive = false;
+
+  bool get _wide => MediaQuery.sizeOf(context).width >= _wideBreakpoint;
+
+  Future<void> _openChat(String peer) async {
+    if (!mounted) return;
+    widget.client.markConversationRead(peer);
+    if (_wide) {
+      setState(() => _active = peer);
+      return;
+    }
+    final promoted = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ChatPage(
+          client: widget.client,
+          peer: peer,
+          promoteToWideBreakpoint: _wideBreakpoint,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (promoted == true) {
+      if (_wide) {
+        setState(() => _active = peer);
+      } else if (NotificationService.instance.activeConversationId == peer) {
+        NotificationService.instance.activeConversationId = null;
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -51,6 +86,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _searchCtrl.dispose();
     widget.client.removeListener(_onClientChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -58,6 +94,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _onClientChanged() {
     final nowLocked = widget.client.isLocked;
+    if (nowLocked) {
+      _active = null;
+      _search = '';
+      if (_searchCtrl.text.isNotEmpty) {
+        _searchCtrl.clear();
+      }
+    }
     if (nowLocked != _wasLocked && _privacyBlurActive && mounted) {
       setState(() => _privacyBlurActive = false);
     }
@@ -345,17 +388,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   : () {
                                       Navigator.pop(ctx);
                                       widget.client.addContact(u.username);
-                                      widget.client
-                                          .markConversationRead(u.username);
-                                      Navigator.push(
-                                        context,
-                                        MaterialPageRoute(
-                                          builder: (_) => ChatPage(
-                                            client: widget.client,
-                                            peer: u.username,
-                                          ),
-                                        ),
-                                      );
+                                      _openChat(u.username);
                                     },
                             );
                           },
@@ -459,6 +492,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     ctrl.dispose();
     if (name != null && name.isNotEmpty) {
       widget.client.addContact(name);
+      _openChat(name);
     }
   }
 
@@ -624,15 +658,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     membersCtrl.dispose();
 
     if (group == null || !mounted) return;
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ChatPage(
-          client: widget.client,
-          peer: group.conversationId,
-        ),
-      ),
-    );
+    _openChat(group.conversationId);
   }
 
   String _formatLastTime(DateTime? t) {
@@ -708,7 +734,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           );
         }
 
-        final contacts = widget.client.contacts;
+        final contacts = widget.client.contacts
+            .where(
+              (peer) => widget.client
+                  .conversationTitle(peer)
+                  .toLowerCase()
+                  .contains(_search),
+            )
+            .toList();
+        final active = _active;
+        final wide = _wide;
         final connected = widget.client.connected;
         final reconnecting = widget.client.reconnecting;
         final kicked = widget.client.kickedByOtherDevice;
@@ -721,6 +756,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
         final scaffold = Scaffold(
           appBar: AppBar(
+            automaticallyImplyLeading: false,
+            titleSpacing: 16,
             title: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -804,6 +841,52 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
           body: Column(
             children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+                child: Row(
+                  children: [
+                    Icon(Icons.dns_outlined, size: 16, color: cs.primary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        widget.client.base,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                child: TextField(
+                  controller: _searchCtrl,
+                  onChanged: (value) =>
+                      setState(() => _search = value.toLowerCase().trim()),
+                  decoration: InputDecoration(
+                    hintText: '搜索会话',
+                    prefixIcon: const Icon(Icons.search, size: 21),
+                    suffixIcon: _search.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: '清空搜索',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _search = '');
+                            },
+                          ),
+                    filled: true,
+                    fillColor: cs.surfaceContainerHigh,
+                    isDense: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
               if (widget.client.upgradeRequired)
                 Material(
                   color: cs.errorContainer,
@@ -885,9 +968,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 child: contacts.isEmpty
                     ? Center(
                         child: Text(
-                          widget.client.canShowServerUsers
-                              ? '暂无会话，可点击右上角成员图标或右下角 + 开始聊天'
-                              : '暂无会话，点右下角 + 开始单聊或群聊',
+                          _search.isNotEmpty
+                              ? '没有匹配的会话'
+                              : widget.client.canShowServerUsers
+                                  ? '暂无会话，可点击右上角成员图标或右下角 + 开始聊天'
+                                  : '暂无会话，点右下角 + 开始单聊或群聊',
                         ),
                       )
                     : ListView.builder(
@@ -976,18 +1061,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 ],
                               ],
                             ),
-                            onTap: () {
-                              widget.client.markConversationRead(peer);
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (_) => ChatPage(
-                                    client: widget.client,
-                                    peer: peer,
-                                  ),
-                                ),
-                              );
-                            },
+                            selected: wide && active == peer,
+                            selectedTileColor:
+                                cs.primaryContainer.withValues(alpha: 0.55),
+                            onTap: () => _openChat(peer),
                           );
                         },
                       ),
@@ -1001,7 +1078,49 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
         );
 
-        return _wrapWithPrivacyBlur(scaffold);
+        if (!wide) return _wrapWithPrivacyBlur(scaffold);
+        final activeValid =
+            active != null && widget.client.contacts.contains(active);
+        return _wrapWithPrivacyBlur(
+          Material(
+            child: Row(
+              children: [
+                SizedBox(
+                  width: (MediaQuery.sizeOf(context).width * 0.29)
+                      .clamp(340.0, 410.0),
+                  child: scaffold,
+                ),
+                const VerticalDivider(width: 1),
+                Expanded(
+                  child: !activeValid
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.forum_outlined,
+                                size: 60,
+                                color: cs.primary,
+                              ),
+                              const SizedBox(height: 18),
+                              Text(
+                                '选择会话或发起聊天',
+                                style: Theme.of(context).textTheme.titleLarge,
+                              ),
+                            ],
+                          ),
+                        )
+                      : ChatPage(
+                          key: ValueKey(active),
+                          client: widget.client,
+                          peer: active,
+                          onClose: () => setState(() => _active = null),
+                        ),
+                ),
+              ],
+            ),
+          ),
+        );
       },
     );
   }

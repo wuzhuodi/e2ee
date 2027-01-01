@@ -1,0 +1,2585 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:cryptography/dart.dart' as crypto_dart;
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:libsignal/libsignal.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+import 'api.dart';
+import 'account_storage.dart';
+import 'app_info.dart';
+import 'attachment_crypto.dart';
+import 'client/lru_attachment_cache.dart';
+import 'crypto.dart';
+import 'db.dart';
+import 'message_payload.dart';
+import 'notifications.dart';
+import 'stores.dart';
+import 'vault.dart';
+
+class _PendingGroupDelivery {
+  _PendingGroupDelivery({
+    this.attId,
+    this.key,
+    this.nonce,
+    this.size,
+    this.encVersion,
+  });
+
+  final String? attId;
+  final String? key;
+  final String? nonce;
+  final int? size;
+  final int? encVersion;
+  final Set<String> delivered = <String>{};
+}
+
+/// 已持久化的服务端登录凭据（不含本地解密密钥，冷启动先据此进入解锁页）。
+class SavedSessionInfo {
+  const SavedSessionInfo({
+    required this.base,
+    required this.username,
+    required this.token,
+    this.autoLogin = true,
+  });
+
+  final String base;
+  final String username;
+  final String token;
+  final bool autoLogin;
+}
+
+/// 一条聊天消息（支持纯文本、图片、视频、文件，以及群聊发送者信息）。
+class Message {
+  Message({
+    this.dbId,
+    required this.peer,
+    required this.text,
+    required this.outgoing,
+    required this.time,
+    this.kind = MessageKind.text,
+    this.sender,
+    this.imageBytes,
+    this.imageMime,
+    this.imageName,
+    this.attachmentId,
+    this.attachmentKey,
+    this.attachmentNonce,
+    this.fileSize,
+  });
+
+  factory Message.fromPayload({
+    int? dbId,
+    required String peer,
+    required MessagePayload payload,
+    required bool outgoing,
+    required DateTime time,
+    String? senderOverride,
+  }) {
+    return Message(
+      dbId: dbId,
+      peer: peer,
+      text: payload.text,
+      outgoing: outgoing,
+      time: time,
+      kind: payload.kind,
+      sender: senderOverride ?? payload.sender,
+      imageBytes: payload.imageBytes,
+      imageMime: payload.imageMime,
+      imageName: payload.imageName,
+      attachmentId: payload.attachmentId,
+      attachmentKey: payload.attachmentKey,
+      attachmentNonce: payload.attachmentNonce,
+      fileSize: payload.fileSize,
+    );
+  }
+
+  final int? dbId;
+  final String peer;
+  final String text;
+  final bool outgoing;
+  final DateTime time;
+  final MessageKind kind;
+  final String? sender;
+  final Uint8List? imageBytes;
+  final String? imageMime;
+  final String? imageName;
+  final String? attachmentId;
+  final String? attachmentKey;
+  final String? attachmentNonce;
+  final int? fileSize;
+
+  bool get isImage => kind == MessageKind.image && imageBytes != null;
+  bool get isVideo => kind == MessageKind.video && attachmentId != null;
+  bool get isFile => kind == MessageKind.file && attachmentId != null;
+  bool get isAttachment => isVideo || isFile;
+
+  String get previewText {
+    if (isImage) return '[图片]';
+    if (isVideo) return '[视频] ${imageName ?? ''}';
+    if (isFile) return '[文件] ${imageName ?? ''}';
+    return text;
+  }
+}
+
+/// 核心业务：登录、密钥、WebSocket、收发消息、会话管理。
+///
+/// 聊天记录持久化到本地加密库（IndexedDB），密钥存 flutter_secure_storage。
+class ChatClient extends ChangeNotifier {
+  ChatClient(this.base, this.username)
+    : storageId = accountStorageId(base, username);
+
+  final String base;
+  final String username;
+
+  /// 本地存储命名空间（按「服务器 + 用户名」隔离）：保险库、Signal 密钥与聊天数据库均以此区分。
+  final String storageId;
+
+  static const _storage = FlutterSecureStorage();
+  static const _tokenKey = 'session_token';
+  static const _userKey = 'session_user';
+  static const _baseKey = 'server_base';
+  static const _autoLoginKey = 'pref_auto_login';
+  static const _lastServerKey = 'last_server_base';
+  static const _lastUserKey = 'last_username';
+
+  static const Duration _heartbeatInterval = Duration(seconds: 25);
+  static const Duration _heartbeatTimeout = Duration(seconds: 60);
+  static const Duration _resumeProbeTimeout = Duration(seconds: 3);
+  static const Duration _sendAckTimeout = Duration(seconds: 10);
+  static const Duration _keyCheckTtl = Duration(seconds: 60);
+  static const int _pageSize = 50;
+  static const int maxLockedPendingMessages = 200;
+
+  Api? _api;
+  CryptoSession? _crypto;
+  WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _wsSub;
+  ChatDatabase? _db;
+  VaultSession? _vaultSession;
+  VaultPrefs _prefs = const VaultPrefs();
+  bool _autoLogin = true;
+
+  Timer? _heartbeatTimer;
+  Timer? _reconnectTimer;
+  Timer? _resumeProbeTimer;
+  Timer? _autoLockTimer;
+  DateTime? _lastPongAt;
+  DateTime? _pausedAt;
+  Completer<void>? _authOkCompleter;
+  Future<void>? _ensuringConnection;
+  int _sessionGeneration = 0;
+  int _directoryRefreshSeq = 0;
+  final Map<String, Future<void>> _inboundQueues = {};
+
+  /// 群发消息/附件部分成员重发复用缓存（防止身份变更或弱网重试向已送达成员重复发送或重复加密上传 50MB 附件）。
+  final LinkedHashMap<String, _PendingGroupDelivery> _pendingGroupDeliveries =
+      LinkedHashMap<String, _PendingGroupDelivery>();
+  static const int _maxPendingGroupDeliveries = 32;
+  Future<void>? _keySyncInFlight;
+  bool _keySyncPendingFull = false;
+  bool _keySyncPendingReplenish = false;
+  int _reconnectAttempt = 0;
+  bool _disposed = false;
+  bool _isLocked = false;
+  bool _reconnecting = false;
+  bool _kickedByOtherDevice = false;
+  bool _upgradeRequired = false;
+  bool _keysUploaded = false;
+
+  final Map<String, List<Message>> _conversations = {};
+  final Map<String, String> _lastPreviews = {};
+  final Map<String, DateTime> _lastTimes = {};
+  final Map<String, int> _unreadCounts = {};
+  final Set<String> _loadedPeers = {};
+  final Map<String, bool> _hasMoreHistory = {};
+  final List<String> _contacts = [];
+  final Map<String, GroupInfo> _groups = {};
+  final Set<String> _leftGroupIds = {};
+  ServerFeatures _serverFeatures = const ServerFeatures();
+  bool _serverConfigLoaded = false;
+  final List<ServerUser> _serverUsers = [];
+  final Map<String, bool> _peerOnline = {};
+  final LruAttachmentCache _attachmentCache = LruAttachmentCache();
+  final Map<String, DateTime> _lastKeyChecked = {};
+  final Map<String, Completer<void>> _pendingSends = {};
+
+  /// 锁屏期间通过 WebSocket 收到的未解密密文包（不解密、不 ACK，仅弹隐私通知；解锁后立即补解密并 ACK）。
+  final Map<String, Map<String, dynamic>> _lockedPendingMessages = {};
+  bool _lockedPendingOverflow = false;
+
+  /// 近期已成功解密并落盘的 msg_id 集合，防止重连/重投导致的重复消息。
+  final LinkedHashSet<String> _recentReceivedMsgIds = LinkedHashSet<String>();
+  static const int _maxRecentMsgIds = 500;
+  String? _error;
+  bool _connected = false;
+
+  /// 待核对身份钥变化的联系人 -> 新安全码（60 位数字）。
+  final Map<String, String> _pendingIdentityChange = {};
+
+  /// 待核对身份钥变化的联系人 -> 对应的公钥包（确保核对与信任的是同一份公钥）。
+  final Map<String, Map<String, dynamic>> _pendingIdentityBundles = {};
+
+  static bool isGroupConversation(String convId) => convId.startsWith('group:');
+  static String groupIdOf(String convId) => convId.substring('group:'.length);
+
+  /// 有身份钥变化待核对的联系人列表。
+  List<String> get pendingIdentityChanges =>
+      List.unmodifiable(_pendingIdentityChange.keys);
+
+  bool get connected => _connected;
+  bool get reconnecting => _reconnecting;
+  bool get kickedByOtherDevice => _kickedByOtherDevice;
+  bool get upgradeRequired => _upgradeRequired;
+  bool get isLocked => _isLocked;
+  VaultPrefs get prefs => _prefs;
+  String? get error => _error;
+  ServerFeatures get serverFeatures => _serverFeatures;
+  bool get serverConfigLoaded => _serverConfigLoaded;
+  bool get canShowServerUsers => _serverFeatures.showUsers;
+  bool get canShowOnlineStatus => _serverFeatures.showOnline;
+  bool get isServerForcePreventScreenshot =>
+      _serverFeatures.forcePreventScreenshot;
+  bool get isServerForcePreventScreenRecording =>
+      _serverFeatures.forcePreventScreenRecording;
+  bool get isServerForceScreenSecurity => _serverFeatures.forceScreenSecurity;
+  List<ServerUser> get serverUsers => List.unmodifiable(_serverUsers);
+  List<String> get contacts => List.unmodifiable(_contacts);
+
+  /// 返回指定用户的实时在线状态；当未连接服务器、管理员关闭「显示在线状态」或未知时返回 null。
+  bool? isPeerOnline(String peer) {
+    if (!_connected ||
+        !_serverFeatures.showOnline ||
+        isGroupConversation(peer)) {
+      return null;
+    }
+    if (peer == username) return true;
+    return _peerOnline[peer];
+  }
+
+  List<Message> messagesOf(String peer) => _conversations[peer] ?? const [];
+  bool hasMoreHistory(String peer) => _hasMoreHistory[peer] ?? false;
+
+  GroupInfo? groupOf(String convId) {
+    if (!isGroupConversation(convId)) return null;
+    return _groups[groupIdOf(convId)];
+  }
+
+  String conversationTitle(String convId) {
+    if (isGroupConversation(convId)) {
+      return _groups[groupIdOf(convId)]?.name ?? '群聊';
+    }
+    return convId;
+  }
+
+  String lastPreviewOf(String peer) {
+    final msgs = _conversations[peer];
+    if (msgs != null && msgs.isNotEmpty) {
+      final last = msgs.last;
+      if (isGroupConversation(peer) && !last.outgoing && last.sender != null) {
+        return '${last.sender}: ${last.previewText}';
+      }
+      return last.previewText;
+    }
+    return _lastPreviews[peer] ?? '';
+  }
+
+  DateTime? lastTimeOf(String peer) {
+    final msgs = _conversations[peer];
+    if (msgs != null && msgs.isNotEmpty) {
+      return msgs.last.time;
+    }
+    return _lastTimes[peer];
+  }
+
+  int unreadCountOf(String peer) => _unreadCounts[peer] ?? 0;
+
+  void markConversationRead(String peer) {
+    if (_unreadCounts.remove(peer) != null) {
+      notifyListeners();
+    }
+  }
+
+  @visibleForTesting
+  int get lockedPendingCount => _lockedPendingMessages.length;
+
+  @visibleForTesting
+  int get cachedPreviewCount => _lastPreviews.length;
+
+  /// 读取「自动登录」勾选偏好（网页版默认关闭）。
+  static Future<bool> readAutoLoginPref() async {
+    final v = await _storage.read(key: _autoLoginKey);
+    if (v == null) return false;
+    return v == 'true';
+  }
+
+  static Future<void> saveAutoLoginPref(bool value) async {
+    await _storage.write(key: _autoLoginKey, value: value ? 'true' : 'false');
+  }
+
+  /// 读取上次登录填写的非敏感回填信息（服务器地址与用户名，不含令牌）。
+  static Future<({String? base, String? username})> readLastLoginHints() async {
+    final base =
+        await _storage.read(key: _lastServerKey) ??
+        await _storage.read(key: _baseKey);
+    final user =
+        await _storage.read(key: _lastUserKey) ??
+        await _storage.read(key: _userKey);
+    return (base: base, username: user);
+  }
+
+  /// 读取本地保存的服务端会话（不打开加密库，冷启动先引导解锁）。
+  static Future<SavedSessionInfo?> readSavedSession() async {
+    final token = await _storage.read(key: _tokenKey);
+    final username = await _storage.read(key: _userKey);
+    final base = await _storage.read(key: _baseKey);
+    if (token == null || username == null || base == null) return null;
+    Api.serverBase(base);
+    return SavedSessionInfo(
+      base: base,
+      username: username,
+      token: token,
+      autoLogin: true,
+    );
+  }
+
+  /// 仅向服务端认证；当 [autoLogin] == true 时将 token 写入持久化存储，
+  /// 当 [autoLogin] == false 时绝不落盘 token（仅存内存），确保清后台/强杀进程后立即退出登录。
+  static Future<SavedSessionInfo> authenticateAndSave(
+    String base,
+    String username,
+    String password, {
+    bool autoLogin = true,
+  }) async {
+    final api = await Api.login(base, username, password);
+    await saveAutoLoginPref(autoLogin);
+    await _storage.write(key: _lastServerKey, value: base);
+    await _storage.write(key: _lastUserKey, value: username);
+    if (autoLogin) {
+      await _storage.delete(key: _tokenKey);
+      await _storage.write(key: _userKey, value: username);
+      await _storage.write(key: _baseKey, value: base);
+      await _storage.write(key: _tokenKey, value: api.token);
+    } else {
+      await clearSavedSession();
+    }
+    return SavedSessionInfo(
+      base: base,
+      username: username,
+      token: api.token,
+      autoLogin: autoLogin,
+    );
+  }
+
+  /// 以锁定态创建客户端（冷启动用）：不触碰本地密钥与数据库，仅保持 WebSocket 监听以在锁屏期间弹出无内容泄露的新消息通知。
+  static Future<ChatClient> createLocked({
+    required String base,
+    required String username,
+    required String token,
+    bool autoLogin = true,
+  }) async {
+    final client = ChatClient(base, username);
+    client._api = Api(base, token);
+    client._autoLogin = autoLogin;
+    client._isLocked = true;
+    client._prefs = await VaultManager.instance.loadPrefs(client.storageId);
+    NotificationService.instance.enabled = client._prefs.notificationsEnabled;
+    unawaited(client._connectWs());
+    return client;
+  }
+
+  /// 使用已解锁的 [VaultSession] 初始化并打开完整客户端。
+  static Future<ChatClient> openUnlocked({
+    required String base,
+    required String username,
+    required String token,
+    required VaultSession vaultSession,
+    bool allowOffline = true,
+    bool autoLogin = true,
+  }) async {
+    final client = ChatClient(base, username);
+    client._autoLogin = autoLogin;
+    try {
+      await client._setupUnlocked(
+        Api(base, token),
+        vaultSession,
+        allowOffline: allowOffline,
+      );
+      return client;
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await clearSavedSession();
+      }
+      await client.lock(disconnectWs: true);
+      client.dispose();
+      rethrow;
+    } catch (_) {
+      await client.lock(disconnectWs: true);
+      client.dispose();
+      rethrow;
+    }
+  }
+
+  Future<void> _setupUnlocked(
+    Api api,
+    VaultSession vaultSession, {
+    required bool allowOffline,
+  }) async {
+    _api = api;
+    await api.verifyWebScreenPolicy();
+    _vaultSession = vaultSession;
+    _isLocked = false;
+    _pausedAt = null;
+    SignalStoreKeyRing.setKey(vaultSession.signalSubkey);
+    _prefs = await VaultManager.instance.loadPrefs(storageId);
+    NotificationService.instance.enabled = _prefs.notificationsEnabled;
+    _crypto = await CryptoSession.create(username, storageId: storageId);
+    _db = await ChatDatabase.open(
+      storageId,
+      dbSubkey: vaultSession.dbSubkey,
+      dbSubkeyHex: vaultSession.dbSubkeyHex,
+    );
+    await _loadHistorySummary();
+    await _drainLockedPendingMessages();
+    if (allowOffline) {
+      // 本地解锁完成后立即进入主页，公钥同步与群组拉取在后台异步执行，避免网络不通时卡在解锁页
+      unawaited(_syncInitialOnline());
+      if (!_connected || _channel == null) {
+        unawaited(_connectWs());
+      }
+    } else {
+      await _syncKeys();
+      unawaited(
+        refreshGroups()
+            .catchError((Object e) {
+              debugPrint('初始化刷新群组失败: $e');
+            })
+            .whenComplete(() {
+              unawaited(
+                refreshServerDirectory().catchError((Object e) {
+                  debugPrint('初始化刷新服务器成员/在线状态失败: $e');
+                }),
+              );
+            }),
+      );
+      if (!_connected || _channel == null) {
+        await _connectWs();
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> _drainLockedPendingMessages() async {
+    if (_isLocked) return;
+    if (_lockedPendingMessages.isNotEmpty) {
+      final entries = _lockedPendingMessages.entries.toList();
+      final futures = <Future<void>>[];
+      var interruptedByLock = false;
+      for (final entry in entries) {
+        if (_isLocked || _disposed) {
+          interruptedByLock = true;
+          break;
+        }
+        final msgKey = entry.key;
+        final msg = entry.value;
+        final from = msg['from'];
+        final ct = msg['ciphertext'];
+        if (from is! String || ct is! String || from.isEmpty || ct.isEmpty) {
+          _lockedPendingMessages.remove(msgKey);
+          continue;
+        }
+        final queueKey =
+            (msg['group_id'] is String &&
+                (msg['group_id'] as String).isNotEmpty)
+            ? 'group:${msg['group_id']}'
+            : from;
+        futures.add(
+          _enqueueInbound(queueKey, () async {
+            if (_isLocked || _disposed) {
+              interruptedByLock = true;
+              return;
+            }
+            await _decryptAndStore(from, ct, msg, suppressNotification: true);
+            if (!_isLocked && !_disposed) {
+              _lockedPendingMessages.remove(msgKey);
+            } else {
+              interruptedByLock = true;
+            }
+          }),
+        );
+      }
+      if (futures.isNotEmpty) {
+        await Future.wait(futures);
+      }
+      if (interruptedByLock || _isLocked) {
+        _lockedPendingOverflow = true;
+        return;
+      }
+    }
+    if (_lockedPendingOverflow) {
+      _lockedPendingOverflow = false;
+      if (_connected && _channel != null) {
+        try {
+          _channel!.sink.add(jsonEncode({'type': 'sync_pending'}));
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> _syncInitialOnline() async {
+    try {
+      await _syncKeys();
+      await refreshGroups();
+      await refreshServerDirectory();
+    } on ApiException catch (e) {
+      if (e.isUnauthorized) {
+        await clearSavedSession();
+        _reconnecting = false;
+        _error = '登录已过期，请重新登录';
+        notifyListeners();
+        return;
+      }
+      if (e.statusCode == 426) {
+        _handleUpgradeRequired(e.serverDetail);
+        return;
+      }
+      debugPrint('后台同步公钥/群组失败（重连后将自动重试）: $e');
+    } catch (e) {
+      debugPrint('离线启动（将后台重连）: $e');
+    }
+  }
+
+  /// 更新本地安全锁与通知偏好。
+  Future<void> updatePrefs(VaultPrefs next) async {
+    _prefs = next;
+    NotificationService.instance.enabled = next.notificationsEnabled;
+    await VaultManager.instance.savePrefs(storageId, next);
+    notifyListeners();
+  }
+
+  /// 锁定客户端：关闭数据库连接并擦除内存密钥；
+  /// 默认保持 WebSocket 连接存活（仅持服务端 token、无任何本地解密密钥），以便锁屏期间仍可收到无内容泄露的新消息通知。
+  /// 登出、清除数据或销毁客户端时传 [disconnectWs] = true 彻底断开连接。
+  Future<void> lock({bool disconnectWs = false}) async {
+    if (_isLocked && _vaultSession == null && _db == null && !disconnectWs) {
+      return;
+    }
+    _sessionGeneration++;
+    _isLocked = true;
+    _autoLockTimer?.cancel();
+    _pendingGroupDeliveries.clear();
+    _keySyncPendingFull = false;
+    _keySyncPendingReplenish = false;
+
+    if (disconnectWs) {
+      _heartbeatTimer?.cancel();
+      _reconnectTimer?.cancel();
+      _resumeProbeTimer?.cancel();
+      _connected = false;
+      _reconnecting = false;
+      _upgradeRequired = false;
+      _lockedPendingMessages.clear();
+      _serverFeatures = const ServerFeatures();
+      _serverConfigLoaded = false;
+
+      final sub = _wsSub;
+      _wsSub = null;
+      if (sub != null) {
+        unawaited(sub.cancel().catchError((_) {}));
+      }
+      final ch = _channel;
+      _channel = null;
+      if (ch != null) {
+        unawaited(ch.sink.close().catchError((_) {}));
+      }
+    }
+
+    for (final c in _pendingSends.values) {
+      if (!c.isCompleted) {
+        c.completeError(Exception('应用已锁定，请先解锁'));
+      }
+    }
+    _pendingSends.clear();
+
+    final db = _db;
+    _db = null;
+    if (db != null) {
+      try {
+        await db.lock().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
+
+    _crypto = null;
+    _conversations.clear();
+    _lastPreviews.clear();
+    _lastTimes.clear();
+    _unreadCounts.clear();
+    _contacts.clear();
+    _groups.clear();
+    _serverUsers.clear();
+    _peerOnline.clear();
+    _pendingIdentityChange.clear();
+    _pendingIdentityBundles.clear();
+    _loadedPeers.clear();
+    _hasMoreHistory.clear();
+    _attachmentCache.clear();
+    _lastKeyChecked.clear();
+    _recentReceivedMsgIds.clear();
+
+    SignalStoreKeyRing.clearKey();
+    _vaultSession?.lock();
+    _vaultSession = null;
+    notifyListeners();
+  }
+
+  /// 从锁定态使用新解包出的 [VaultSession] 恢复运行。
+  Future<void> unlockWithSession(VaultSession session) async {
+    if (_disposed || _api == null) return;
+    await _setupUnlocked(_api!, session, allowOffline: true);
+  }
+
+  /// App 进入后台/失焦/托盘隐藏时调用：
+  /// - 若「热启动免验证」关闭（默认）：立即锁定，清零内存密钥并关闭数据库；
+  /// - 若「热启动免验证」开启：保持解锁态，并按可选的 [autoLockSeconds] 兜底超时调度锁定。
+  void onAppPaused() {
+    if (_disposed) return;
+    NotificationService.instance.isAppForeground = false;
+    _pausedAt = DateTime.now();
+    _autoLockTimer?.cancel();
+    if (_isLocked) return;
+    if (!_prefs.skipUnlockOnWarmStart) {
+      unawaited(lock());
+      return;
+    }
+    final secs = _prefs.autoLockSeconds;
+    if (secs == 0) {
+      unawaited(lock());
+    } else if (secs > 0) {
+      _autoLockTimer = Timer(Duration(seconds: secs), () {
+        if (!_disposed &&
+            !_isLocked &&
+            !NotificationService.instance.isAppForeground) {
+          unawaited(lock());
+        }
+      });
+    }
+  }
+
+  /// App 进程即将分离退出时调用：若未开启自动登录，尽力吊销服务端令牌。
+  void onAppDetached() {
+    if (_disposed) return;
+    if (!_autoLogin && _api != null) {
+      unawaited(_api!.logout());
+    }
+    onAppPaused();
+  }
+
+  /// App 回到前台/从托盘恢复时调用：
+  /// 1. 若「热启动免验证」关闭且尚未锁定，立即锁定以确保热启动必进解锁页；
+  /// 2. 若「热启动免验证」开启但后台时长超过兜底超时，同样锁定；
+  /// 3. 自动检测网络状态：未连接立即重连，半开连接 3 秒无 pong 立即重连。
+  Future<void> onAppResumed() async {
+    if (_disposed) return;
+    NotificationService.instance.isAppForeground = true;
+    _autoLockTimer?.cancel();
+
+    final pausedAt = _pausedAt;
+    _pausedAt = null;
+    // 仅当确实经历过后台暂停/隐藏（pausedAt != null）时才执行热启动锁定；
+    // Face ID / 系统权限框 / 控制中心等仅触发 inactive -> resumed 的系统覆盖层不得误锁。
+    if (!_isLocked && pausedAt != null) {
+      if (!_prefs.skipUnlockOnWarmStart) {
+        await lock();
+      } else if (_prefs.autoLockSeconds >= 0) {
+        final elapsed = DateTime.now().difference(pausedAt).inSeconds;
+        if (elapsed >= _prefs.autoLockSeconds) {
+          await lock();
+        }
+      }
+    }
+
+    if (_kickedByOtherDevice) return;
+
+    // 切回前台时重置 HTTP 连接池，避免 iOS/Android 复用陈旧半开连接
+    _api?.resetHttpClient();
+
+    if (!_connected || _channel == null) {
+      await reconnectNow();
+      return;
+    }
+
+    // 切后台后移动系统常遗留半开 TCP 连接：立刻发送 ping 探活，3 秒内未回 pong 则强制重连
+    final activeCh = _channel;
+    final probeSentAt = DateTime.now();
+    _resumeProbeTimer?.cancel();
+    try {
+      activeCh?.sink.add(jsonEncode({'type': 'ping'}));
+    } catch (_) {
+      if (activeCh != null) _handleDisconnect(activeCh);
+      return;
+    }
+    _resumeProbeTimer = Timer(_resumeProbeTimeout, () {
+      if (_disposed || _kickedByOtherDevice) return;
+      if (!identical(_channel, activeCh)) return;
+      final last = _lastPongAt;
+      if (last == null || last.isBefore(probeSentAt)) {
+        debugPrint('切回前台探活超时，判定为半开连接并自动重连');
+        _reconnectAttempt = 0;
+        _handleDisconnect(activeCh!);
+      }
+    });
+  }
+
+  /// 串行单飞执行密钥同步/预钥补充，杜绝并发 `generateBundle()` 竞态覆写本地预钥元数据。
+  Future<void> _runSerializedKeySync({required bool full}) async {
+    if (_disposed || _isLocked || _crypto == null || _api == null) return;
+    if (full) {
+      _keySyncPendingFull = true;
+    } else {
+      _keySyncPendingReplenish = true;
+    }
+    final existing = _keySyncInFlight;
+    if (existing != null) {
+      await existing;
+      return;
+    }
+    final runner = () async {
+      Object? lastFullError;
+      StackTrace? lastFullStack;
+      while (!_disposed &&
+          !_isLocked &&
+          (_keySyncPendingFull || _keySyncPendingReplenish)) {
+        final runFull = _keySyncPendingFull;
+        _keySyncPendingFull = false;
+        _keySyncPendingReplenish = false;
+        if (runFull) {
+          try {
+            await _syncKeysOnce();
+            lastFullError = null;
+            lastFullStack = null;
+          } catch (e, st) {
+            lastFullError = e;
+            lastFullStack = st;
+            debugPrint('密钥同步失败: $e');
+          }
+        } else {
+          await _replenishPreKeyOnce();
+        }
+      }
+      if (full && lastFullError != null) {
+        Error.throwWithStackTrace(lastFullError, lastFullStack!);
+      }
+    }();
+    _keySyncInFlight = runner;
+    try {
+      await runner;
+    } catch (_) {
+      if (full) rethrow;
+    } finally {
+      if (identical(_keySyncInFlight, runner)) {
+        _keySyncInFlight = null;
+      }
+    }
+  }
+
+  Future<void> _syncKeys() => _runSerializedKeySync(full: true);
+
+  Future<void> _syncKeysOnce() async {
+    final startGen = _sessionGeneration;
+    final api = _api;
+    final crypto = _crypto;
+    if (_disposed || _isLocked || crypto == null || api == null) return;
+    final counts = await api.getPreKeyCount();
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+    if (counts == null) {
+      // 旧版服务端无 /api/keys-count，直接上传完整公钥包
+      final bundle = await crypto.generateBundle();
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      await api.uploadKeys(bundle);
+      _keysUploaded = true;
+      return;
+    }
+    final replenish = await crypto.generateReplenishBundleIfNeeded(
+      serverEcCount: counts.ecPrekeyCount,
+      serverKyberCount: counts.kyberPrekeyCount,
+    );
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+    if (replenish != null) {
+      await api.uploadKeys(replenish);
+    } else if (!_keysUploaded) {
+      // 首次同步时确保 capabilities 与当前签名预钥已在服务端登记（不额外生成 OPK）
+      final bundle = await crypto.generateBundle(
+        ecOpkCount: 0,
+        kyberOpkCount: 0,
+      );
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      await api.uploadKeys(bundle);
+    }
+    _keysUploaded = true;
+  }
+
+  /// 登出：仅吊销服务端令牌、清理登录态与原服务器强制策略并锁定擦除内存密钥；保留加密后的本地记录与密钥。
+  Future<void> logout() async {
+    final api = _api;
+    if (api != null) {
+      await api.logout();
+    }
+    await lock(disconnectWs: true);
+    try {
+      await clearSavedSession();
+    } catch (e) {
+      debugPrint('清理登录态失败: $e');
+    }
+  }
+
+  /// 尽力清理服务端会话元数据（退出所有已加入群聊并清空未投递密文），供解锁页重置数据时调用。
+  Future<void> clearServerConversationsQuietly() async {
+    _lockedPendingMessages.clear();
+    _leftGroupIds.clear();
+    final api = _api;
+    if (api == null) return;
+    try {
+      await api.clearServerConversations();
+    } catch (e) {
+      debugPrint('清理服务端会话元数据失败: $e');
+    }
+  }
+
+  /// 危险操作：彻底物理删除该用户的本地聊天数据库、保险库元数据、快捷解锁槽和全部 Signal 密钥，
+  /// 并同步退出服务端已加入的所有群聊、清空未投递离线消息，确保不保留任何先前群聊与私人聊天名称。
+  /// 各步骤独立容错执行，避免 Windows 文件句柄占用导致后续密钥与会话未清理；返回过程中收集到的错误列表。
+  Future<List<String>> wipeLocalData() async {
+    final errors = <String>[];
+    final api = _api;
+    // 先清空本地数据库全部消息行，防止极端情况下 Windows 文件锁导致旧库残留历史会话名
+    final db = _db;
+    if (db != null) {
+      try {
+        await db.clearAllMessages();
+      } catch (e) {
+        debugPrint('清空本地消息表失败: $e');
+      }
+    }
+    // 在吊销令牌前先退出服务端所有群聊并清空未投递密文队列，防止重新登录后复活旧群聊与私聊联系人名称
+    if (api != null) {
+      try {
+        await api.clearServerConversations();
+      } catch (e) {
+        debugPrint('清理服务端群聊与待投递消息失败: $e');
+        errors.add('同步清理服务端群聊记录失败（若当前离线，重连后可能需要手动退群）');
+      }
+      await api.logout();
+    }
+    _leftGroupIds.clear();
+    try {
+      await lock(disconnectWs: true);
+    } catch (e) {
+      debugPrint('清除数据前锁定失败: $e');
+      errors.add('锁定本地会话失败');
+    }
+    try {
+      await ChatDatabase.deleteDatabaseFiles(storageId);
+    } catch (e) {
+      debugPrint('删除聊天数据库文件失败: $e');
+      errors.add('删除本地聊天数据库失败');
+    }
+    try {
+      await VaultManager.instance.wipeVault(storageId);
+    } catch (e) {
+      debugPrint('删除本地保险库元数据失败: $e');
+      errors.add('删除本地保险库密钥失败');
+    }
+    try {
+      await wipeUserKeys(storageId);
+    } catch (e) {
+      debugPrint('删除 Signal 密钥失败: $e');
+      errors.add('删除 Signal 密钥失败');
+    }
+    try {
+      await clearSavedSession();
+    } catch (e) {
+      debugPrint('清理登录态失败: $e');
+      errors.add('清理保存的登录状态失败');
+    }
+    return errors;
+  }
+
+  /// 清除保存的登录状态（登出）。
+  static Future<void> clearSavedSession() async {
+    await _storage.delete(key: _tokenKey);
+    await _storage.delete(key: _userKey);
+    await _storage.delete(key: _baseKey);
+  }
+
+  /// HTTP 426 或 WS 4426/upgrade_required 统一收口：停止重连并断开现有 WS，防止半状态不一致。
+  void _handleUpgradeRequired(String? detail) {
+    _upgradeRequired = true;
+    _reconnecting = false;
+    _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _connected = false;
+    _error = '该账号要求系统级屏幕保护，请使用原生客户端登录';
+    final sub = _wsSub;
+    _wsSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel().catchError((_) {}));
+    }
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      unawaited(ch.sink.close().catchError((_) {}));
+    }
+    if (!_isLocked) unawaited(lock());
+    notifyListeners();
+  }
+
+  /// 立即触发重连（UI 手动重试、切回前台恢复或重新接管用）。
+  /// 注意：不预先清零 `_upgradeRequired`，仅当新连接真正收到服务端 `auth_ok` 时才清除。
+  Future<void> reconnectNow() async {
+    if (_disposed || _connected) return;
+    _reconnectTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _reconnectAttempt = 0;
+    _kickedByOtherDevice = false;
+    _reconnecting = true;
+    if (!_upgradeRequired) {
+      _error = null;
+    }
+    notifyListeners();
+    await _connectWs();
+  }
+
+  /// 发送前若未连接（且非被踢/锁定），自动尝试重连并短暂等待 auth_ok（单飞锁防并发覆盖 _authOkCompleter）。
+  Future<void> _ensureConnected() async {
+    if (_isLocked) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    if (_connected && _channel != null) return;
+    if (_kickedByOtherDevice) {
+      throw Exception('该账号已在其他设备登录，请先点击顶部横幅重新接管');
+    }
+    if (_upgradeRequired) {
+      throw Exception(_error ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用');
+    }
+    final existing = _ensuringConnection;
+    if (existing != null) {
+      return existing;
+    }
+    final task = () async {
+      final waiter = Completer<void>();
+      _authOkCompleter = waiter;
+      await reconnectNow();
+      if (_connected && _channel != null) return;
+      try {
+        await waiter.future.timeout(const Duration(seconds: 5));
+      } catch (_) {
+        if (!_connected || _channel == null) {
+          throw Exception('当前未连接到服务器，自动重连未成功，请检查网络后重试');
+        }
+      }
+    }();
+    _ensuringConnection = task;
+    try {
+      await task;
+    } finally {
+      if (identical(_ensuringConnection, task)) {
+        _ensuringConnection = null;
+      }
+    }
+  }
+
+  Future<void> _connectWs() async {
+    if (_disposed || _api == null) return;
+    _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    await _wsSub?.cancel();
+    _wsSub = null;
+    try {
+      await _channel?.sink.close();
+    } catch (_) {}
+    _channel = null;
+
+    final socketUri = _api!.socketUri;
+    try {
+      // 不再把 token 放在 URL query 中，避免落入 Nginx / CDN 访问日志
+      final channel = WebSocketChannel.connect(socketUri);
+      _channel = channel;
+      _lastPongAt = DateTime.now();
+
+      _wsSub = channel.stream.listen(
+        _handleIncoming,
+        onDone: () => _handleDisconnect(channel),
+        onError: (_) => _handleDisconnect(channel),
+      );
+
+      // 仅声明浏览器实际支持的能力。
+      channel.sink.add(
+        jsonEncode({
+          'type': 'auth',
+          'token': _api!.token,
+          'client_version': kAppVersion,
+          'client_caps': Api.clientCapabilities,
+        }),
+      );
+    } catch (e) {
+      debugPrint('WebSocket 连接失败: $e');
+      _connected = false;
+      _scheduleReconnect();
+      notifyListeners();
+    }
+  }
+
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(_heartbeatInterval, (_) {
+      if (_disposed || !_connected || _channel == null) return;
+      final last = _lastPongAt;
+      if (last != null && DateTime.now().difference(last) > _heartbeatTimeout) {
+        debugPrint('WebSocket 心跳超时，主动重连');
+        _handleDisconnect(_channel!);
+        return;
+      }
+      try {
+        _channel?.sink.add(jsonEncode({'type': 'ping'}));
+      } catch (_) {
+        if (_channel != null) _handleDisconnect(_channel!);
+      }
+    });
+  }
+
+  void _handleDisconnect(WebSocketChannel channel) {
+    if (!identical(_channel, channel)) return;
+    final closeCode = channel.closeCode;
+    _heartbeatTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _connected = false;
+    _channel = null;
+    _peerOnline.clear();
+    for (final c in _pendingSends.values) {
+      if (!c.isCompleted) {
+        c.completeError(Exception('连接已断开，请重试'));
+      }
+    }
+    _pendingSends.clear();
+
+    if (!_disposed) {
+      if (closeCode == 4000) {
+        _kickedByOtherDevice = true;
+        _reconnecting = false;
+        _error = '账号已在其他设备登录';
+      } else if (closeCode == 4401) {
+        _reconnecting = false;
+        _error = '登录已过期，请重新登录';
+      } else if (closeCode == 4426 || _upgradeRequired) {
+        _handleUpgradeRequired(null);
+        return;
+      } else {
+        _scheduleReconnect();
+      }
+    }
+    notifyListeners();
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed) return;
+    _reconnectTimer?.cancel();
+    _reconnecting = true;
+    final delaySec = min(30, 1 << min(_reconnectAttempt + 1, 5));
+    _reconnectAttempt++;
+    _reconnectTimer = Timer(Duration(seconds: delaySec), () async {
+      if (_disposed || _connected) return;
+      if (!_isLocked && !_keysUploaded) {
+        try {
+          await _syncKeys();
+        } on ApiException catch (e) {
+          if (e.isUnauthorized) {
+            _reconnecting = false;
+            _error = '登录已过期，请重新登录';
+            notifyListeners();
+            return;
+          }
+        } catch (_) {}
+      }
+      await _connectWs();
+    });
+  }
+
+  void _handleIncoming(dynamic data) {
+    if (_disposed) return;
+    _lastPongAt = DateTime.now();
+    _resumeProbeTimer?.cancel();
+    Map<String, dynamic> msg;
+    try {
+      final decoded = jsonDecode(data as String);
+      if (decoded is! Map<String, dynamic>) return;
+      msg = decoded;
+    } catch (_) {
+      return;
+    }
+
+    final type = msg['type'];
+    if (type == 'auth_ok') {
+      _connected = true;
+      _reconnecting = false;
+      _kickedByOtherDevice = false;
+      _upgradeRequired = false;
+      _reconnectAttempt = 0;
+      _error = null;
+      _startHeartbeat();
+      if (msg.containsKey('show_users') ||
+          msg.containsKey('show_online') ||
+          msg.containsKey('force_screen_security') ||
+          msg.containsKey('force_prevent_screenshot') ||
+          msg.containsKey('force_prevent_screen_recording')) {
+        _applyServerFeatures(
+          ServerFeatures.fromJson(msg),
+          triggerRefresh: false,
+        );
+      }
+      final waiter = _authOkCompleter;
+      _authOkCompleter = null;
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.complete();
+      }
+      if (!_isLocked) {
+        unawaited(
+          _syncKeys().catchError((Object e) {
+            debugPrint('重连后同步公钥失败: $e');
+          }),
+        );
+        unawaited(
+          refreshGroups()
+              .catchError((Object e) {
+                debugPrint('重连后刷新群组失败: $e');
+              })
+              .whenComplete(() {
+                unawaited(
+                  refreshServerDirectory().catchError((Object e) {
+                    debugPrint('重连后刷新服务器成员/在线状态失败: $e');
+                  }),
+                );
+              }),
+        );
+      }
+      notifyListeners();
+      return;
+    }
+    if (type == 'presence') {
+      if (!_serverFeatures.showOnline || _isLocked) return;
+      final targetUser = msg['username'];
+      final online = msg['online'];
+      if (targetUser is String && targetUser.isNotEmpty && online is bool) {
+        _peerOnline[targetUser] = online;
+        final idx = _serverUsers.indexWhere((u) => u.username == targetUser);
+        if (idx >= 0) {
+          _serverUsers[idx] = _serverUsers[idx].copyWith(online: online);
+        } else if (_serverFeatures.showUsers) {
+          unawaited(refreshServerDirectory().catchError((_) {}));
+        }
+        notifyListeners();
+      }
+      return;
+    }
+    if (type == 'server_config') {
+      _applyServerFeatures(
+        ServerFeatures.fromJson(msg),
+        triggerRefresh: !_isLocked,
+      );
+      return;
+    }
+    if (type == 'users_updated') {
+      if (!_isLocked && _serverFeatures.showUsers) {
+        unawaited(
+          refreshServerDirectory().catchError((Object e) {
+            debugPrint('收到成员变更通知后刷新失败: $e');
+          }),
+        );
+      }
+      return;
+    }
+    if (type == 'pong') {
+      return;
+    }
+    if (type == 'sent') {
+      final id = msg['id'] as String?;
+      if (id != null) {
+        final c = _pendingSends.remove(id);
+        if (c != null && !c.isCompleted) c.complete();
+      }
+      return;
+    }
+    if (type == 'error') {
+      final code = msg['code'] as String?;
+      final id = msg['id'] as String?;
+      final detail = msg['detail']?.toString() ?? '服务端错误';
+      if (code == 'upgrade_required') {
+        _handleUpgradeRequired(detail);
+        return;
+      }
+      if (id != null) {
+        final c = _pendingSends.remove(id);
+        if (c != null && !c.isCompleted) c.completeError(Exception(detail));
+      }
+      return;
+    }
+    if (type == 'group_updated') {
+      if (!_isLocked) {
+        unawaited(
+          refreshGroups().catchError((Object e) {
+            debugPrint('收到群成员变更通知后刷新群组失败: $e');
+          }),
+        );
+      }
+      return;
+    }
+    if (type == 'prekeys_low') {
+      if (!_isLocked) {
+        unawaited(
+          _replenishPreKeyIfNeeded().catchError((Object e) {
+            debugPrint('收到 prekeys_low 后补充预钥失败: $e');
+          }),
+        );
+      }
+      return;
+    }
+    if (type == 'message') {
+      // 兼容旧服务端（不发 auth_ok 直接发消息的场景）
+      if (!_connected) {
+        _connected = true;
+        _reconnecting = false;
+        _reconnectAttempt = 0;
+        _startHeartbeat();
+      }
+      final incomingGroupId = msg['group_id'] as String?;
+      if (incomingGroupId != null && _leftGroupIds.contains(incomingGroupId)) {
+        // 已退出群聊的消息：即使处于锁屏态也直接忽略并 ACK，不入库、不弹任何通知
+        _sendAck(msg['id']);
+        return;
+      }
+      if (_isLocked) {
+        // 锁定态：不解密、不 ACK，仅记录待解锁后处理（带容量上限防止恶意刷爆内存），并弹出无发送者/无内容的隐私通知
+        final msgKey = msg['id']?.toString() ?? _genId();
+        final isNew = !_lockedPendingMessages.containsKey(msgKey);
+        if (isNew &&
+            _lockedPendingMessages.length >= maxLockedPendingMessages) {
+          _lockedPendingMessages.remove(_lockedPendingMessages.keys.first);
+          _lockedPendingOverflow = true;
+        }
+        _lockedPendingMessages[msgKey] = msg;
+        if (isNew) {
+          unawaited(
+            NotificationService.instance.showMessageNotification(
+              forceShow: true,
+            ),
+          );
+        }
+        return;
+      }
+      final fromUser = msg['from'];
+      final ctStr = msg['ciphertext'];
+      if (fromUser is! String ||
+          ctStr is! String ||
+          fromUser.isEmpty ||
+          ctStr.isEmpty) {
+        return;
+      }
+      final queueKey =
+          (msg['group_id'] is String && (msg['group_id'] as String).isNotEmpty)
+          ? 'group:${msg['group_id']}'
+          : fromUser;
+      unawaited(
+        _enqueueInbound(queueKey, () => _decryptAndStore(fromUser, ctStr, msg)),
+      );
+    }
+  }
+
+  /// 按会话/联系人粒度串行执行整条入站处理链（去重 -> 解密 -> 群校验 -> 入库 -> ACK -> 通知），
+  /// 防止并发消息导致重复落库、乱序或并发弹窗竞态。
+  Future<void> _enqueueInbound(String key, Future<void> Function() task) {
+    final prev = _inboundQueues[key] ?? Future<void>.value();
+    final completer = Completer<void>();
+    final next = prev.then((_) => completer.future);
+    _inboundQueues[key] = next;
+    return prev.then((_) async {
+      try {
+        await task();
+      } finally {
+        completer.complete();
+        if (identical(_inboundQueues[key], next)) {
+          _inboundQueues.remove(key);
+        }
+      }
+    });
+  }
+
+  void _sendAck(dynamic msgId) {
+    if (msgId == null || !_connected) return;
+    try {
+      _channel?.sink.add(
+        jsonEncode({
+          'type': 'ack',
+          'ids': [msgId],
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _decryptAndStore(
+    String from,
+    String ciphertext,
+    Map<String, dynamic> raw, {
+    bool suppressNotification = false,
+  }) async {
+    final startGen = _sessionGeneration;
+    if (_isLocked || _crypto == null || _db == null) return;
+    bool isStillActive() =>
+        !_disposed &&
+        !_isLocked &&
+        _db != null &&
+        startGen == _sessionGeneration;
+
+    final rawMsgId = raw['id']?.toString();
+    if (rawMsgId != null && _recentReceivedMsgIds.contains(rawMsgId)) {
+      _sendAck(raw['id']);
+      return;
+    }
+    try {
+      final plaintext = await _crypto!.decrypt(from, ciphertext);
+      if (!isStillActive()) return;
+      final payload = MessagePayload.decode(plaintext);
+      if (payload.isGroup) {
+        final gid = payload.groupId!;
+        final outerGid = raw['group_id'] as String?;
+        if (outerGid != null && outerGid.isNotEmpty && outerGid != gid) {
+          // 外层帧 group_id 与加密信封内 group_id 不一致，拒绝伪造群消息并 ACK 丢弃
+          debugPrint('拒绝外层 group_id($outerGid) 与内层($gid) 不一致的消息');
+          if (isStillActive()) _sendAck(raw['id']);
+          return;
+        }
+        final convId = 'group:$gid';
+        if (_leftGroupIds.contains(gid)) {
+          // 已退出该群聊：彻底丢弃，不写入数据库、不恢复会话、不弹通知，并 ACK 删除服务端密文
+          if (isStillActive()) _sendAck(raw['id']);
+          return;
+        }
+        var group = _groups[gid];
+        if (group == null || !group.members.contains(from)) {
+          final api = _api;
+          if (api == null) return;
+          try {
+            final fetched = await api.getGroup(gid);
+            if (!isStillActive()) return;
+            if (!fetched.members.contains(username)) {
+              _leftGroupIds.add(gid);
+              await _purgeGroupLocally(gid);
+              if (isStillActive()) _sendAck(raw['id']);
+              return;
+            }
+            _groups[gid] = fetched;
+            group = fetched;
+          } on ApiException catch (e) {
+            if (e.statusCode == 403 || e.statusCode == 404) {
+              _leftGroupIds.add(gid);
+              await _purgeGroupLocally(gid);
+              if (isStillActive()) _sendAck(raw['id']);
+              return;
+            }
+            debugPrint('校验群成员身份失败($gid): $e');
+            return;
+          } catch (e) {
+            debugPrint('校验群成员身份异常($gid): $e');
+            return;
+          }
+        }
+        if (!group.members.contains(from)) {
+          debugPrint('拒绝非群成员 $from 伪造群 $gid 的消息');
+          if (isStillActive()) _sendAck(raw['id']);
+          return;
+        }
+        final dbRaw = MessagePayload.attachSender(plaintext, from);
+        final incomingMsg = Message.fromPayload(
+          peer: convId,
+          payload: payload,
+          outgoing: false,
+          time: DateTime.now(),
+          senderOverride: from,
+        );
+        if (!isStillActive()) return;
+        await _add(incomingMsg, rawForDb: dbRaw);
+        if (!isStillActive()) return;
+        if (!suppressNotification) {
+          unawaited(
+            NotificationService.instance.showMessageNotification(
+              conversationId: convId,
+            ),
+          );
+        }
+      } else {
+        final incomingMsg = Message.fromPayload(
+          peer: from,
+          payload: payload,
+          outgoing: false,
+          time: DateTime.now(),
+        );
+        if (!isStillActive()) return;
+        await _add(incomingMsg, rawForDb: plaintext);
+        if (!isStillActive()) return;
+        if (!suppressNotification) {
+          unawaited(
+            NotificationService.instance.showMessageNotification(
+              conversationId: from,
+            ),
+          );
+        }
+      }
+      if (rawMsgId != null) {
+        _recentReceivedMsgIds.add(rawMsgId);
+        while (_recentReceivedMsgIds.length > _maxRecentMsgIds) {
+          _recentReceivedMsgIds.remove(_recentReceivedMsgIds.first);
+        }
+      }
+      // 仅在本地 DB 落盘完成且会话未锁定/切换后才 ACK，彻底杜绝 lock() 竞态丢消息
+      if (isStillActive()) {
+        _sendAck(raw['id']);
+      }
+      // 若一次性预钥被消费，后台补充上传新预钥
+      unawaited(
+        _replenishPreKeyIfNeeded().catchError((Object e) {
+          debugPrint('后台补充预钥失败: $e');
+        }),
+      );
+    } on LibSignalException catch (e) {
+      debugPrint('解密失败 code=${e.code}: ${e.message}');
+      if (e.code == LibSignalErrorCode.duplicatedMessage) {
+        if (isStillActive()) _sendAck(raw['id']);
+        return;
+      }
+      if (e.code == LibSignalErrorCode.untrustedIdentity) {
+        // S-11: 严禁在用户核对安全码确认前自动 resetSession 或覆盖已信任身份公钥；
+        // 仅拉取最新公钥包待核对并提示用户，不发 ACK 保留密文。
+        final hasNewServerKey = await _preparePendingIdentityChange(from);
+        if (!isStillActive()) return;
+        if (hasNewServerKey) {
+          _addSystemNotice(from, '对方安全码已变更，请先核对安全码确认后再继续聊天。');
+        } else {
+          _addSystemNotice(from, '对方设备密钥尚未同步，请让对方重新登录后再试。');
+        }
+      } else if (e.code == LibSignalErrorCode.invalidSession ||
+          e.code == LibSignalErrorCode.sessionNotFound) {
+        final crypto = _crypto;
+        if (!isStillActive() || crypto == null) return;
+        await crypto.resetSession(from);
+        if (!isStillActive()) return;
+        _addSystemNotice(from, '收到一条暂时无法解密的消息，正在重新同步加密会话。');
+      } else {
+        if (isStillActive()) {
+          _addSystemNotice(from, '收到一条暂时无法解密的消息，稍后可重试。');
+        }
+      }
+    } catch (e) {
+      debugPrint('解密异常: $e');
+      if (isStillActive()) {
+        _addSystemNotice(from, '消息解密遇到临时异常，稍后可重试。');
+      }
+    }
+  }
+
+  Future<void> _replenishPreKeyIfNeeded() => _runSerializedKeySync(full: false);
+
+  Future<void> _replenishPreKeyOnce() async {
+    final startGen = _sessionGeneration;
+    final api = _api;
+    final crypto = _crypto;
+    if (_disposed || _isLocked || api == null || crypto == null) return;
+    try {
+      final counts = await api.getPreKeyCount();
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      if (counts == null) {
+        final before = await crypto.identityStore.loadBundleMeta();
+        final after = await crypto.generateBundle(
+          ecOpkCount: 0,
+          kyberOpkCount: 0,
+        );
+        if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+        if (before == null || before['prekey_id'] != after['prekey_id']) {
+          await api.uploadKeys(after);
+        }
+        return;
+      }
+      final replenish = await crypto.generateReplenishBundleIfNeeded(
+        serverEcCount: counts.ecPrekeyCount,
+        serverKyberCount: counts.kyberPrekeyCount,
+      );
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      if (replenish != null) {
+        await api.uploadKeys(replenish);
+      }
+    } catch (e) {
+      debugPrint('补充预钥失败: $e');
+    }
+  }
+
+  /// 检查对方身份公钥是否确实变更：先调用只读身份接口避免浪费对方 OPK，确认变更后再拉取完整公钥包。
+  Future<bool> _preparePendingIdentityChange(String peer) async {
+    try {
+      final api = _api;
+      final crypto = _crypto;
+      if (api == null || crypto == null || _isLocked) return false;
+      final idInfo = await api.fetchIdentityOnly(peer);
+      if (_isLocked || _crypto == null) return false;
+      if (idInfo != null && await crypto.verifyIdentity(peer, idInfo)) {
+        return false;
+      }
+      final bundle = await api.fetchKeys(peer);
+      if (_isLocked || _crypto == null) return false;
+      if (await crypto.verifyIdentity(peer, bundle)) {
+        return false;
+      }
+      final peerIdentity = PublicKey.deserialize(
+        bytes: base64Decode(bundle['identity_pub'] as String),
+      );
+      _pendingIdentityBundles[peer] = bundle;
+      _pendingIdentityChange[peer] = await crypto.safetyNumberWithKey(
+        peer,
+        peerIdentity,
+      );
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('获取新身份钥失败: $e');
+      return false;
+    }
+  }
+
+  /// 在会话中插入一条系统提示（非加密，仅本地显示，不落库）。
+  void _addSystemNotice(String peer, String text) {
+    _conversations
+        .putIfAbsent(peer, () => [])
+        .add(
+          Message(
+            peer: peer,
+            text: text,
+            outgoing: false,
+            time: DateTime.now(),
+          ),
+        );
+    _lastPreviews[peer] = text;
+    _bumpContact(peer);
+    notifyListeners();
+  }
+
+  /// 清理单个群聊在本地内存与数据库中的全部会话痕迹。
+  Future<void> _purgeGroupLocally(String groupId) async {
+    final convId = 'group:$groupId';
+    _groups.remove(groupId);
+    _contacts.remove(convId);
+    _conversations.remove(convId);
+    _lastPreviews.remove(convId);
+    _lastTimes.remove(convId);
+    _unreadCounts.remove(convId);
+    _loadedPeers.remove(convId);
+    _hasMoreHistory.remove(convId);
+    final db = _db;
+    if (db != null) {
+      try {
+        await db.deletePeerMessages(convId);
+      } catch (e) {
+        debugPrint('删除群聊本地消息失败($groupId): $e');
+      }
+    }
+  }
+
+  /// 刷新当前用户所在的群组列表，并移除已退出或已解散的本地群聊记录。
+  Future<void> refreshGroups() async {
+    final startGen = _sessionGeneration;
+    if (_disposed || _isLocked || _api == null) return;
+    final list = await _api!.listGroups();
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+    final activeIds = <String>{};
+    for (final g in list) {
+      activeIds.add(g.id);
+      _leftGroupIds.remove(g.id);
+      _groups[g.id] = g;
+      if (!_contacts.contains(g.conversationId)) {
+        _contacts.add(g.conversationId);
+      }
+    }
+    final staleGroupIds = <String>{
+      ..._groups.keys.where((gid) => !activeIds.contains(gid)),
+      ..._contacts
+          .where(isGroupConversation)
+          .map(groupIdOf)
+          .where((gid) => !activeIds.contains(gid)),
+    };
+    for (final gid in staleGroupIds) {
+      _leftGroupIds.add(gid);
+      await _purgeGroupLocally(gid);
+    }
+    notifyListeners();
+    if (!_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
+  }
+
+  void _applyServerFeatures(
+    ServerFeatures next, {
+    required bool triggerRefresh,
+  }) {
+    final prev = _serverFeatures;
+    _serverConfigLoaded = true;
+    _serverFeatures = next;
+    if (next.forcePreventScreenshot || next.forcePreventScreenRecording) {
+      _handleUpgradeRequired(null);
+      return;
+    }
+    if (!next.showUsers) {
+      _serverUsers.clear();
+    }
+    if (!next.showOnline) {
+      _peerOnline.clear();
+      for (var i = 0; i < _serverUsers.length; i++) {
+        _serverUsers[i] = _serverUsers[i].copyWith(clearOnline: true);
+      }
+    }
+    notifyListeners();
+
+    if (!triggerRefresh || _isLocked) return;
+    if (next.showUsers &&
+        (!prev.showUsers ||
+            _serverUsers.isEmpty ||
+            (next.showOnline && !prev.showOnline))) {
+      unawaited(
+        refreshServerDirectory().catchError((Object e) {
+          debugPrint('刷新服务器成员列表失败: $e');
+        }),
+      );
+    } else if (!next.showUsers &&
+        next.showOnline &&
+        (!prev.showOnline || prev.showUsers)) {
+      unawaited(
+        syncKnownPeersPresence().catchError((Object e) {
+          debugPrint('同步联系人在线状态失败: $e');
+        }),
+      );
+    }
+  }
+
+  List<String> _collectKnownPeers() {
+    final set = <String>{};
+    for (final c in _contacts) {
+      if (!isGroupConversation(c) && c.trim().isNotEmpty && c != username) {
+        set.add(c.trim());
+      }
+    }
+    for (final g in _groups.values) {
+      for (final m in g.members) {
+        if (m.trim().isNotEmpty && m != username) {
+          set.add(m.trim());
+        }
+      }
+    }
+    return set.toList();
+  }
+
+  /// 当关闭服务器成员列表但开启在线状态时，仅向服务器订阅并查询本地已知联系人/群成员的在线状态。
+  Future<void> syncKnownPeersPresence() async {
+    if (_disposed || _isLocked || _api == null) return;
+    final peers = _collectKnownPeers();
+    if (_connected && _channel != null) {
+      try {
+        _channel!.sink.add(
+          jsonEncode({'type': 'watch_presence', 'usernames': peers}),
+        );
+      } catch (_) {}
+    }
+    if (!_serverFeatures.showOnline) {
+      if (_peerOnline.isNotEmpty) {
+        _peerOnline.clear();
+        notifyListeners();
+      }
+      return;
+    }
+    if (peers.isEmpty) {
+      if (_peerOnline.isNotEmpty) {
+        _peerOnline.clear();
+        notifyListeners();
+      }
+      return;
+    }
+    final res = await _api!.fetchPresence(peers);
+    if (_disposed || _isLocked) return;
+    if (!res.showOnline) {
+      _applyServerFeatures(
+        ServerFeatures(
+          showUsers: _serverFeatures.showUsers,
+          showOnline: false,
+          forcePreventScreenshot: _serverFeatures.forcePreventScreenshot,
+          forcePreventScreenRecording:
+              _serverFeatures.forcePreventScreenRecording,
+        ),
+        triggerRefresh: false,
+      );
+      return;
+    }
+    _peerOnline
+      ..clear()
+      ..addAll(res.presence);
+    notifyListeners();
+  }
+
+  /// 同步服务器功能开关，并按开关拉取服务器成员列表或已知联系人在线状态。
+  Future<void> refreshServerDirectory() async {
+    final api = _api;
+    if (_disposed || api == null) return;
+    final seq = ++_directoryRefreshSeq;
+    final config = await api.getServerConfig();
+    if (_disposed || seq != _directoryRefreshSeq) return;
+    _applyServerFeatures(config, triggerRefresh: false);
+    if (_isLocked) return;
+
+    if (config.showUsers) {
+      try {
+        final result = await api.fetchServerUsers();
+        if (_disposed || _isLocked || seq != _directoryRefreshSeq) return;
+        _applyServerFeatures(
+          ServerFeatures(
+            showUsers: result.features.showUsers,
+            showOnline: result.features.showOnline,
+            forcePreventScreenshot: result.features.forcePreventScreenshot,
+            forcePreventScreenRecording:
+                result.features.forcePreventScreenRecording,
+          ),
+          triggerRefresh: false,
+        );
+        _serverUsers
+          ..clear()
+          ..addAll(result.users);
+        _peerOnline.clear();
+        if (result.features.showOnline) {
+          for (final u in result.users) {
+            if (u.online != null) {
+              _peerOnline[u.username] = u.online!;
+            }
+          }
+        }
+        notifyListeners();
+      } on ApiException catch (e) {
+        if (_disposed || _isLocked || seq != _directoryRefreshSeq) return;
+        if (e.statusCode == 403) {
+          _applyServerFeatures(
+            ServerFeatures(
+              showUsers: false,
+              showOnline: _serverFeatures.showOnline,
+              forcePreventScreenshot: config.forcePreventScreenshot,
+              forcePreventScreenRecording: config.forcePreventScreenRecording,
+            ),
+            triggerRefresh: false,
+          );
+          if (_serverFeatures.showOnline) {
+            await syncKnownPeersPresence();
+          }
+          return;
+        }
+        rethrow;
+      }
+    } else if (config.showOnline) {
+      await syncKnownPeersPresence();
+    }
+  }
+
+  /// 创建新群组。
+  Future<GroupInfo> createGroup(String name, List<String> members) async {
+    final g = await _api!.createGroup(name, members);
+    _leftGroupIds.remove(g.id);
+    _groups[g.id] = g;
+    _bumpContact(g.conversationId);
+    notifyListeners();
+    if (!_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
+    return g;
+  }
+
+  /// 邀请新成员加入群组。
+  Future<GroupInfo> addGroupMember(
+    String groupId,
+    String memberUsername,
+  ) async {
+    final g = await _api!.addGroupMember(groupId, memberUsername);
+    _groups[g.id] = g;
+    notifyListeners();
+    if (!_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
+    return g;
+  }
+
+  /// 退出群组并彻底移除本地会话与历史消息，后续不再接收该群任何消息。
+  Future<void> leaveGroup(String groupId) async {
+    await _api!.leaveGroup(groupId);
+    _leftGroupIds.add(groupId);
+    await _purgeGroupLocally(groupId);
+    notifyListeners();
+  }
+
+  /// 下载并端到端解密视频/文件附件（带 32MB LRU 内存缓存，后台 Isolate 解密，自动兼容 v1/v2）。
+  Future<Uint8List> downloadAndDecryptAttachment(Message msg) async {
+    final attId = msg.attachmentId;
+    final key = msg.attachmentKey;
+    final nonce = msg.attachmentNonce;
+    if (attId == null || key == null || nonce == null) {
+      throw Exception('文件信息不完整，无法下载');
+    }
+    final cached = _attachmentCache.get(attId);
+    if (cached != null) return cached;
+
+    final ciphertext = await _api!.downloadAttachment(attId);
+    final plaintext = await decryptAttachmentBytesAutoAsync(
+      ciphertext: ciphertext,
+      keyBase64: key,
+      nonceBase64: nonce,
+    );
+    _attachmentCache.put(attId, plaintext);
+    return plaintext;
+  }
+
+  String _shortBytesHash(List<int> bytes) {
+    final digest = const crypto_dart.DartSha256().hashSync(bytes).bytes;
+    final buf = StringBuffer();
+    for (final b in digest.take(12)) {
+      buf.write(b.toRadixString(16).padLeft(2, '0'));
+    }
+    return buf.toString();
+  }
+
+  void _putPendingGroupDelivery(String key, _PendingGroupDelivery entry) {
+    _pendingGroupDeliveries.remove(key);
+    _pendingGroupDeliveries[key] = entry;
+    while (_pendingGroupDeliveries.length > _maxPendingGroupDeliveries) {
+      _pendingGroupDeliveries.remove(_pendingGroupDeliveries.keys.first);
+    }
+  }
+
+  /// 发送文本消息（支持单聊与群聊，群聊重试自动跳过已送达成员）。
+  Future<void> send(String target, String text) async {
+    final group = groupOf(target);
+    final wire = MessagePayload.encodeText(
+      text,
+      groupId: group?.id,
+      groupName: group?.name,
+    );
+    final localRaw = group == null
+        ? wire
+        : MessagePayload.attachSender(wire, username);
+    final msg = Message(
+      peer: target,
+      text: text,
+      outgoing: true,
+      time: DateTime.now(),
+      kind: MessageKind.text,
+      sender: username,
+    );
+    if (group == null) {
+      await _encryptAndSend(target, wire, localRaw, msg);
+      return;
+    }
+    final cacheKey = '$target|text|${_shortBytesHash(utf8.encode(text))}';
+    final cached = _pendingGroupDeliveries[cacheKey] ?? _PendingGroupDelivery();
+    _putPendingGroupDelivery(cacheKey, cached);
+    try {
+      await _encryptAndSend(
+        target,
+        wire,
+        localRaw,
+        msg,
+        deliveredMembers: cached.delivered,
+      );
+      _pendingGroupDeliveries.remove(cacheKey);
+    } on IdentityChangedException {
+      rethrow;
+    } catch (_) {
+      if (cached.delivered.isEmpty) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+      rethrow;
+    }
+  }
+
+  /// 发送图片消息（支持单聊与群聊，群聊重试自动跳过已送达成员）。
+  Future<void> sendImage(
+    String target,
+    Uint8List imageBytes, {
+    String mime = 'image/jpeg',
+    String? name,
+  }) async {
+    final group = groupOf(target);
+    final wire = MessagePayload.encodeImage(
+      bytes: imageBytes,
+      mime: mime,
+      name: name,
+      groupId: group?.id,
+      groupName: group?.name,
+    );
+    final localRaw = group == null
+        ? wire
+        : MessagePayload.attachSender(wire, username);
+    final msg = Message(
+      peer: target,
+      text: '[图片]',
+      outgoing: true,
+      time: DateTime.now(),
+      kind: MessageKind.image,
+      sender: username,
+      imageBytes: imageBytes,
+      imageMime: mime,
+      imageName: name,
+    );
+    if (group == null) {
+      await _encryptAndSend(target, wire, localRaw, msg);
+      return;
+    }
+    final cacheKey =
+        '$target|img|${imageBytes.length}|${_shortBytesHash(imageBytes)}';
+    final cached = _pendingGroupDeliveries[cacheKey] ?? _PendingGroupDelivery();
+    _putPendingGroupDelivery(cacheKey, cached);
+    try {
+      await _encryptAndSend(
+        target,
+        wire,
+        localRaw,
+        msg,
+        deliveredMembers: cached.delivered,
+      );
+      _pendingGroupDeliveries.remove(cacheKey);
+    } on IdentityChangedException {
+      rethrow;
+    } catch (_) {
+      if (cached.delivered.isEmpty) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+      rethrow;
+    }
+  }
+
+  /// 发送视频消息（先在本地 AES-256-GCM-SIV 加密上传密文，再经 Signal 发送密钥与指针）。
+  Future<void> sendVideo(
+    String target,
+    Uint8List videoBytes, {
+    required String name,
+    String mime = 'video/mp4',
+  }) {
+    return _sendEncryptedAttachment(
+      target: target,
+      bytes: videoBytes,
+      isVideo: true,
+      name: name,
+      mime: mime,
+    );
+  }
+
+  /// 发送通用文件消息（同样全链路端到端加密）。
+  Future<void> sendFile(
+    String target,
+    Uint8List fileBytes, {
+    required String name,
+    String mime = 'application/octet-stream',
+  }) {
+    return _sendEncryptedAttachment(
+      target: target,
+      bytes: fileBytes,
+      isVideo: false,
+      name: name,
+      mime: mime,
+    );
+  }
+
+  Future<void> _sendEncryptedAttachment({
+    required String target,
+    required Uint8List bytes,
+    required bool isVideo,
+    required String name,
+    required String mime,
+  }) async {
+    await _ensureConnected();
+    if (bytes.isEmpty) {
+      throw Exception('文件为空，无法发送');
+    }
+    if (bytes.length > MessagePayload.maxAttachmentBytes) {
+      throw Exception('文件超过 50 MB 限制');
+    }
+
+    final api = _api;
+    if (_disposed || _isLocked || api == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    final group = groupOf(target);
+    final cacheKey =
+        '$target|bytes|${isVideo ? "v" : "f"}|$name|${bytes.length}|${_shortBytesHash(bytes)}';
+    var cached = group != null ? _pendingGroupDeliveries[cacheKey] : null;
+    if (cached == null || cached.attId == null) {
+      final enc = await encryptAttachmentBytesAsync(bytes);
+      if (_disposed || _isLocked) {
+        throw Exception('应用已锁定，请先解锁');
+      }
+      final attId = await api.uploadAttachment(
+        enc.ciphertext,
+        targetUsername: group == null ? target : null,
+        targetGroupId: group?.id,
+      );
+      _attachmentCache.put(attId, bytes);
+      cached = _PendingGroupDelivery(
+        attId: attId,
+        key: enc.keyBase64,
+        nonce: enc.nonceBase64,
+        size: bytes.length,
+        encVersion: 1,
+      );
+      if (group != null) {
+        _putPendingGroupDelivery(cacheKey, cached);
+      }
+    }
+    final wire = MessagePayload.encodeAttachment(
+      isVideo: isVideo,
+      attachmentId: cached.attId!,
+      key: cached.key!,
+      nonce: cached.nonce!,
+      encVersion: cached.encVersion ?? 1,
+      name: name,
+      mime: mime,
+      size: cached.size ?? bytes.length,
+      groupId: group?.id,
+      groupName: group?.name,
+    );
+    final localRaw = group == null
+        ? wire
+        : MessagePayload.attachSender(wire, username);
+    final msg = Message(
+      peer: target,
+      text: isVideo ? '[视频] $name' : '[文件] $name',
+      outgoing: true,
+      time: DateTime.now(),
+      kind: isVideo ? MessageKind.video : MessageKind.file,
+      sender: username,
+      imageMime: mime,
+      imageName: name,
+      attachmentId: cached.attId,
+      attachmentKey: cached.key,
+      attachmentNonce: cached.nonce,
+      fileSize: cached.size,
+    );
+    try {
+      await _encryptAndSend(
+        target,
+        wire,
+        localRaw,
+        msg,
+        deliveredMembers: group != null ? cached.delivered : null,
+      );
+      if (group != null) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+    } on IdentityChangedException {
+      rethrow;
+    } catch (_) {
+      if (group != null && cached.delivered.isEmpty) {
+        _pendingGroupDeliveries.remove(cacheKey);
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _encryptAndSend(
+    String target,
+    String wirePayload,
+    String localRawForDb,
+    Message localMsg, {
+    Set<String>? deliveredMembers,
+  }) async {
+    await _ensureConnected();
+    final startGen = _sessionGeneration;
+    try {
+      if (isGroupConversation(target)) {
+        final gid = groupIdOf(target);
+        // 发送群消息前先同步服务端最新成员列表，避免向已退群成员发送密文
+        GroupInfo group;
+        try {
+          group = await _api!.getGroup(gid);
+          if (_disposed || _isLocked || startGen != _sessionGeneration) {
+            throw StateError('会话已锁定或已关闭');
+          }
+          if (!group.members.contains(username)) {
+            _leftGroupIds.add(gid);
+            await _purgeGroupLocally(gid);
+            notifyListeners();
+            throw Exception('你已不在该群聊中，无法发送消息');
+          }
+          _groups[gid] = group;
+        } on ApiException catch (e) {
+          if (_disposed || _isLocked || startGen != _sessionGeneration) {
+            throw StateError('会话已锁定或已关闭');
+          }
+          if (e.statusCode == 403 || e.statusCode == 404) {
+            _leftGroupIds.add(gid);
+            await _purgeGroupLocally(gid);
+            notifyListeners();
+            throw Exception('你已不在该群聊中，无法发送消息');
+          }
+          rethrow;
+        }
+        final others = group.members.where((m) => m != username).toList();
+        if (others.isEmpty) {
+          throw Exception('群内没有其他成员');
+        }
+        final failedPeers = <String>[];
+        var sentCount = deliveredMembers?.length ?? 0;
+        for (final member in others) {
+          if (_disposed || _isLocked || startGen != _sessionGeneration) {
+            throw StateError('会话已锁定或已关闭');
+          }
+          if (deliveredMembers != null && deliveredMembers.contains(member)) {
+            continue;
+          }
+          try {
+            await _sendToSinglePeer(member, wirePayload, groupId: gid);
+            deliveredMembers?.add(member);
+            sentCount++;
+          } on IdentityChangedException {
+            rethrow;
+          } catch (e) {
+            debugPrint('群消息发给 $member 失败: $e');
+            failedPeers.add(member);
+          }
+        }
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw StateError('会话已锁定或已关闭');
+        }
+        if (sentCount == 0) {
+          throw Exception(
+            '发送失败，以下成员尚未完成密钥初始化（请让对方先登录一次）：${failedPeers.join("、")}',
+          );
+        }
+        await _add(localMsg, rawForDb: localRawForDb);
+        if (failedPeers.isNotEmpty &&
+            !_disposed &&
+            !_isLocked &&
+            startGen == _sessionGeneration) {
+          _addSystemNotice(
+            target,
+            '以下成员暂未完成密钥初始化，本次消息未送达：${failedPeers.join("、")}',
+          );
+        }
+      } else {
+        await _sendToSinglePeer(target, wirePayload);
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw StateError('会话已锁定或已关闭');
+        }
+        await _add(localMsg, rawForDb: localRawForDb);
+      }
+    } on IdentityChangedException catch (e) {
+      // 记下待核对状态与对应公钥包，供 UI 弹窗核对与确认
+      final crypto = _crypto;
+      if (_disposed || _isLocked || crypto == null) rethrow;
+      final peerIdentity = PublicKey.deserialize(
+        bytes: base64Decode(e.bundle['identity_pub'] as String),
+      );
+      _pendingIdentityBundles[e.peer] = e.bundle;
+      _pendingIdentityChange[e.peer] = await crypto.safetyNumberWithKey(
+        e.peer,
+        peerIdentity,
+      );
+      if (!_disposed && !_isLocked) {
+        notifyListeners();
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _sendToSinglePeer(
+    String to,
+    String wirePayload, {
+    String? groupId,
+  }) async {
+    final startGen = _sessionGeneration;
+    final crypto = _crypto;
+    final api = _api;
+    if (_disposed || _isLocked || crypto == null || api == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+
+    final hasSess = await crypto.hasSession(to);
+    final lastChecked = _lastKeyChecked[to];
+    final needKeyCheck =
+        !hasSess ||
+        lastChecked == null ||
+        DateTime.now().difference(lastChecked) > _keyCheckTtl;
+
+    if (needKeyCheck) {
+      if (!hasSess) {
+        final bundle = await api.fetchKeys(to);
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw Exception('应用已锁定，请先解锁');
+        }
+        if (!await crypto.verifyIdentity(to, bundle)) {
+          throw IdentityChangedException(to, bundle);
+        }
+        await crypto.establishSession(to, bundle);
+      } else {
+        // S-04: 已有会话时仅调用只读身份接口核验指纹，绝不消耗对方 OPK 池；
+        // 若旧版服务端返回 null 或身份公钥变化，再拉取完整预钥包。
+        final idInfo = await api.fetchIdentityOnly(to);
+        if (_disposed || _isLocked || startGen != _sessionGeneration) {
+          throw Exception('应用已锁定，请先解锁');
+        }
+        if (idInfo != null) {
+          if (!await crypto.verifyIdentity(to, idInfo)) {
+            final fullBundle = await api.fetchKeys(to);
+            throw IdentityChangedException(to, fullBundle);
+          }
+        }
+      }
+      _lastKeyChecked[to] = DateTime.now();
+    }
+
+    if (_disposed || _isLocked || startGen != _sessionGeneration) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    final b64 = await crypto.encrypt(to, wirePayload);
+    final channel = _channel;
+    if (_disposed ||
+        _isLocked ||
+        startGen != _sessionGeneration ||
+        channel == null) {
+      throw Exception('连接已断开或应用已锁定，请重试');
+    }
+
+    final msgId = _genId();
+    final sentCompleter = Completer<void>();
+    _pendingSends[msgId] = sentCompleter;
+
+    try {
+      final frame = <String, dynamic>{
+        'type': 'message',
+        'to': to,
+        'id': msgId,
+        'ciphertext': b64,
+      };
+      if (groupId != null) {
+        frame['group_id'] = groupId;
+      }
+      channel.sink.add(jsonEncode(frame));
+      await sentCompleter.future.timeout(
+        _sendAckTimeout,
+        onTimeout: () {
+          _pendingSends.remove(msgId);
+          throw TimeoutException('服务器未响应，请检查网络');
+        },
+      );
+    } catch (e) {
+      _pendingSends.remove(msgId);
+      rethrow;
+    }
+  }
+
+  /// 用户核对安全码后接受新身份钥并重建会话，同时通知服务端补发因未信任而暂留的离线密文。
+  Future<void> acceptIdentityChange(String peer) async {
+    final startGen = _sessionGeneration;
+    final api = _api;
+    final crypto = _crypto;
+    if (_disposed || _isLocked || api == null || crypto == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    final bundle = _pendingIdentityBundles[peer] ?? await api.fetchKeys(peer);
+    if (_disposed || _isLocked || startGen != _sessionGeneration) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    await crypto.acceptIdentityChange(peer, bundle);
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+    _pendingIdentityBundles.remove(peer);
+    _pendingIdentityChange.remove(peer);
+    _lastKeyChecked[peer] = DateTime.now();
+    final channel = _channel;
+    if (_connected && channel != null) {
+      try {
+        channel.sink.add(jsonEncode({'type': 'sync_pending'}));
+      } catch (_) {}
+    }
+    notifyListeners();
+  }
+
+  /// 拒绝身份钥变化。
+  void rejectIdentityChange(String peer) {
+    _pendingIdentityBundles.remove(peer);
+    _pendingIdentityChange.remove(peer);
+    notifyListeners();
+  }
+
+  /// 某联系人的待核对安全码，无则 null。
+  String? pendingSafetyNumber(String peer) => _pendingIdentityChange[peer];
+
+  /// 手动添加联系人（会话列表用）。
+  void addContact(String name) {
+    if (!_contacts.contains(name)) {
+      _contacts.insert(0, name);
+      notifyListeners();
+      if (!isGroupConversation(name) &&
+          !_isLocked &&
+          _serverFeatures.showOnline &&
+          !_serverFeatures.showUsers) {
+        unawaited(syncKnownPeersPresence().catchError((_) {}));
+      }
+    }
+  }
+
+  void _bumpContact(String peer) {
+    final isNew = !_contacts.contains(peer);
+    _contacts.remove(peer);
+    _contacts.insert(0, peer);
+    if (isNew &&
+        !isGroupConversation(peer) &&
+        !_isLocked &&
+        _serverFeatures.showOnline &&
+        !_serverFeatures.showUsers) {
+      unawaited(syncKnownPeersPresence().catchError((_) {}));
+    }
+  }
+
+  /// 仅供单元测试注入模拟的 WebSocket JSON 帧。
+  @visibleForTesting
+  void debugInjectWsFrame(String rawJson) {
+    _handleIncoming(rawJson);
+  }
+
+  /// 与 [peer] 的安全码（60 位数字），需已建立会话（有对方身份钥）。
+  Future<String> safetyNumber(String peer) async {
+    final crypto = _crypto;
+    if (_disposed || _isLocked || crypto == null) {
+      throw Exception('应用已锁定，请先解锁');
+    }
+    final peerIdentity = await crypto.identityStore.getIdentity(
+      ProtocolAddress(name: peer, deviceId: 1),
+    );
+    if (peerIdentity == null) {
+      throw Exception('尚未与该联系人建立加密连接，请先互发一条消息后再查看安全码');
+    }
+    final fp = Fingerprint(
+      iterations: 5200,
+      version: 2,
+      localIdentifier: Uint8List.fromList(utf8.encode(username)),
+      localPublicKey: crypto.identity.publicKey,
+      remoteIdentifier: Uint8List.fromList(utf8.encode(peer)),
+      remotePublicKey: peerIdentity.serialize(),
+    );
+    return fp.displayString();
+  }
+
+  Future<void> _add(Message m, {String? rawForDb}) async {
+    final db = _db;
+    if (_disposed || _isLocked || db == null) return;
+    final startGen = _sessionGeneration;
+    final insertedId = await db.insertMessage(
+      peer: m.peer,
+      outgoing: m.outgoing,
+      text: rawForDb ?? m.text,
+    );
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+    final stored = Message(
+      dbId: insertedId,
+      peer: m.peer,
+      text: m.text,
+      outgoing: m.outgoing,
+      time: m.time,
+      kind: m.kind,
+      sender: m.sender,
+      imageBytes: m.imageBytes,
+      imageMime: m.imageMime,
+      imageName: m.imageName,
+      attachmentId: m.attachmentId,
+      attachmentKey: m.attachmentKey,
+      attachmentNonce: m.attachmentNonce,
+      fileSize: m.fileSize,
+    );
+    _append(stored);
+  }
+
+  void _append(Message m) {
+    _conversations.putIfAbsent(m.peer, () => []).add(m);
+    _lastPreviews[m.peer] =
+        (isGroupConversation(m.peer) && !m.outgoing && m.sender != null)
+        ? '${m.sender}: ${m.previewText}'
+        : m.previewText;
+    _lastTimes[m.peer] = m.time;
+    final viewingThisChat =
+        NotificationService.instance.isAppForeground &&
+        NotificationService.instance.activeConversationId == m.peer;
+    if (!m.outgoing && !viewingThisChat) {
+      _unreadCounts[m.peer] = (_unreadCounts[m.peer] ?? 0) + 1;
+    }
+    _bumpContact(m.peer);
+    notifyListeners();
+  }
+
+  /// 启动时仅加载会话列表与每个联系人的最后一条摘要，避免把全部历史图片一次性读入内存。
+  Future<void> _loadHistorySummary() async {
+    final db = _db;
+    if (_disposed || _isLocked || db == null) return;
+    final startGen = _sessionGeneration;
+    final peers = await db.getPeers();
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+    for (final peer in peers) {
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      if (!_contacts.contains(peer)) _contacts.add(peer);
+      final last = await db.loadLastMessage(peer);
+      if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+      if (last != null) {
+        final payload = MessagePayload.decode(last.text);
+        if (payload.isGroup && !_groups.containsKey(payload.groupId!)) {
+          _groups[payload.groupId!] = GroupInfo(
+            id: payload.groupId!,
+            name: payload.groupName ?? '群聊',
+            createdBy: '',
+            members: [username],
+          );
+        }
+        final preview = payload.isImage
+            ? '[图片]'
+            : payload.isVideo
+            ? '[视频] ${payload.imageName ?? ''}'
+            : payload.isFile
+            ? '[文件] ${payload.imageName ?? ''}'
+            : payload.text;
+        _lastPreviews[peer] =
+            (isGroupConversation(peer) &&
+                !last.outgoing &&
+                payload.sender != null)
+            ? '${payload.sender}: $preview'
+            : preview;
+        _lastTimes[peer] = last.time;
+      }
+    }
+  }
+
+  /// 进入聊天页时按需加载最近一页历史消息。
+  Future<void> ensureMessagesLoaded(String peer) async {
+    final db = _db;
+    if (_loadedPeers.contains(peer) || _disposed || _isLocked || db == null) {
+      return;
+    }
+    final startGen = _sessionGeneration;
+    _loadedPeers.add(peer);
+    final stored = await db.loadMessages(peer, limit: _pageSize);
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
+    _hasMoreHistory[peer] = stored.length >= _pageSize;
+    final loaded = stored
+        .map(
+          (m) => Message.fromPayload(
+            dbId: m.id,
+            peer: m.peer,
+            payload: MessagePayload.decode(m.text),
+            outgoing: m.outgoing,
+            time: m.time,
+          ),
+        )
+        .toList();
+    // 合并加载前可能刚收到的内存新消息（去重）
+    final existing = _conversations[peer] ?? const <Message>[];
+    final loadedIds = loaded.map((e) => e.dbId).whereType<int>().toSet();
+    final extra = existing
+        .where((m) => m.dbId == null || !loadedIds.contains(m.dbId))
+        .toList();
+    _conversations[peer] = [...loaded, ...extra];
+    notifyListeners();
+  }
+
+  /// 向上翻页加载更早的历史消息，返回是否还有更早消息。
+  Future<bool> loadMoreMessages(String peer) async {
+    final db = _db;
+    if (_disposed || _isLocked || db == null) return false;
+    final current = _conversations[peer];
+    if (current == null || current.isEmpty) return false;
+    final oldestId = current
+        .map((m) => m.dbId)
+        .whereType<int>()
+        .fold<int?>(
+          null,
+          (minId, id) => minId == null || id < minId ? id : minId,
+        );
+    if (oldestId == null) return false;
+
+    final startGen = _sessionGeneration;
+    final older = await db.loadMessages(
+      peer,
+      limit: _pageSize,
+      beforeId: oldestId,
+    );
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return false;
+    _hasMoreHistory[peer] = older.length >= _pageSize;
+    if (older.isNotEmpty) {
+      final decoded = older
+          .map(
+            (m) => Message.fromPayload(
+              dbId: m.id,
+              peer: m.peer,
+              payload: MessagePayload.decode(m.text),
+              outgoing: m.outgoing,
+              time: m.time,
+            ),
+          )
+          .toList();
+      _conversations[peer] = [...decoded, ...current];
+      notifyListeners();
+    }
+    return _hasMoreHistory[peer] ?? false;
+  }
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    if (!_autoLogin && _api != null) {
+      unawaited(_api!.logout());
+    }
+    _api?.close();
+    _heartbeatTimer?.cancel();
+    _reconnectTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _autoLockTimer?.cancel();
+    _wsSub?.cancel();
+    _channel?.sink.close();
+    _db?.lock();
+    _attachmentCache.clear();
+    SignalStoreKeyRing.clearKey();
+    _vaultSession?.lock();
+    _vaultSession = null;
+    for (final c in _pendingSends.values) {
+      if (!c.isCompleted) {
+        c.completeError(Exception('客户端已关闭'));
+      }
+    }
+    _pendingSends.clear();
+    _lockedPendingMessages.clear();
+    super.dispose();
+  }
+
+  String _genId() {
+    final r = Random.secure();
+    return '${DateTime.now().microsecondsSinceEpoch}-${r.nextInt(0xFFFFFF)}';
+  }
+}

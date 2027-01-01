@@ -27,11 +27,10 @@
 ```
 
 - `e2ee_app/`：Flutter 聊天客户端（Android / iOS / Windows）
+- `e2ee_web/`：独立浏览器客户端（Flutter Web，IndexedDB 本地加密存储与宽屏两列布局）
 - `e2ee_admin/`：Windows 远程服务器管理端（SSH 直连图形化管理）
 - `server/`：FastAPI 服务端（登录/登出、公钥包、WebSocket 转发、离线暂存与清理）
 - `server/deploy/`：Nginx、systemd 与部署脚本
-- `e2ee_client/`：（已废弃）早期命令行客户端原型，不再维护，请使用 `e2ee_app/`
-- `e2ee_prototype/`：早期加密验证原型
 - `.github/workflows/release.yml`：GitHub Actions 三平台自动构建与发布
 
 ## 快速使用
