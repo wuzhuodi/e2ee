@@ -90,6 +90,8 @@
       if (!res.ok) return;
       const data = await res.json();
       if (!data) return;
+      const versionEl = document.getElementById("release-version");
+      if (versionEl && data.tag_name) versionEl.textContent = `最新正式版 ${data.tag_name}`;
 
       if (dateEl && data.published_at) {
         const d = new Date(data.published_at);

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>E2EE App — 基于 Signal 协议的开源自托管端到端加密聊天应用</title>
-  <meta name="description" content="基于 Signal 协议（X3DH + Double Ratchet + Kyber 后量子）的跨平台自托管端到端加密聊天应用，支持 Android / iOS / Windows 客户端与 Windows SSH 远程管理端。" />
+  <meta name="description" content="基于 Signal 协议的自托管端到端加密聊天应用，支持 Android、iOS、Windows 和 Web，提供 Windows SSH 远程管理端和 Web 部署指南。" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -50,7 +50,7 @@
             <span class="gradient-text">完全交还给终端设备</span>
           </h1>
           <p class="hero-lead">
-            <strong>E2EE App</strong> 是一款开源、可自托管的端到端加密聊天应用。支持 1 对 1 与小规模群聊、加密图片/视频/文件传输，覆盖 Android、iOS 与 Windows，并配套 Windows SSH 远程服务器管理端。
+            <strong>E2EE App</strong> 是一款开源、可自托管的端到端加密聊天应用。支持 1 对 1 与小规模群聊、加密图片/视频/文件传输，覆盖 Android、iOS、Windows 和 Web，并配套 Windows SSH 远程服务器管理端。
           </p>
           <div class="hero-cta">
             <a class="btn btn-primary" href="#download">立即下载客户端</a>
@@ -147,8 +147,8 @@
             <div class="card-icon">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
             </div>
-            <h3>三端统一 Flutter 客户端</h3>
-            <p>一套代码原生编译 Android、iOS、Windows。内置首次登录欢迎向导、隐私保护本地通知、断线心跳与前台半开探活重连，以及 GitHub 正式版更新检查。</p>
+            <h3>四端聊天与会话搜索</h3>
+            <p>在手机、电脑或浏览器上连接自己的服务器。宽屏下可并排查看会话列表和消息，用搜索框快速找到联系人或群聊。</p>
           </article>
 
           <article class="card">
@@ -183,7 +183,7 @@
           <div class="arch-flow">
             <div class="arch-node highlight">
               <strong>Flutter 客户端</strong>
-              <span>Android / iOS / Windows</span>
+              <span>Android / iOS / Windows / Web</span>
             </div>
             <div class="arch-arrow">
               <span>HTTPS / WSS</span>
@@ -257,7 +257,7 @@
 
         <div class="release-bar">
           <div>
-            自动获取最新正式版安装包
+            <strong id="release-version">最新正式版</strong>
             <span id="release-date" style="color: var(--text-muted); margin-left: 8px;">同步自 GitHub Releases</span>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap;">
@@ -266,7 +266,7 @@
           </div>
         </div>
 
-        <div class="grid-4">
+        <div class="grid-3">
           <article class="card dl-card">
             <div>
               <h3>Android</h3>
@@ -298,6 +298,15 @@
             <a class="btn btn-secondary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载未签名 IPA</a>
           </article>
 
+          <article class="card dl-card" data-asset-name="e2ee_web.zip">
+            <div>
+              <h3>Web 浏览器客户端</h3>
+              <p>下载静态网站包，在 HTTPS 站点自行部署。登录时可选择聊天服务器。清除站点数据会删除本地消息和密钥。</p>
+              <div class="dl-meta dl-size">e2ee_web.zip</div>
+            </div>
+            <a class="btn btn-primary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest/download/e2ee_web.zip" target="_blank" rel="noopener">下载 Web 部署包</a>
+          </article>
+
           <article class="card dl-card" data-asset-name="e2ee_admin-windows.zip">
             <div>
               <h3>Windows 管理端</h3>
@@ -305,6 +314,14 @@
               <div class="dl-meta dl-size">e2ee_admin-windows.zip</div>
             </div>
             <a class="btn btn-secondary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载管理端</a>
+          </article>
+
+          <article class="card dl-card">
+            <div>
+              <h3>Web 自托管指南</h3>
+              <p>配置 HTTPS、页面隔离和 WASM 类型。跨域时只允许可信网页来源。切到后台会遮罩聊天内容，强制防截屏或防录屏的账号请用原生客户端。</p>
+            </div>
+            <a class="btn btn-secondary btn-sm" href="https://github.com/wuzhuodi/e2ee/blob/main/e2ee_web/README.md" target="_blank" rel="noopener">查看 Web 部署步骤 →</a>
           </article>
         </div>
       </div>
@@ -396,7 +413,11 @@ flutter build ios --release --no-codesign   # 需 macOS
 cd ../e2ee_admin
 flutter build windows --release
 
-# 触发 GitHub Actions 三平台自动构建发布
+# Web 静态站点（PowerShell）
+cd ../e2ee_web
+.\tool\build.ps1
+
+# 在已验收的 main 上触发四端正式构建
 git tag vX.Y.Z && git push origin vX.Y.Z</code></pre>
           </div>
         </div>
