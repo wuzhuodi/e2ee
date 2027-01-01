@@ -29,7 +29,7 @@ body:
     attributes:
       label: 软件版本与系统环境
       description: 请填写客户端/服务端版本号（或 Commit SHA）及操作系统版本
-      placeholder: 例如：v1.4.0，Android 15 / Windows 11 / Debian 12
+      placeholder: 例如：v1.5.0，Android 15 / Windows 11 / Debian 12
     validations:
       required: true
 
