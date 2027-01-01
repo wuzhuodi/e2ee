@@ -1,6 +1,58 @@
-# E2EE Web 本地预览
+# E2EE Web 部署与本地预览
 
 此目录是独立的 Flutter Web 包，包含自己的源码、依赖锁、测试和静态资源。构建时无需修改或编译其他客户端，无需启动项目的 Python 聊天服务。原生客户端的修复不会自动同步到此副本，协议升级时需要单独回归测试。
+
+## 部署网页版
+
+1. 从 [GitHub Releases](https://github.com/wuzhuodi/e2ee/releases) 下载 `e2ee_web.zip` 并解压到静态站点根目录，例如 `/var/www/e2ee-web`。确认该目录直接包含 `index.html`、`main.dart.js`、`assets/`、`canvaskit/` 和 `pkg/`。
+2. 为网页版配置独立的 HTTPS 域名，例如 `web.example.com`。让静态站点从域名根路径提供文件，并为 `.wasm` 返回 `application/wasm`。
+3. 打开 `https://web.example.com/`，在登录页填写聊天服务器的 HTTPS 地址，例如 `https://chat.example.com`。聊天服务仍通过该地址提供 `/api/` 和 `/ws`。
+
+以下是独立 Nginx 站点示例。请替换域名、文件目录和证书路径，启用站点后运行 `sudo nginx -t`，检查通过后运行 `sudo systemctl reload nginx`。
+
+~~~nginx
+server {
+    listen 443 ssl;
+    server_name web.example.com;
+    root /var/www/e2ee-web;
+    index index.html;
+
+    ssl_certificate /etc/letsencrypt/live/web.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/web.example.com/privkey.pem;
+
+    add_header Cross-Origin-Opener-Policy "same-origin" always;
+    add_header Cross-Origin-Embedder-Policy "require-corp" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~ \.wasm$ {
+        types { application/wasm wasm; }
+        try_files $uri =404;
+    }
+}
+~~~
+
+静态站点需加载常用 MIME 类型映射，例如在 Nginx 的 `http` 块中包含 `/etc/nginx/mime.types`，以便正确提供 HTML、JavaScript 和 CSS。
+
+网页与聊天服务器地址不同时，在**聊天服务器的反向代理**配置 CORS。对 `/api/*` 放行实际网页来源（本例为 `https://web.example.com`），在预检响应和实际响应中返回该精确来源，并保留原有鉴权。
+
+| 配置项 | 部署值 |
+| --- | --- |
+| 允许的来源 | `https://web.example.com` |
+| 允许的方法 | `GET, POST, DELETE, OPTIONS` |
+| 允许的请求头 | `Content-Type, Authorization, X-E2EE-Client-Version, X-E2EE-Client-Caps, X-Attachment-Target-User, X-Attachment-Target-Group` |
+
+用以下命令验证登录预检。成功时应返回 `204` 或其他 `2xx` 状态，并包含对应的 `Access-Control-Allow-Origin`、允许的方法和请求头。按来源动态返回 CORS 头时，请同时返回 `Vary: Origin`。如果网关校验 WebSocket 的 `Origin`，也要允许网页来源。
+
+~~~sh
+curl -i -X OPTIONS 'https://chat.example.com/api/login' \
+  -H 'Origin: https://web.example.com' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type,x-e2ee-client-version,x-e2ee-client-caps'
+~~~
 
 ## 预览
 

@@ -39,6 +39,7 @@
 2. **账号与功能开关**：无公开注册，管理员可使用 **Windows 远程服务器管理端 (`e2ee_admin`)** 通过 SSH 图形化管理，或在服务器上运行 `server/manage.py` 命令行工具管理账号与独立功能开关。
 3. **服务端部署**：见 [`server/deploy/README.md`](server/deploy/README.md)。
 4. **iOS 侧载**：见 [`.github/docs/ios-side-load.md`](.github/docs/ios-side-load.md)（免费证书 7 天需重签）。
+5. **网页版自托管**：从 [GitHub Releases](https://github.com/wuzhuodi/e2ee/releases) 获取 `e2ee_web.zip`，按[网页版部署说明](e2ee_web/README.md#部署网页版)将静态文件部署到独立 HTTPS 站点。
 
 ## 构建与发布
 
