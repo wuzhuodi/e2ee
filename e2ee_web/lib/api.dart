@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import 'app_info.dart';
+import 'message_payload.dart';
 
 /// 服务器管理员配置的功能开关（各项独立控制）。
 class ServerFeatures {
@@ -176,9 +177,19 @@ class Api {
   }
 
   /// Normalize once so API, WebSocket and account storage use the same URL.
+  /// 未填写协议前缀时（如 `chat.example.com`）默认补全 `https://`；
+  /// 显式填写 `http://`、`ws://` 等非 HTTPS 协议仍会被拒绝。
   static String serverBase(String raw) {
-    final value = raw.trim();
-    final uri = Uri.tryParse(value);
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('://') ||
+        trimmed.startsWith('//') ||
+        RegExp(r'[\s\\]').hasMatch(trimmed)) {
+      throw const FormatException('请填写有效的服务器域名或 HTTPS 地址，不含账号、查询参数或片段');
+    }
+    final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
+    final candidate = hasScheme ? trimmed : 'https://$trimmed';
+    final uri = Uri.tryParse(candidate);
     if (uri == null ||
         uri.scheme != 'https' ||
         uri.host.isEmpty ||
@@ -187,9 +198,8 @@ class Api {
         uri.hasQuery ||
         uri.hasFragment ||
         uri.port < 1 ||
-        uri.port > 65535 ||
-        RegExp(r'[\s\\]').hasMatch(value)) {
-      throw const FormatException('请填写有效的 HTTPS 服务器地址，不含账号、查询参数或片段');
+        uri.port > 65535) {
+      throw const FormatException('请填写有效的服务器域名或 HTTPS 地址，不含账号、查询参数或片段');
     }
     return uri.toString().replaceFirst(RegExp(r'/+$'), '');
   }
@@ -392,15 +402,42 @@ class Api {
   Future<Uint8List> downloadAttachment(String attachmentId) async {
     final safeId = validateAttachmentId(attachmentId);
     final url = '$base/api/attachments/${Uri.encodeComponent(safeId)}';
-    final resp = await _runWithClient(
-      (c) => c.get(Uri.parse(url), headers: _auth),
-      url,
-      _attachmentTimeout,
-    );
-    if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '下载文件失败', resp.body);
-    }
-    return resp.bodyBytes;
+    return _runWithOneShotClient((client) async {
+      final request = http.Request('GET', Uri.parse(url))..headers.addAll(_auth);
+      final response = await client.send(request);
+      if (response.statusCode != 200) {
+        final errBytes = BytesBuilder(copy: false);
+        const maxErrBytes = 8192;
+        await for (final chunk in response.stream) {
+          final remaining = maxErrBytes - errBytes.length;
+          if (remaining <= 0) break;
+          if (chunk.length <= remaining) {
+            errBytes.add(chunk);
+          } else {
+            errBytes.add(chunk.sublist(0, remaining));
+            break;
+          }
+        }
+        final errBody = utf8.decode(errBytes.takeBytes(), allowMalformed: true);
+        throw ApiException.fromResponse(
+          response.statusCode,
+          '下载文件失败',
+          errBody,
+        );
+      }
+      const limit = MessagePayload.maxAttachmentBytes;
+      if ((response.contentLength ?? 0) > limit) {
+        throw const FormatException('附件超过 50 MB 限制');
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.stream) {
+        if (chunk.length > limit - bytes.length) {
+          throw const FormatException('附件超过 50 MB 限制');
+        }
+        bytes.add(chunk);
+      }
+      return bytes.takeBytes();
+    }, url, _attachmentTimeout);
   }
 
   Future<GroupInfo> createGroup(String name, List<String> members) async {

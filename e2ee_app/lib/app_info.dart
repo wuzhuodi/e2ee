@@ -3,6 +3,6 @@
 const String kAppName = 'E2EE App';
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '1.5.0',
+  defaultValue: '1.5.1',
 );
 const String kGitHubRepo = 'wuzhuodi/e2ee';

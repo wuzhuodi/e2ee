@@ -164,10 +164,10 @@ void main() {
     expect(await UpdateChecker.readAutoCheckEnabled(), isTrue);
 
     expect(UpdateChecker.compareVersions('v$kAdminAppVersion', kAdminAppVersion), 0);
-    expect(UpdateChecker.compareVersions('v1.5.0', kAdminAppVersion), 0);
-    expect(UpdateChecker.compareVersions('v1.5.0', '1.5.0-rc.1'), 1);
+    expect(UpdateChecker.compareVersions('v1.5.1', kAdminAppVersion), 0);
+    expect(UpdateChecker.compareVersions('v1.5.1', '1.5.1-rc.1'), 1);
     expect(UpdateChecker.compareVersions('v1.6.0', kAdminAppVersion), 1);
-    expect(UpdateChecker.compareVersions('v1.4.0', kAdminAppVersion), -1);
+    expect(UpdateChecker.compareVersions('v1.5.0', kAdminAppVersion), -1);
 
     final draftClient = _FakeHttpClient((_) async {
       return http.Response.bytes(

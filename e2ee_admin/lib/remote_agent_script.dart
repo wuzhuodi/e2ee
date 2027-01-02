@@ -861,50 +861,60 @@ def main() -> None:
                 os.chmod(str(bak_dir), 0o750)
             except OSError:
                 pass
-            # 清扫 1 小时前残留的历史临时快照
-            now_ts = time.time()
-            for old in bak_dir.glob("chat_backup_*.db"):
+            # 多个管理端可能同时请求快照，串行执行清理与创建。
+            import fcntl
+            with (bak_dir / ".prepare.lock").open("a") as backup_lock:
+                fcntl.flock(backup_lock, fcntl.LOCK_EX)
+                # 清扫 1 小时前残留的历史临时快照
+                now_ts = time.time()
+                snapshots = []
+                for old in bak_dir.glob("chat_backup_*.db"):
+                    try:
+                        snapshots.append((old.stat().st_mtime, old))
+                    except FileNotFoundError:
+                        continue
+                for index, (modified, old) in enumerate(sorted(snapshots, reverse=True)):
+                    try:
+                        if index >= 4 or now_ts - modified > 3600.0:
+                            old.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                tmp_file = bak_dir / f"chat_backup_{uuid.uuid4().hex}.db"
                 try:
-                    if now_ts - old.stat().st_mtime > 3600.0:
-                        old.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            tmp_file = bak_dir / f"chat_backup_{uuid.uuid4().hex}.db"
-            try:
-                # 先以 0o640 原子建文件，杜绝备份期间出现短暂 0o644 全局可读窗口
-                fd = os.open(
-                    str(tmp_file),
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    0o640,
-                )
-                try:
-                    if hasattr(os, "fchmod"):
-                        try:
-                            os.fchmod(fd, 0o640)
-                        except OSError:
-                            pass
-                finally:
-                    os.close(fd)
-                # 只读模式打开源库（使用 Path.as_uri 正确编码路径字符），避免争抢写锁及非 root 只读用户失败
-                with closing(
-                    sqlite3.connect(
-                        f"{db_path.resolve().as_uri()}?mode=ro",
-                        uri=True,
-                        timeout=10.0,
+                    # 先以 0o640 原子建文件，杜绝备份期间出现短暂 0o644 全局可读窗口
+                    fd = os.open(
+                        str(tmp_file),
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                        0o640,
                     )
-                ) as src:
-                    with closing(sqlite3.connect(str(tmp_file))) as dst:
-                        src.backup(dst)
-                try:
-                    os.chmod(str(tmp_file), 0o640)
-                except OSError:
-                    pass
-            except BaseException:
-                try:
-                    tmp_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+                    try:
+                        if hasattr(os, "fchmod"):
+                            try:
+                                os.fchmod(fd, 0o640)
+                            except OSError:
+                                pass
+                    finally:
+                        os.close(fd)
+                    # 只读模式打开源库（使用 Path.as_uri 正确编码路径字符），避免争抢写锁及非 root 只读用户失败
+                    with closing(
+                        sqlite3.connect(
+                            f"{db_path.resolve().as_uri()}?mode=ro",
+                            uri=True,
+                            timeout=10.0,
+                        )
+                    ) as src:
+                        with closing(sqlite3.connect(str(tmp_file))) as dst:
+                            src.backup(dst)
+                    try:
+                        os.chmod(str(tmp_file), 0o640)
+                    except OSError:
+                        pass
+                except BaseException:
+                    try:
+                        tmp_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
             respond(
                 True,
                 data={

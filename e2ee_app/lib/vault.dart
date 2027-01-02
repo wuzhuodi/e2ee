@@ -583,7 +583,7 @@ class VaultManager {
     String username,
     String password, {
     String? serverBase,
-  }) async {
+  }) => _withUserLock(_masterLocks, username, () async {
     await _ensureMasterFailStateLoaded(username);
     final remain = masterBackoffRemainingSeconds(username);
     if (remain > 0) {
@@ -618,7 +618,7 @@ class VaultManager {
       );
       rethrow;
     }
-  }
+  });
 
   Future<Uint8List> _unwrapDekWithPasswordGuarded(
     String username,
@@ -660,17 +660,23 @@ class VaultManager {
   final Map<String, Future<void>> _pinLocks = {};
 
   Future<T> _withPinLock<T>(String username, Future<T> Function() fn) {
-    final prev = _pinLocks[username] ?? Future<void>.value();
+    return _withUserLock(_pinLocks, username, fn);
+  }
+
+  final Map<String, Future<void>> _masterLocks = {};
+
+  Future<T> _withUserLock<T>(Map<String, Future<void>> locks, String username, Future<T> Function() fn) {
+    final prev = locks[username] ?? Future<void>.value();
     final done = Completer<void>();
     final next = prev.then((_) => done.future);
-    _pinLocks[username] = next;
+    locks[username] = next;
     return prev.then((_) async {
       try {
         return await fn();
       } finally {
         done.complete();
-        if (identical(_pinLocks[username], next)) {
-          _pinLocks.remove(username);
+        if (identical(locks[username], next)) {
+          locks.remove(username);
         }
       }
     });

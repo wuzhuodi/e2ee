@@ -1,7 +1,7 @@
 name: e2ee_web
 description: Standalone browser client for E2EE
 publish_to: none
-version: 1.5.0+11
+version: 1.5.1+12
 environment:
   sdk: ^3.14.2
 

@@ -883,8 +883,16 @@ class _ChatPageState extends State<ChatPage> {
             await TempPreviewCleaner.deleteFileQuietly(tmpFile);
             rethrow;
           }
-          if (!mounted) return;
-          final launched = await launchUrl(Uri.file(tmpFile.path));
+          if (!mounted) {
+            await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+            return;
+          }
+          var launched = false;
+          try {
+            launched = await launchUrl(Uri.file(tmpFile.path));
+          } finally {
+            if (!launched) await TempPreviewCleaner.deleteFileQuietly(tmpFile);
+          }
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -1272,6 +1280,10 @@ class _ChatPageState extends State<ChatPage> {
     _promotedToWide = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (!route.isCurrent || MediaQuery.sizeOf(context).width < breakpoint) {
+        _promotedToWide = false;
+        return;
+      }
       final nav = Navigator.of(context);
       if (nav.canPop()) {
         nav.pop(true);

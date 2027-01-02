@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, dev, 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 permissions:
   contents: read
@@ -43,6 +43,12 @@ jobs:
           flutter test
       - name: Analyze & test e2ee_admin
         working-directory: e2ee_admin
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Analyze & test e2ee_web
+        working-directory: e2ee_web
         run: |
           flutter pub get
           flutter analyze

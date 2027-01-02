@@ -224,19 +224,48 @@ class Api {
     return false;
   }
 
-  /// 校验服务器基础地址：公网域名强制使用 https://，仅本机回环或私有局域网 IP 允许明文 http://。
-  static void validateServerBaseUrl(String rawBase) {
-    final uri = Uri.tryParse(rawBase.trim());
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+  /// 规范化并校验服务器基础地址：
+  /// - 未填写协议前缀时（如 `chat.example.com` 或 `chat.example.com:8443`）默认补全 `https://`；
+  /// - 显式填写 `https://` 直接使用；
+  /// - 显式填写 `http://` 仅允许本机回环或私有局域网 IP，公网地址强制拒绝；
+  /// - 拒绝其他协议（如 `ws://`、`ftp://`）、空白字符、反斜杠、凭据、查询参数与片段，并移除末尾斜杠。
+  static String normalizeServerBaseUrl(String rawBase) {
+    final trimmed = rawBase.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('://') ||
+        trimmed.startsWith('//') ||
+        RegExp(r'[\s\\]').hasMatch(trimmed)) {
+      throw const FormatException('服务器地址格式无效');
+    }
+    final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
+    final candidate = hasScheme ? trimmed : 'https://$trimmed';
+    final uri = Uri.tryParse(candidate);
+    if (uri == null ||
+        !uri.hasScheme ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.authority.contains('@') ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.hasPort && (uri.port < 1 || uri.port > 65535))) {
       throw const FormatException('服务器地址格式无效');
     }
     final scheme = uri.scheme.toLowerCase();
-    if (scheme == 'https') return;
+    if (scheme == 'https') {
+      return uri.toString().replaceFirst(RegExp(r'/+$'), '');
+    }
     if (scheme != 'http') {
       throw const FormatException('仅支持 https:// 或本地局域网 http:// 地址');
     }
-    if (isLocalOrPrivateHost(uri.host)) return;
+    if (isLocalOrPrivateHost(uri.host)) {
+      return uri.toString().replaceFirst(RegExp(r'/+$'), '');
+    }
     throw const FormatException('公网服务器必须使用 https:// 加密连接');
+  }
+
+  /// 校验服务器基础地址：公网域名强制使用 https://，仅本机回环或私有局域网 IP 允许明文 http://。
+  static void validateServerBaseUrl(String rawBase) {
+    normalizeServerBaseUrl(rawBase);
   }
 
   http.Client? _sharedClient;
@@ -294,8 +323,8 @@ class Api {
   }
 
   static Future<Api> login(String base, String username, String password) async {
-    validateServerBaseUrl(base);
-    final url = '$base/api/login';
+    final normalizedBase = normalizeServerBaseUrl(base);
+    final url = '$normalizedBase/api/login';
     final resp = await _runWithOneShotClient(
       (c) => c.post(
         Uri.parse(url),
@@ -317,7 +346,7 @@ class Api {
       throw ApiException.fromResponse(resp.statusCode, '登录失败', resp.body);
     }
     final token = jsonDecode(resp.body)['token'] as String;
-    return Api(base, token);
+    return Api(normalizedBase, token);
   }
 
   Map<String, String> get _auth => {

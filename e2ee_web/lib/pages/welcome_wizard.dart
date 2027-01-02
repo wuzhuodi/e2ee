@@ -231,6 +231,9 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
       String? masterPwd;
       if (widget.needsVaultCreation) {
         masterPwd = _masterPwdCtrl.text;
+        if (_createdSession == null && _createdVaultPwd != null) {
+          _createdSession = await vm.unlock(sid, _createdVaultPwd!, serverBase: widget.serverBase);
+        }
         if (_createdSession == null) {
           _createdSession = await vm.createVault(sid, masterPwd);
           _createdVaultPwd = masterPwd;
@@ -294,7 +297,16 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         session.lock();
         return;
       }
-      await widget.onCompleted(session);
+      try {
+        await widget.onCompleted(session);
+      } catch (_) {
+        _handedOffSession = false;
+        if (identical(session, _createdSession)) {
+          session.lock();
+          _createdSession = null;
+        }
+        rethrow;
+      }
       await vm.markOnboardingCompleted(sid);
     } catch (e) {
       debugPrint('完成欢迎向导设置失败: $e');

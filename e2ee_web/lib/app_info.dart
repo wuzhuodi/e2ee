@@ -4,6 +4,6 @@ const bool kLocalPreview = bool.fromEnvironment('LOCAL_PREVIEW');
 const String kAppName = 'E2EE Web';
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '1.5.0',
+  defaultValue: '1.5.1',
 );
 const String kGitHubRepo = 'wuzhuodi/e2ee';

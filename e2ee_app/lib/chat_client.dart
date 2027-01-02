@@ -176,6 +176,15 @@ class ChatClient extends ChangeNotifier {
   Completer<void>? _authOkCompleter;
   Future<void>? _ensuringConnection;
   int _sessionGeneration = 0;
+  int _wsGeneration = 0;
+  bool _unlockInProgress = false;
+  Future<void>? _databaseClosing;
+
+  void _checkSession(int generation) {
+    if (_disposed || _isLocked || generation != _sessionGeneration) {
+      throw StateError('会话已锁定或已切换');
+    }
+  }
   int _directoryRefreshSeq = 0;
   final Map<String, Future<void>> _inboundQueues = {};
   /// 群发消息/附件部分成员重发复用缓存（防止身份变更或弱网重试向已送达成员重复发送或重复加密上传 50MB 附件）。
@@ -351,18 +360,19 @@ class ChatClient extends ChangeNotifier {
     bool autoLogin = true,
   }) async {
     final api = await Api.login(base, username, password);
+    final normalizedBase = api.base;
     await saveAutoLoginPref(autoLogin);
-    await _storage.write(key: _lastServerKey, value: base);
+    await _storage.write(key: _lastServerKey, value: normalizedBase);
     await _storage.write(key: _lastUserKey, value: username);
     if (autoLogin) {
       await _storage.write(key: _tokenKey, value: api.token);
       await _storage.write(key: _userKey, value: username);
-      await _storage.write(key: _baseKey, value: base);
+      await _storage.write(key: _baseKey, value: normalizedBase);
     } else {
       await clearSavedSession();
     }
     return SavedSessionInfo(
-      base: base,
+      base: normalizedBase,
       username: username,
       token: api.token,
       autoLogin: autoLogin,
@@ -429,17 +439,24 @@ class ChatClient extends ChangeNotifier {
     VaultSession vaultSession, {
     required bool allowOffline,
   }) async {
+    final generation = ++_sessionGeneration;
     _api = api;
     _vaultSession = vaultSession;
+
     _isLocked = false;
     _pausedAt = null;
     SignalStoreKeyRing.setKey(vaultSession.signalSubkey);
     await adoptLegacySignalKeys(legacyUser: username, storageId: storageId);
+    _checkSession(generation);
     await migrateUserSignalKeys(storageId);
+    _checkSession(generation);
 
-    _prefs = await VaultManager.instance.loadPrefs(storageId);
+    final prefs = await VaultManager.instance.loadPrefs(storageId);
+    _checkSession(generation);
+    _prefs = prefs;
     NotificationService.instance.enabled = _prefs.notificationsEnabled;
     await ScreenSecurity.clearServerPolicyIfDifferentServer(base);
+    _checkSession(generation);
     ScreenSecurity.setWatermarkSession(
       username: username,
       serverBase: base,
@@ -447,14 +464,23 @@ class ChatClient extends ChangeNotifier {
     );
     unawaited(NotificationService.instance.init());
 
-    _crypto = await CryptoSession.create(username, storageId: storageId);
-    _db = await ChatDatabase.open(
+    final crypto = await CryptoSession.create(username, storageId: storageId);
+    _checkSession(generation);
+    _crypto = crypto;
+    final db = await ChatDatabase.open(
       storageId,
       dbSubkey: vaultSession.dbSubkey,
       dbSubkeyHex: vaultSession.dbSubkeyHex,
     );
+    if (_disposed || _isLocked || generation != _sessionGeneration) {
+      await db.lock();
+      throw StateError('解锁已取消');
+    }
+    _db = db;
     await _loadHistorySummary();
+    _checkSession(generation);
     await _drainLockedPendingMessages();
+    _checkSession(generation);
     if (allowOffline) {
       // 本地解锁完成后立即进入主页，公钥同步与群组拉取在后台异步执行，避免网络不通时卡在解锁页
       unawaited(_syncInitialOnline());
@@ -463,6 +489,7 @@ class ChatClient extends ChangeNotifier {
       }
     } else {
       await _syncKeys();
+      _checkSession(generation);
       unawaited(
         refreshGroups()
             .catchError((Object e) {
@@ -478,6 +505,7 @@ class ChatClient extends ChangeNotifier {
         await _connectWs();
       }
     }
+    _checkSession(generation);
     notifyListeners();
   }
 
@@ -572,10 +600,11 @@ class ChatClient extends ChangeNotifier {
   /// 默认保持 WebSocket 连接存活（仅持服务端 token、无任何本地解密密钥），以便锁屏期间仍可收到无内容泄露的新消息通知。
   /// 登出、清除数据或销毁客户端时传 [disconnectWs] = true 彻底断开连接。
   Future<void> lock({bool disconnectWs = false}) async {
-    if (_isLocked && _vaultSession == null && _db == null && !disconnectWs) {
+    if (!_unlockInProgress && _isLocked && _vaultSession == null && _db == null && !disconnectWs) {
       return;
     }
     _sessionGeneration++;
+    NotificationService.instance.activeConversationId = null;
     _isLocked = true;
     ScreenSecurity.setWatermarkSession(unlocked: false);
     _autoLockTimer?.cancel();
@@ -584,6 +613,7 @@ class ChatClient extends ChangeNotifier {
     _keySyncPendingReplenish = false;
 
     if (disconnectWs) {
+      _wsGeneration++;
       _heartbeatTimer?.cancel();
       _reconnectTimer?.cancel();
       _resumeProbeTimer?.cancel();
@@ -615,11 +645,7 @@ class ChatClient extends ChangeNotifier {
 
     final db = _db;
     _db = null;
-    if (db != null) {
-      try {
-        await db.lock().timeout(const Duration(seconds: 2));
-      } catch (_) {}
-    }
+
 
     _crypto = null;
     _conversations.clear();
@@ -642,13 +668,45 @@ class ChatClient extends ChangeNotifier {
     SignalStoreKeyRing.clearKey();
     _vaultSession?.lock();
     _vaultSession = null;
+    if (db != null) {
+      final closing = db.lock().catchError((Object e) {
+        debugPrint('锁定时关闭数据库异常（已忽略）: $e');
+      });
+      _databaseClosing = closing;
+      try {
+        await closing.timeout(const Duration(seconds: 2));
+      } catch (e) {
+        debugPrint('锁定时关闭数据库超时或异常（已忽略）: $e');
+      } finally {
+        if (identical(_databaseClosing, closing)) _databaseClosing = null;
+      }
+    }
+    if (_disposed) return;
     notifyListeners();
   }
 
   /// 从锁定态使用新解包出的 [VaultSession] 恢复运行。
   Future<void> unlockWithSession(VaultSession session) async {
-    if (_disposed || _api == null) return;
-    await _setupUnlocked(_api!, session, allowOffline: true);
+    if (_disposed || _api == null || _unlockInProgress) {
+      if (!identical(session, _vaultSession)) session.lock();
+      throw StateError('当前无法解锁');
+    }
+    final generation = _sessionGeneration;
+    _unlockInProgress = true;
+    try {
+      final closing = _databaseClosing;
+      if (closing != null) await closing;
+      if (_disposed || generation != _sessionGeneration) {
+        throw StateError('解锁已取消');
+      }
+      await _setupUnlocked(_api!, session, allowOffline: true);
+    } catch (_) {
+      session.lock();
+      if (!_disposed && identical(session, _vaultSession)) await lock();
+      rethrow;
+    } finally {
+      _unlockInProgress = false;
+    }
   }
 
   /// App 进入后台/失焦/托盘隐藏时调用：
@@ -659,6 +717,10 @@ class ChatClient extends ChangeNotifier {
     NotificationService.instance.isAppForeground = false;
     _pausedAt = DateTime.now();
     _autoLockTimer?.cancel();
+    if (_unlockInProgress) {
+      unawaited(lock());
+      return;
+    }
     if (_isLocked) return;
     if (!_prefs.skipUnlockOnWarmStart) {
       unawaited(lock());
@@ -936,6 +998,7 @@ class ChatClient extends ChangeNotifier {
 
   /// HTTP 426 或 WS 4426/upgrade_required 统一收口：停止重连并断开现有 WS，防止半状态不一致。
   void _handleUpgradeRequired(String? detail) {
+    _wsGeneration++;
     _upgradeRequired = true;
     _reconnecting = false;
     _reconnectTimer?.cancel();
@@ -1014,16 +1077,23 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _connectWs() async {
-    if (_disposed || _api == null) return;
+    if (_disposed || _api == null || _kickedByOtherDevice || _upgradeRequired) return;
+    final generation = ++_wsGeneration;
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
     _resumeProbeTimer?.cancel();
-    await _wsSub?.cancel();
+    final subscription = _wsSub;
+    final oldChannel = _channel;
     _wsSub = null;
-    try {
-      await _channel?.sink.close();
-    } catch (_) {}
     _channel = null;
+    try {
+      await subscription?.cancel();
+    } finally {
+      try {
+        await oldChannel?.sink.close();
+      } catch (_) {}
+    }
+    if (_disposed || generation != _wsGeneration || _kickedByOtherDevice || _upgradeRequired) return;
 
     final wsBase = base.replaceFirst(RegExp(r'^http'), 'ws');
     try {
@@ -1088,6 +1158,7 @@ class ChatClient extends ChangeNotifier {
 
     if (!_disposed) {
       if (closeCode == 4000) {
+        _wsGeneration++;
         _kickedByOtherDevice = true;
         _reconnecting = false;
         _error = '账号已在其他设备登录';
@@ -1095,6 +1166,7 @@ class ChatClient extends ChangeNotifier {
         _reconnecting = false;
         _error = '登录已过期，请重新登录';
       } else if (closeCode == 4426 || _upgradeRequired) {
+        _wsGeneration++;
         _upgradeRequired = true;
         _reconnecting = false;
         _error ??= '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用';
@@ -1107,12 +1179,16 @@ class ChatClient extends ChangeNotifier {
 
   void _scheduleReconnect() {
     if (_disposed) return;
+    final generation = _wsGeneration;
     _reconnectTimer?.cancel();
     _reconnecting = true;
     final delaySec = min(30, 1 << min(_reconnectAttempt + 1, 5));
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(seconds: delaySec), () async {
-      if (_disposed || _connected) return;
+      if (_disposed || _connected || generation != _wsGeneration ||
+          _kickedByOtherDevice || _upgradeRequired) {
+        return;
+      }
       if (!_isLocked && !_keysUploaded) {
         try {
           await _syncKeys();
@@ -1125,6 +1201,7 @@ class ChatClient extends ChangeNotifier {
           }
         } catch (_) {}
       }
+      if (generation != _wsGeneration || _disposed || _connected || _kickedByOtherDevice || _upgradeRequired) return;
       await _connectWs();
     });
   }
@@ -1844,12 +1921,19 @@ class ChatClient extends ChangeNotifier {
     final cached = _attachmentCache.get(attId);
     if (cached != null) return cached;
 
+    final generation = _sessionGeneration;
+    _checkSession(generation);
     final ciphertext = await _api!.downloadAttachment(attId);
+    _checkSession(generation);
     final plaintext = await decryptAttachmentBytesAutoAsync(
       ciphertext: ciphertext,
       keyBase64: key,
       nonceBase64: nonce,
     );
+    if (_disposed || _isLocked || generation != _sessionGeneration) {
+      plaintext.fillRange(0, plaintext.length, 0);
+      throw StateError('会话已锁定或已切换');
+    }
     _attachmentCache.put(attId, plaintext);
     return plaintext;
   }
@@ -2042,7 +2126,9 @@ class ChatClient extends ChangeNotifier {
     required String name,
     String mime = 'application/octet-stream',
   }) async {
+    final generation = _sessionGeneration;
     await _ensureConnected();
+    _checkSession(generation);
     final srcFile = File(filePath);
     final fileSize = await srcFile.length();
     if (fileSize <= 0) {
@@ -2070,6 +2156,7 @@ class ChatClient extends ChangeNotifier {
           targetUsername: group == null ? target : null,
           targetGroupId: group?.id,
         );
+        _checkSession(generation);
         cached = _PendingGroupDelivery(
           attId: attId,
           key: enc.keyBase64,
@@ -2083,6 +2170,7 @@ class ChatClient extends ChangeNotifier {
       }
     }
 
+    _checkSession(generation);
     final wire = MessagePayload.encodeAttachment(
       isVideo: isVideo,
       attachmentId: cached.attId!,
@@ -2140,7 +2228,9 @@ class ChatClient extends ChangeNotifier {
     required String name,
     required String mime,
   }) async {
+    final generation = _sessionGeneration;
     await _ensureConnected();
+    _checkSession(generation);
     if (bytes.isEmpty) {
       throw Exception('文件为空，无法发送');
     }
@@ -2166,6 +2256,7 @@ class ChatClient extends ChangeNotifier {
         targetUsername: group == null ? target : null,
         targetGroupId: group?.id,
       );
+      _checkSession(generation);
       _attachmentCache.put(attId, bytes);
       cached = _PendingGroupDelivery(
         attId: attId,
@@ -2178,6 +2269,7 @@ class ChatClient extends ChangeNotifier {
         _putPendingGroupDelivery(cacheKey, cached);
       }
     }
+    _checkSession(generation);
     final wire = MessagePayload.encodeAttachment(
       isVideo: isVideo,
       attachmentId: cached.attId!,
@@ -2596,7 +2688,10 @@ class ChatClient extends ChangeNotifier {
     }
     final startGen = _sessionGeneration;
     _loadedPeers.add(peer);
-    final stored = await db.loadMessages(peer, limit: _pageSize);
+    final stored = await db.loadMessages(peer, limit: _pageSize).catchError((Object error) {
+      if (startGen == _sessionGeneration) _loadedPeers.remove(peer);
+      throw error;
+    });
     if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     _hasMoreHistory[peer] = stored.length >= _pageSize;
     final loaded = stored

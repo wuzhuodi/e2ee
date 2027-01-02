@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:e2ee_app/file_safety.dart';
@@ -73,6 +74,14 @@ void main() {
     expect(await previewFile.exists(), isTrue);
     expect(await legacyRootFile.exists(), isTrue);
 
+    final saved = Completer<void>();
+    final saving = TempPreviewCleaner.savePreview(previewFile, () => saved.future);
+    final deleting = TempPreviewCleaner.deleteQuietly(previewFile);
+    await Future<void>.delayed(Duration.zero);
+    expect(await previewFile.exists(), isTrue);
+    saved.complete();
+    await Future.wait([saving, deleting]);
+    expect(await previewFile.exists(), isFalse);
     await TempPreviewCleaner.purgeAll(baseTempDir: fakeTmpRoot);
     expect(await previewFile.exists(), isFalse);
     expect(await legacyRootFile.exists(), isFalse);

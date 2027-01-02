@@ -399,7 +399,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<bool> _enableBiometric() async {
     final pwd = await _promptMasterPassword(title: '验证主密码以启用生物验证');
-    if (pwd == null || pwd.isEmpty) return false;
+    if (!mounted || pwd == null || pwd.isEmpty) return false;
 
     setState(() => _busy = true);
     try {
