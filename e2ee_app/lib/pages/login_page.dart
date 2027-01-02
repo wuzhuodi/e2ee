@@ -24,7 +24,7 @@ class LoginPage extends StatefulWidget {
 class _LoginPageState extends State<LoginPage> {
   final _username = TextEditingController();
   final _password = TextEditingController();
-  final _server = TextEditingController(text: 'http://127.0.0.1:8000');
+  final _server = TextEditingController();
   bool _loading = false;
   bool _restoring = true;
   bool _obscurePassword = true;
