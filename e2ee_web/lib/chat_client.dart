@@ -658,10 +658,14 @@ class ChatClient extends ChangeNotifier {
     _vaultSession?.lock();
     _vaultSession = null;
     if (db != null) {
-      final closing = db.lock();
+      final closing = db.lock().catchError((Object e) {
+        debugPrint('锁定时关闭数据库异常（已忽略）: $e');
+      });
       _databaseClosing = closing;
       try {
-        await closing;
+        await closing.timeout(const Duration(seconds: 2));
+      } catch (e) {
+        debugPrint('锁定时关闭数据库超时或异常（已忽略）: $e');
       } finally {
         if (identical(_databaseClosing, closing)) _databaseClosing = null;
       }

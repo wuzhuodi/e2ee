@@ -397,7 +397,24 @@ class Api {
       final request = http.Request('GET', Uri.parse(url))..headers.addAll(_auth);
       final response = await client.send(request);
       if (response.statusCode != 200) {
-        throw ApiException.fromResponse(response.statusCode, '下载文件失败', '');
+        final errBytes = BytesBuilder(copy: false);
+        const maxErrBytes = 8192;
+        await for (final chunk in response.stream) {
+          final remaining = maxErrBytes - errBytes.length;
+          if (remaining <= 0) break;
+          if (chunk.length <= remaining) {
+            errBytes.add(chunk);
+          } else {
+            errBytes.add(chunk.sublist(0, remaining));
+            break;
+          }
+        }
+        final errBody = utf8.decode(errBytes.takeBytes(), allowMalformed: true);
+        throw ApiException.fromResponse(
+          response.statusCode,
+          '下载文件失败',
+          errBody,
+        );
       }
       const limit = MessagePayload.maxAttachmentBytes;
       if ((response.contentLength ?? 0) > limit) {
