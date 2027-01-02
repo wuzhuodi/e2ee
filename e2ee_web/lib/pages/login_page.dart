@@ -351,7 +351,7 @@ class _LoginPageState extends State<LoginPage> {
                         decoration: field(
                           '服务器地址',
                           Icons.dns_outlined,
-                          hint: 'chat.example.com（默认 https://）',
+                          hint: 'chat.example.com',
                           suffix: _recent.isEmpty
                               ? null
                               : PopupMenuButton<String>(
