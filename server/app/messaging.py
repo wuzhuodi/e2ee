@@ -57,6 +57,25 @@ class ConnectionManager:
         self.client_caps: dict[int, set[str]] = {}
         self._announced_online: set[int] = set()
         self._presence_locks: dict[int, list] = {}
+        self._presence_broadcast_locks: dict[int, list] = {}
+        self._presence_epoch: dict[int, int] = {}
+        self._next_epoch: int = 0
+
+    def _bump_epoch(self, user_id: int) -> int:
+        self._next_epoch += 1
+        self._presence_epoch[user_id] = self._next_epoch
+        return self._next_epoch
+
+    def current_epoch(self, user_id: int) -> int:
+        return self._presence_epoch.get(user_id, 0)
+
+    def _maybe_prune_epoch(self, user_id: int) -> None:
+        if (
+            user_id not in self.active
+            and user_id not in self._presence_locks
+            and user_id not in self._presence_broadcast_locks
+        ):
+            self._presence_epoch.pop(user_id, None)
 
     @asynccontextmanager
     async def acquire_presence(self, user_id: int):
@@ -75,6 +94,26 @@ class ConnectionManager:
             if entry[1] <= 0 and not lock.locked():
                 if self._presence_locks.get(user_id) is entry:
                     self._presence_locks.pop(user_id, None)
+            self._maybe_prune_epoch(user_id)
+
+    @asynccontextmanager
+    async def acquire_presence_broadcast(self, user_id: int):
+        """独立的轻量 per-user 广播顺序锁，防止快速重连时上下线扇出乱序，同时不阻塞连接/断开锁。"""
+        entry = self._presence_broadcast_locks.get(user_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._presence_broadcast_locks[user_id] = entry
+        entry[1] += 1
+        lock: asyncio.Lock = entry[0]
+        try:
+            async with lock:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and not lock.locked():
+                if self._presence_broadcast_locks.get(user_id) is entry:
+                    self._presence_broadcast_locks.pop(user_id, None)
+            self._maybe_prune_epoch(user_id)
 
     async def connect(
         self,
@@ -96,6 +135,7 @@ class ConnectionManager:
         self.token_hashes[user_id] = token_hash
         self.client_caps[user_id] = set(client_caps or ())
         self._announced_online.discard(user_id)
+        self._bump_epoch(user_id)
         return old if (old is not None and old is not ws) else None
 
     def mark_announced_online(self, user_id: int, ws: WebSocket) -> bool:
@@ -113,6 +153,7 @@ class ConnectionManager:
             self.client_caps.pop(user_id, None)
             was_announced = user_id in self._announced_online
             self._announced_online.discard(user_id)
+            self._bump_epoch(user_id)
             return True, was_announced
         return False, False
 
@@ -180,9 +221,23 @@ async def _fanout_send(
     )
 
 
-async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
-    """当管理员开启「显示在线状态」时，向有权限感知的在线客户端并发推送上下线事件。"""
+async def broadcast_presence(
+    user_id: int,
+    username: str,
+    online: bool,
+    *,
+    expected_epoch: int | None = None,
+) -> None:
+    """当管理员开启「显示在线状态」时，向有权限感知的在线客户端并发推送上下线事件。
+
+    通过 `expected_epoch` + `acquire_presence_broadcast` 确保快速重连/断线时不会乱序覆盖新状态。
+    """
     if not username:
+        return
+    if expected_epoch is not None and (
+        manager.current_epoch(user_id) != expected_epoch
+        or manager.is_online(user_id) != online
+    ):
         return
     features, known_uids = await asyncio.to_thread(
         _query_presence_targets_sync, user_id
@@ -190,27 +245,33 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
     if not features["show_online"]:
         return
 
-    if features["show_users"]:
-        target_ids = [uid for uid in list(manager.active.keys()) if uid != user_id]
-    else:
-        # show_users=false 时仅向同群或已形成双向通信关系的联系人推送，禁止陌生账号探测
-        target_ids = [
-            uid
-            for uid in known_uids
-            if uid != user_id and uid in manager.active
-        ]
+    async with manager.acquire_presence_broadcast(user_id):
+        if expected_epoch is not None and (
+            manager.current_epoch(user_id) != expected_epoch
+            or manager.is_online(user_id) != online
+        ):
+            return
+        if features["show_users"]:
+            target_ids = [uid for uid in list(manager.active.keys()) if uid != user_id]
+        else:
+            # show_users=false 时仅向同群或已形成双向通信关系的联系人推送，禁止陌生账号探测
+            target_ids = [
+                uid
+                for uid in known_uids
+                if uid != user_id and uid in manager.active
+            ]
 
-    if not target_ids:
-        return
-    payload = json.dumps(
-        {"type": "presence", "username": username, "online": online}
-    )
-    targets = [
-        (ws, payload)
-        for uid in target_ids
-        if (ws := manager.get(uid)) is not None
-    ]
-    await _fanout_send(targets)
+        if not target_ids:
+            return
+        payload = json.dumps(
+            {"type": "presence", "username": username, "online": online}
+        )
+        targets = [
+            (ws, payload)
+            for uid in target_ids
+            if (ws := manager.get(uid)) is not None
+        ]
+        await _fanout_send(targets)
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
@@ -337,6 +398,7 @@ async def kick_live_user(
     """
     ws: WebSocket | None = None
     should_broadcast_offline = False
+    offline_epoch = 0
     uname = username
     async with manager.acquire_presence(user_id):
         if (
@@ -360,9 +422,12 @@ async def kick_live_user(
             except Exception:
                 pass
             should_broadcast_offline = was_announced
+            offline_epoch = manager.current_epoch(user_id)
     if should_broadcast_offline and not manager.is_online(user_id):
         try:
-            await broadcast_presence(user_id, uname, False)
+            await broadcast_presence(
+                user_id, uname, False, expected_epoch=offline_epoch
+            )
         except Exception:
             pass
     try:
@@ -375,6 +440,7 @@ async def kick_upgrade_required(user_id: int, username: str = "") -> None:
     """当强制屏幕保护策略开启而在线客户端版本过低时，发送升级提示并以 4426 关闭连接。"""
     ws: WebSocket | None = None
     should_broadcast_offline = False
+    offline_epoch = 0
     uname = username
     async with manager.acquire_presence(user_id):
         ws = manager.get(user_id)
@@ -388,9 +454,12 @@ async def kick_upgrade_required(user_id: int, username: str = "") -> None:
             except Exception:
                 pass
             should_broadcast_offline = was_announced
+            offline_epoch = manager.current_epoch(user_id)
     if should_broadcast_offline and not manager.is_online(user_id):
         try:
-            await broadcast_presence(user_id, uname, False)
+            await broadcast_presence(
+                user_id, uname, False, expected_epoch=offline_epoch
+            )
         except Exception:
             pass
     await _send_with_timeout(
@@ -446,7 +515,9 @@ async def handle_ws(
                 pass
     if old_ws is not None:
         try:
-            await old_ws.close(code=4000)
+            await asyncio.wait_for(
+                old_ws.close(code=4000), timeout=_BROADCAST_SEND_TIMEOUT_S
+            )
         except Exception:
             pass
     try:
@@ -474,10 +545,15 @@ async def handle_ws(
         # 上线优先推送离线密文，避免等待跨用户在线状态扇出 I/O 并减少刚建连期间的重复投递窗口
         await _deliver_pending(user_id, ws)
         should_announce_online = False
+        online_epoch = 0
         async with manager.acquire_presence(user_id):
             should_announce_online = manager.mark_announced_online(user_id, ws)
+            if should_announce_online:
+                online_epoch = manager.current_epoch(user_id)
         if should_announce_online and manager.get(user_id) is ws:
-            await broadcast_presence(user_id, username, True)
+            await broadcast_presence(
+                user_id, username, True, expected_epoch=online_epoch
+            )
         while True:
             raw = await ws.receive_text()
             if len(raw.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
@@ -507,6 +583,7 @@ async def handle_ws(
         logger.exception("websocket error for user=%s", username)
     finally:
         should_broadcast_offline = False
+        offline_epoch = 0
         async with manager.acquire_presence(user_id):
             went_offline, was_announced = manager.disconnect(user_id, ws)
             if went_offline and not manager.is_online(user_id):
@@ -515,9 +592,12 @@ async def handle_ws(
                 except Exception:
                     pass
                 should_broadcast_offline = was_announced
+                offline_epoch = manager.current_epoch(user_id)
         if should_broadcast_offline and not manager.is_online(user_id):
             try:
-                await broadcast_presence(user_id, username, False)
+                await broadcast_presence(
+                    user_id, username, False, expected_epoch=offline_epoch
+                )
             except Exception:
                 pass
 

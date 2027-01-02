@@ -1152,19 +1152,26 @@ async def create_group(
     req: CreateGroupRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    features = await asyncio.to_thread(get_server_features)
+    name = req.name.strip()
+    if not name or len(name) > 64:
+        raise HTTPException(status_code=400, detail="群名称长度需在 1~64 字符之间")
     other_members = {
         m.strip()
         for m in req.members
         if isinstance(m, str) and m.strip() and m.strip() != user["username"]
     }
-    # M-5: show_users=false 时按被探测成员数计费，防止单次建群请求批量枚举多达 100 个用户名
-    write_cost = 1 if features["show_users"] else max(1, min(len(other_members), 20))
+    if not other_members:
+        raise HTTPException(status_code=400, detail="群组至少需要 2 名成员")
+    if len(other_members) + 1 > MAX_GROUP_MEMBERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"群组成员数量不能超过 {MAX_GROUP_MEMBERS} 人",
+        )
+    features = await asyncio.to_thread(get_server_features)
+    # M-5/M-2: show_users=false 时按真实去重候选成员数全额计费，杜绝截断导致批量探测用户名绕过配额
+    write_cost = 1 if features["show_users"] else len(other_members)
     if not security.check_and_record_group_write(user["user_id"], cost=write_cost):
         raise HTTPException(status_code=429, detail="群组操作过于频繁，请稍后再试")
-    name = req.name.strip()
-    if not name or len(name) > 64:
-        raise HTTPException(status_code=400, detail="群名称长度需在 1~64 字符之间")
     result, notify_ids = await asyncio.to_thread(
         _create_group_sync,
         user["user_id"],

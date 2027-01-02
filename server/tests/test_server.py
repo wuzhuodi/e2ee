@@ -1213,8 +1213,34 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
                 a_recv = json.loads(ws_a.receive_text())
             assert a_recv["type"] == "message"
 
-    # Round 7 M-1: WS 全部断开后，_presence_locks 必须自动回收归零（无内存泄漏）
+    # Round 7 M-1 & 2c5148d M-1: WS 全部断开后，锁与 epoch 状态必须全部自动回收归零（无内存泄漏）
     assert len(main_mod.messaging.manager._presence_locks) == 0
+    assert len(main_mod.messaging.manager._presence_broadcast_locks) == 0
+    assert len(main_mod.messaging.manager._presence_epoch) == 0
+
+    # 2c5148d M-2: show_users=false 下建群先拒绝超 MAX_GROUP_MEMBERS（不扣配额），且不截断按真实去重人数计费
+    sec_mod.reset_all_rate_limits()
+    db_mod.set_server_features(show_users=False, show_online=True)
+    r_too_many = client.post(
+        "/api/groups",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        json={
+            "name": "超限群",
+            "members": [f"probe_over_{i}" for i in range(main_mod.MAX_GROUP_MEMBERS + 5)],
+        },
+    )
+    assert r_too_many.status_code == 400
+    # 41 个候选成员超过 40 次/5分钟配额上限，必须直接 429（不再被截断为 20）
+    r_enum_41 = client.post(
+        "/api/groups",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        json={
+            "name": "探测群",
+            "members": [f"probe_enum_{i}" for i in range(41)],
+        },
+    )
+    assert r_enum_41.status_code == 429
+    sec_mod.reset_all_rate_limits()
 
     # M-3: DELETE /api/me/conversations 同步清除 user_contacts 与 user_message_edges
     with db_mod.get_conn() as conn:

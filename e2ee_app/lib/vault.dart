@@ -543,8 +543,13 @@ class VaultManager {
       throw StateError('该账号已存在本地保险库，请直接解锁或重置本地数据');
     }
     final dek = _randomBytes(32);
-    await _writeVaultMeta(username, dek, password);
-    return _buildSession(username, dek);
+    try {
+      await _writeVaultMeta(username, dek, password);
+      return await _buildSession(username, dek);
+    } catch (_) {
+      dek.fillRange(0, dek.length, 0);
+      rethrow;
+    }
   }
 
   /// 迁移旧版明文 db_key：生成新的加密信封 vault_meta_$username，并返回旧 db_key 供 DB 就地重加密。
@@ -562,9 +567,14 @@ class VaultManager {
     }
 
     final dek = _randomBytes(32);
-    await _writeVaultMeta(username, dek, newPassword);
-    final session = await _buildSession(username, dek);
-    return LegacyMigrationResult(session: session, legacyDbKeyHex: legacyHex);
+    try {
+      await _writeVaultMeta(username, dek, newPassword);
+      final session = await _buildSession(username, dek);
+      return LegacyMigrationResult(session: session, legacyDbKeyHex: legacyHex);
+    } catch (_) {
+      dek.fillRange(0, dek.length, 0);
+      rethrow;
+    }
   }
 
   /// 在旧数据库完成重加密后调用，立即删除旧版明文 db_key_$username 与 db_key。
@@ -938,78 +948,91 @@ class VaultManager {
       _withUserLock(_masterLocks, username, () => _disableBiometricUnlockInternal(username));
 
   /// 使用硬件绑定生物密钥解锁；系统检测到生物特征变更使密钥失效时自动清除槽位并强制回退主密码。
-  Future<VaultSession> unlockWithBiometrics(String username) async {
-    final metaRaw = await _store.read(_bioWrappedKey(username));
-    if (metaRaw == null) {
-      throw const VaultBiometricFailedException('尚未启用生物验证解锁');
-    }
-    if (!await _biometrics.isAvailable()) {
-      await disableBiometricUnlock(username);
-      throw const VaultBiometricInvalidatedException(
-        '当前设备硬件生物验证不可用，请使用本地主密码解锁',
-      );
-    }
+  /// 全程持有 `_masterLocks` 串行化，防止与改密/禁用生物识别/清库操作并发竞态。
+  Future<VaultSession> unlockWithBiometrics(String username) =>
+      _withUserLock(_masterLocks, username, () async {
+        final metaRaw = await _store.read(_bioWrappedKey(username));
+        if (metaRaw == null) {
+          throw const VaultBiometricFailedException('尚未启用生物验证解锁');
+        }
+        if (!await _biometrics.isAvailable()) {
+          await _disableBiometricUnlockInternal(username);
+          throw const VaultBiometricInvalidatedException(
+            '当前设备硬件生物验证不可用，请使用本地主密码解锁',
+          );
+        }
 
-    final Map<String, dynamic> meta;
-    try {
-      final decoded = jsonDecode(metaRaw);
-      if (decoded is! Map<String, dynamic> ||
-          decoded['hardware_bound'] != true) {
-        await disableBiometricUnlock(username);
-        throw const VaultBiometricInvalidatedException(
-          '检测到旧版非硬件绑定生物解锁数据，已自动清理，请使用主密码重新启用',
-        );
-      }
-      meta = decoded;
-    } on VaultBiometricInvalidatedException {
-      rethrow;
-    } catch (_) {
-      await disableBiometricUnlock(username);
-      throw const VaultBiometricInvalidatedException(
-        '生物解锁元数据损坏，已清除，请使用本地主密码解锁',
-      );
-    }
+        final Map<String, dynamic> meta;
+        try {
+          final decoded = jsonDecode(metaRaw);
+          if (decoded is! Map<String, dynamic> ||
+              decoded['hardware_bound'] != true) {
+            await _disableBiometricUnlockInternal(username);
+            throw const VaultBiometricInvalidatedException(
+              '检测到旧版非硬件绑定生物解锁数据，已自动清理，请使用主密码重新启用',
+            );
+          }
+          meta = decoded;
+        } on VaultBiometricInvalidatedException {
+          rethrow;
+        } catch (_) {
+          await _disableBiometricUnlockInternal(username);
+          throw const VaultBiometricInvalidatedException(
+            '生物解锁元数据损坏，已清除，请使用本地主密码解锁',
+          );
+        }
 
-    final alias = (meta['alias'] as String?) ?? _bioKeyAlias(username);
-    final hwMeta = (meta['meta'] as Map<String, dynamic>?) ?? const {};
-    try {
-      final dek = await _biometrics.unwrapDek(
-        alias: alias,
-        wrappedMeta: hwMeta,
-        reason: '验证身份以解锁 Qivern',
-      );
-      return await _buildSession(username, dek);
-    } on VaultBiometricInvalidatedException {
-      await disableBiometricUnlock(username);
-      rethrow;
-    }
-  }
+        final alias = (meta['alias'] as String?) ?? _bioKeyAlias(username);
+        final hwMeta = (meta['meta'] as Map<String, dynamic>?) ?? const {};
+        try {
+          final dek = await _biometrics.unwrapDek(
+            alias: alias,
+            wrappedMeta: hwMeta,
+            reason: '验证身份以解锁 Qivern',
+          );
+          try {
+            return await _buildSession(username, dek);
+          } catch (_) {
+            dek.fillRange(0, dek.length, 0);
+            rethrow;
+          }
+        } on VaultBiometricInvalidatedException {
+          await _disableBiometricUnlockInternal(username);
+          rethrow;
+        }
+      });
 
   /// 彻底清除该用户的保险库元数据、硬件生物密钥、快捷解锁槽、偏好与该账号旧版明文密钥。
+  /// 统一遵循 `_masterLocks -> _pinLocks` 锁序，杜绝与并发解锁/启停操作交错导致旧槽位残留。
   /// [deleteLegacyGlobalKey] 默认 false，避免多账号场景下误删同设备其他未迁移账号共用的旧版全局 db_key。
   Future<void> wipeVault(
     String username, {
     bool deleteLegacyGlobalKey = false,
-  }) async {
-    _masterFailCount.remove(username);
-    _masterLockoutUntil.remove(username);
-    _masterFailLoadedUsers.remove(username);
-    await _deleteBioHardwareKeys(username);
-    await _store.delete(_vaultMetaKey(username));
-    await _store.delete(_masterFailStateKey(username));
-    await _store.delete(_pinWrappedKey(username));
-    await _store.delete(_pinDeviceKey(username));
-    await _store.delete(_pinFailCountKey(username));
-    await _store.delete(_bioWrappedKey(username));
-    await _store.delete(_legacyBioWrapSecretKey(username));
-    await _store.delete(_prefsKey(username));
-    await _store.delete(_onboardingDoneKey(username));
-    await _store.delete(_legacyUserDbKey(username));
-    await _store.delete(_legacyAadOwnerKey(username));
-    if (deleteLegacyGlobalKey) {
-      await _store.delete(_legacyGlobalDbKey);
-    }
-  }
+  }) =>
+      _withUserLock(
+        _masterLocks,
+        username,
+        () => _withPinLock(username, () async {
+          _masterFailCount.remove(username);
+          _masterLockoutUntil.remove(username);
+          _masterFailLoadedUsers.remove(username);
+          await _deleteBioHardwareKeys(username);
+          await _store.delete(_vaultMetaKey(username));
+          await _store.delete(_masterFailStateKey(username));
+          await _store.delete(_pinWrappedKey(username));
+          await _store.delete(_pinDeviceKey(username));
+          await _store.delete(_pinFailCountKey(username));
+          await _store.delete(_bioWrappedKey(username));
+          await _store.delete(_legacyBioWrapSecretKey(username));
+          await _store.delete(_prefsKey(username));
+          await _store.delete(_onboardingDoneKey(username));
+          await _store.delete(_legacyUserDbKey(username));
+          await _store.delete(_legacyAadOwnerKey(username));
+          if (deleteLegacyGlobalKey) {
+            await _store.delete(_legacyGlobalDbKey);
+          }
+        }),
+      );
 
   // -------------------------------------------------------------------------
   // 内部密码学原语

@@ -1054,7 +1054,7 @@ class ChatClient extends ChangeNotifier {
   /// 立即触发重连（UI 手动重试、切回前台恢复或重新接管用）。
   /// 注意：不预先清零 `_upgradeRequired`，仅当新连接真正收到服务端 `auth_ok` 时才清除；
   /// 若服务端已判定登录过期（4401），则严禁再用失效 token 重连。
-  Future<void> reconnectNow() async {
+  Future<void> reconnectNow({Duration? handshakeTimeout}) async {
     if (_disposed || _connected || _authExpired) return;
     _reconnectTimer?.cancel();
     _resumeProbeTimer?.cancel();
@@ -1065,7 +1065,9 @@ class ChatClient extends ChangeNotifier {
       _error = null;
     }
     notifyListeners();
-    await _connectWs();
+    await _connectWs(
+      handshakeTimeout: handshakeTimeout ?? const Duration(seconds: 15),
+    );
   }
 
   /// 发送前若未连接（且非被踢/锁定），自动尝试重连并短暂等待 auth_ok（单飞锁防并发覆盖 _authOkCompleter）。
@@ -1088,16 +1090,20 @@ class ChatClient extends ChangeNotifier {
       return existing;
     }
     final task = () async {
+      const totalBudget = Duration(seconds: 6);
+      final deadline = DateTime.now().add(totalBudget);
       final waiter = Completer<void>();
       _authOkCompleter = waiter;
-      await reconnectNow();
+      await reconnectNow(handshakeTimeout: const Duration(seconds: 5));
       if (_connected && _channel != null) return;
-      try {
-        await waiter.future.timeout(const Duration(seconds: 5));
-      } catch (_) {
-        if (!_connected || _channel == null) {
-          throw Exception('当前未连接到服务器，自动重连未成功，请检查网络后重试');
-        }
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining > Duration.zero) {
+        try {
+          await waiter.future.timeout(remaining);
+        } catch (_) {}
+      }
+      if (!_connected || _channel == null) {
+        throw Exception('当前未连接到服务器，自动重连未成功，请检查网络后重试');
       }
     }();
     _ensuringConnection = task;
@@ -1110,7 +1116,9 @@ class ChatClient extends ChangeNotifier {
     }
   }
 
-  Future<void> _connectWs() async {
+  Future<void> _connectWs({
+    Duration handshakeTimeout = const Duration(seconds: 15),
+  }) async {
     if (_disposed ||
         _api == null ||
         _kickedByOtherDevice ||
@@ -1152,7 +1160,7 @@ class ChatClient extends ChangeNotifier {
       // web_socket_channel 3.x：先挂载错误处理并等待握手完成，防止异步握手异常成为未捕获错误
       final readyFuture = channel.ready;
       unawaited(readyFuture.catchError((_) {}));
-      await readyFuture.timeout(const Duration(seconds: 15));
+      await readyFuture.timeout(handshakeTimeout);
       if (_disposed ||
           generation != _wsGeneration ||
           !identical(_channel, channel) ||
@@ -1715,20 +1723,28 @@ class ChatClient extends ChangeNotifier {
 
   /// 检查对方身份公钥是否确实变更：先调用只读身份接口避免浪费对方 OPK，确认变更后再拉取完整公钥包。
   Future<bool> _preparePendingIdentityChange(String peer) async {
+    final startGen = _sessionGeneration;
+    bool isStillActive() =>
+        !_disposed &&
+        !_isLocked &&
+        startGen == _sessionGeneration &&
+        _crypto != null;
     try {
       final api = _api;
       final crypto = _crypto;
-      if (api == null || crypto == null || _isLocked) return false;
+      if (api == null || crypto == null || !isStillActive()) return false;
       final idInfo = await api.fetchIdentityOnly(peer);
-      if (_isLocked || _crypto == null) return false;
+      if (!isStillActive()) return false;
       if (idInfo != null && await crypto.verifyIdentity(peer, idInfo)) {
         return false;
       }
+      if (!isStillActive()) return false;
       final bundle = await api.fetchKeys(peer);
-      if (_isLocked || _crypto == null) return false;
+      if (!isStillActive()) return false;
       if (await crypto.verifyIdentity(peer, bundle)) {
         return false;
       }
+      if (!isStillActive()) return false;
       final rawIdentityPub = bundle['identity_pub'];
       if (rawIdentityPub is! String || rawIdentityPub.isEmpty) {
         return false;
@@ -1736,11 +1752,13 @@ class ChatClient extends ChangeNotifier {
       final peerIdentity = PublicKey.deserialize(
         bytes: base64Decode(rawIdentityPub),
       );
-      _pendingIdentityBundles[peer] = bundle;
-      _pendingIdentityChange[peer] = await crypto.safetyNumberWithKey(
+      final safetyNum = await crypto.safetyNumberWithKey(
         peer,
         peerIdentity,
       );
+      if (!isStillActive()) return false;
+      _pendingIdentityBundles[peer] = bundle;
+      _pendingIdentityChange[peer] = safetyNum;
       notifyListeners();
       return true;
     } catch (e) {
@@ -1883,6 +1901,7 @@ class ChatClient extends ChangeNotifier {
 
   /// 当关闭服务器成员列表但开启在线状态时，仅向服务器订阅并查询本地已知联系人/群成员的在线状态。
   Future<void> syncKnownPeersPresence() async {
+    final startGen = _sessionGeneration;
     if (_disposed || _isLocked || _api == null) return;
     final peers = _collectKnownPeers();
     if (_connected && _channel != null) {
@@ -1907,7 +1926,7 @@ class ChatClient extends ChangeNotifier {
       return;
     }
     final res = await _api!.fetchPresence(peers);
-    if (_disposed || _isLocked) return;
+    if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     if (!res.showOnline) {
       _applyServerFeatures(
         ServerFeatures(
@@ -2735,7 +2754,10 @@ class ChatClient extends ChangeNotifier {
       beforeId: oldestId,
     );
     if (_disposed || _isLocked || startGen != _sessionGeneration) return false;
-    _hasMoreHistory[peer] = older.length >= _pageSize;
+    final prevHasMore = _hasMoreHistory[peer];
+    final nextHasMore = older.length >= _pageSize;
+    _hasMoreHistory[peer] = nextHasMore;
+    var changed = prevHasMore != nextHasMore;
     if (older.isNotEmpty) {
       final decoded = older
           .map(
@@ -2756,10 +2778,13 @@ class ChatClient extends ChangeNotifier {
           .toList();
       if (prepended.isNotEmpty) {
         _conversations[peer] = [...prepended, ...latest];
-        notifyListeners();
+        changed = true;
       }
     }
-    return _hasMoreHistory[peer] ?? false;
+    if (changed) {
+      notifyListeners();
+    }
+    return nextHasMore;
   }
 
   @override

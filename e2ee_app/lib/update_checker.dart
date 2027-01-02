@@ -597,12 +597,22 @@ class UpdateChecker {
     );
   }
 
-  /// 调用系统默认浏览器打开 GitHub Release 页面（仅允许 https://）；若系统不支持直接唤起则回退为复制链接。
-  static Future<void> openReleaseUrl(BuildContext context, String url) async {
+  /// 调用系统默认浏览器打开 GitHub Release 页面（仅允许受信任的本仓库 Release HTTPS 地址）；
+  /// 若系统不支持直接唤起则回退为复制链接。
+  static Future<void> openReleaseUrl(
+    BuildContext context,
+    String url, {
+    String repo = kGitHubRepo,
+  }) async {
+    if (!_isTrustedGitHubReleaseUrl(url, repo)) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已拦截不受信任的更新下载链接')),
+      );
+      return;
+    }
     final uri = Uri.tryParse(url.trim());
-    if (uri != null &&
-        uri.scheme.toLowerCase() == 'https' &&
-        uri.host.isNotEmpty) {
+    if (uri != null) {
       try {
         final ok = await launchUrl(
           uri,

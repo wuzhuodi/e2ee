@@ -884,9 +884,24 @@ def main() -> None:
                 os.chmod(str(bak_dir), 0o750)
             except OSError:
                 pass
-            # 多个管理端可能同时请求快照，串行执行清理与创建。
+            # 多个管理端可能同时请求快照，串行执行清理与创建（显式以 0o640 权限建锁文件）。
             import fcntl
-            with (bak_dir / ".prepare.lock").open("a") as backup_lock:
+            lock_path = bak_dir / ".prepare.lock"
+            lock_fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_APPEND | os.O_WRONLY,
+                0o640,
+            )
+            try:
+                if hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(lock_fd, 0o640)
+                    except OSError:
+                        pass
+            except Exception:
+                os.close(lock_fd)
+                raise
+            with os.fdopen(lock_fd, "a") as backup_lock:
                 fcntl.flock(backup_lock, fcntl.LOCK_EX)
                 # 清扫 1 小时前残留的历史临时快照
                 now_ts = time.time()

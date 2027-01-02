@@ -92,18 +92,23 @@ EncryptedAttachment encryptAttachmentBytes(Uint8List plaintext) {
   final r = Random.secure();
   final key = Uint8List.fromList(List.generate(32, (_) => r.nextInt(256)));
   final nonce = Uint8List.fromList(List.generate(12, (_) => r.nextInt(256)));
-  final cipher = Aes256GcmSiv(key: key);
-  final ct = cipher.encrypt(
-    plaintext: plaintext,
-    nonce: nonce,
-    associatedData: Uint8List(0),
-  );
-  return EncryptedAttachment(
-    ciphertext: ct,
-    keyBase64: base64Encode(key),
-    nonceBase64: base64Encode(nonce),
-    encVersion: 1,
-  );
+  try {
+    final cipher = Aes256GcmSiv(key: key);
+    final ct = cipher.encrypt(
+      plaintext: plaintext,
+      nonce: nonce,
+      associatedData: Uint8List(0),
+    );
+    return EncryptedAttachment(
+      ciphertext: ct,
+      keyBase64: base64Encode(key),
+      nonceBase64: base64Encode(nonce),
+      encVersion: 1,
+    );
+  } finally {
+    key.fillRange(0, key.length, 0);
+    nonce.fillRange(0, nonce.length, 0);
+  }
 }
 
 /// 执行 v1 整块加密，避免大附件阻塞 UI 线程。
@@ -122,12 +127,17 @@ Uint8List decryptAttachmentBytes({
 }) {
   final key = Uint8List.fromList(base64Decode(keyBase64));
   final nonce = Uint8List.fromList(base64Decode(nonceBase64));
-  final cipher = Aes256GcmSiv(key: key);
-  return cipher.decrypt(
-    ciphertext: ciphertext,
-    nonce: nonce,
-    associatedData: Uint8List(0),
-  );
+  try {
+    final cipher = Aes256GcmSiv(key: key);
+    return cipher.decrypt(
+      ciphertext: ciphertext,
+      nonce: nonce,
+      associatedData: Uint8List(0),
+    );
+  } finally {
+    key.fillRange(0, key.length, 0);
+    nonce.fillRange(0, nonce.length, 0);
+  }
 }
 
 /// v2 流式分块加密（内存态字节版本，供测试与中小附件使用）。
@@ -141,41 +151,46 @@ EncryptedAttachment encryptAttachmentChunkedBytes(
   final baseNonce = Uint8List.fromList(
     List.generate(12, (_) => r.nextInt(256)),
   );
-  final cipher = Aes256GcmSiv(key: key);
+  try {
+    final cipher = Aes256GcmSiv(key: key);
 
-  final out = BytesBuilder(copy: false);
-  out.add(kChunkedAttachmentMagic);
-  final headerMeta = ByteData(4)..setUint32(0, chunkSize, Endian.big);
-  out.add(headerMeta.buffer.asUint8List());
+    final out = BytesBuilder(copy: false);
+    out.add(kChunkedAttachmentMagic);
+    final headerMeta = ByteData(4)..setUint32(0, chunkSize, Endian.big);
+    out.add(headerMeta.buffer.asUint8List());
 
-  var offset = 0;
-  var chunkIndex = 0;
-  while (true) {
-    final end = (offset + chunkSize) > plaintext.length
-        ? plaintext.length
-        : (offset + chunkSize);
-    final isFinal = end >= plaintext.length;
-    final slice = Uint8List.sublistView(plaintext, offset, end);
-    final ct = cipher.encrypt(
-      plaintext: slice,
-      nonce: _deriveChunkNonce(baseNonce, chunkIndex),
-      associatedData: _chunkAad(chunkIndex, isFinal),
+    var offset = 0;
+    var chunkIndex = 0;
+    while (true) {
+      final end = (offset + chunkSize) > plaintext.length
+          ? plaintext.length
+          : (offset + chunkSize);
+      final isFinal = end >= plaintext.length;
+      final slice = Uint8List.sublistView(plaintext, offset, end);
+      final ct = cipher.encrypt(
+        plaintext: slice,
+        nonce: _deriveChunkNonce(baseNonce, chunkIndex),
+        associatedData: _chunkAad(chunkIndex, isFinal),
+      );
+      final lenBytes = ByteData(4)..setUint32(0, ct.length, Endian.big);
+      out.add(lenBytes.buffer.asUint8List());
+      out.add(ct);
+
+      if (isFinal) break;
+      offset = end;
+      chunkIndex++;
+    }
+
+    return EncryptedAttachment(
+      ciphertext: out.takeBytes(),
+      keyBase64: base64Encode(key),
+      nonceBase64: base64Encode(baseNonce),
+      encVersion: 2,
     );
-    final lenBytes = ByteData(4)..setUint32(0, ct.length, Endian.big);
-    out.add(lenBytes.buffer.asUint8List());
-    out.add(ct);
-
-    if (isFinal) break;
-    offset = end;
-    chunkIndex++;
+  } finally {
+    key.fillRange(0, key.length, 0);
+    baseNonce.fillRange(0, baseNonce.length, 0);
   }
-
-  return EncryptedAttachment(
-    ciphertext: out.takeBytes(),
-    keyBase64: base64Encode(key),
-    nonceBase64: base64Encode(baseNonce),
-    encVersion: 2,
-  );
 }
 
 /// 自动识别 v2（E2EECHK1）或 v1 整块密文并解密（内存态）。
@@ -203,47 +218,52 @@ Uint8List decryptAttachmentBytesAuto({
 
   final key = Uint8List.fromList(base64Decode(keyBase64));
   final baseNonce = Uint8List.fromList(base64Decode(nonceBase64));
-  final cipher = Aes256GcmSiv(key: key);
+  try {
+    final cipher = Aes256GcmSiv(key: key);
 
-  final out = BytesBuilder(copy: false);
-  var offset = kChunkedAttachmentMagic.length + 4;
-  var chunkIndex = 0;
-  var sawFinal = false;
+    final out = BytesBuilder(copy: false);
+    var offset = kChunkedAttachmentMagic.length + 4;
+    var chunkIndex = 0;
+    var sawFinal = false;
 
-  while (offset < ciphertext.length) {
-    if (offset + 4 > ciphertext.length) {
-      throw const FormatException('分块附件长度字段截断');
+    while (offset < ciphertext.length) {
+      if (offset + 4 > ciphertext.length) {
+        throw const FormatException('分块附件长度字段截断');
+      }
+      final ctLen = ByteData.sublistView(
+        ciphertext,
+        offset,
+        offset + 4,
+      ).getUint32(0, Endian.big);
+      offset += 4;
+      if (ctLen < 16 ||
+          ctLen > chunkSize + 16 ||
+          offset + ctLen > ciphertext.length) {
+        throw const FormatException('分块附件密文长度非法或截断');
+      }
+      final ctSlice = Uint8List.sublistView(ciphertext, offset, offset + ctLen);
+      offset += ctLen;
+      final isFinal = offset >= ciphertext.length;
+      final pt = cipher.decrypt(
+        ciphertext: ctSlice,
+        nonce: _deriveChunkNonce(baseNonce, chunkIndex),
+        associatedData: _chunkAad(chunkIndex, isFinal),
+      );
+      out.add(pt);
+      if (isFinal) {
+        sawFinal = true;
+        break;
+      }
+      chunkIndex++;
     }
-    final ctLen = ByteData.sublistView(
-      ciphertext,
-      offset,
-      offset + 4,
-    ).getUint32(0, Endian.big);
-    offset += 4;
-    if (ctLen < 16 ||
-        ctLen > chunkSize + 16 ||
-        offset + ctLen > ciphertext.length) {
-      throw const FormatException('分块附件密文长度非法或截断');
+    if (!sawFinal) {
+      throw const FormatException('分块附件缺少结束块');
     }
-    final ctSlice = Uint8List.sublistView(ciphertext, offset, offset + ctLen);
-    offset += ctLen;
-    final isFinal = offset >= ciphertext.length;
-    final pt = cipher.decrypt(
-      ciphertext: ctSlice,
-      nonce: _deriveChunkNonce(baseNonce, chunkIndex),
-      associatedData: _chunkAad(chunkIndex, isFinal),
-    );
-    out.add(pt);
-    if (isFinal) {
-      sawFinal = true;
-      break;
-    }
-    chunkIndex++;
+    return out.takeBytes();
+  } finally {
+    key.fillRange(0, key.length, 0);
+    baseNonce.fillRange(0, baseNonce.length, 0);
   }
-  if (!sawFinal) {
-    throw const FormatException('分块附件缺少结束块');
-  }
-  return out.takeBytes();
 }
 
 /// 执行自动识别版本的内存态解密。

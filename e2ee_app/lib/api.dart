@@ -519,6 +519,24 @@ class Api {
     return jsonDecode(resp.body)['id'] as String;
   }
 
+  Future<String> _readBoundedErrorBody(
+    Stream<List<int>> stream, {
+    int maxErrBytes = 8192,
+  }) async {
+    final errBytes = BytesBuilder(copy: false);
+    await for (final chunk in stream) {
+      final remaining = maxErrBytes - errBytes.length;
+      if (remaining <= 0) break;
+      if (chunk.length <= remaining) {
+        errBytes.add(chunk);
+      } else {
+        errBytes.add(chunk.sublist(0, remaining));
+        break;
+      }
+    }
+    return utf8.decode(errBytes.takeBytes(), allowMalformed: true);
+  }
+
   /// 下载加密附件密文（内存态，严格限制单次缓冲上限以防 OOM；大附件请使用 `downloadAttachmentToFile`）。
   Future<Uint8List> downloadAttachment(
     String attachmentId, {
@@ -531,19 +549,7 @@ class Api {
       req.headers.addAll(_auth);
       final streamed = await c.send(req);
       if (streamed.statusCode != 200) {
-        final errBytes = BytesBuilder(copy: false);
-        const maxErrBytes = 8192;
-        await for (final chunk in streamed.stream) {
-          final remaining = maxErrBytes - errBytes.length;
-          if (remaining <= 0) break;
-          if (chunk.length <= remaining) {
-            errBytes.add(chunk);
-          } else {
-            errBytes.add(chunk.sublist(0, remaining));
-            break;
-          }
-        }
-        final errBody = utf8.decode(errBytes.takeBytes(), allowMalformed: true);
+        final errBody = await _readBoundedErrorBody(streamed.stream);
         throw ApiException.fromResponse(streamed.statusCode, '下载文件失败', errBody);
       }
       if ((streamed.contentLength ?? 0) > maxBytes) {
@@ -574,7 +580,7 @@ class Api {
         req.headers.addAll(_auth);
         final streamed = await c.send(req);
         if (streamed.statusCode != 200) {
-          final body = await streamed.stream.bytesToString();
+          final body = await _readBoundedErrorBody(streamed.stream);
           throw ApiException.fromResponse(streamed.statusCode, '下载文件失败', body);
         }
         final sink = destination.openWrite();

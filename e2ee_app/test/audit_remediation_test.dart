@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -10,6 +11,7 @@ import 'package:e2ee_app/error_utils.dart';
 import 'package:e2ee_app/file_safety.dart';
 import 'package:e2ee_app/image_utils.dart';
 import 'package:e2ee_app/screen_security.dart';
+import 'package:e2ee_app/temp_cleanup.dart';
 import 'package:e2ee_app/update_checker.dart';
 import 'package:e2ee_app/vault.dart';
 import 'package:e2ee_app/widgets/implicit_watermark.dart';
@@ -597,6 +599,58 @@ void main() {
       now = now.add(const Duration(seconds: 2));
       final unlocked = await vm.unlock('carol', 'NewMaster#2026');
       unlocked.lock();
+    });
+
+    test('2c5148d M-4 & L-7: wipeVault serializes under _masterLocks->_pinLocks and savePreview keeps newer entry', () async {
+      final store = _MemStore();
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+      final s = await vm.createVault('dave', 'DavePass#2026');
+      s.lock();
+      await vm.enablePinUnlock('dave', 'DavePass#2026', '123456');
+
+      // 并发 wipeVault 与 enablePinUnlock / unlockWithPin 不得死锁且最终彻底清理无残留槽位
+      final wipeFut = vm.wipeVault('dave');
+      final enablePinFut = vm.enablePinUnlock('dave', 'DavePass#2026', '654321');
+      final pinFut = vm.unlockWithPin('dave', '123456');
+      await wipeFut.timeout(const Duration(seconds: 5));
+      await expectLater(
+        enablePinFut.timeout(const Duration(seconds: 5)),
+        throwsA(isA<VaultWrongPasswordException>()),
+      );
+      try {
+        final sPin = await pinFut.timeout(const Duration(seconds: 5));
+        sPin.lock();
+      } on VaultPinLockedException {
+        // 若 wipeVault 先拿到 _pinLocks，则 unlockWithPin 应抛出 VaultPinLockedException
+      }
+      expect(await vm.hasVault('dave'), isFalse);
+      expect(await vm.hasPinUnlock('dave'), isFalse);
+
+      // L-7: 同路径并发 savePreview，先完成者不得误删后发起的跟踪 Future
+      final dir = await Directory.systemTemp.createTemp('e2ee_save_race_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final target = File('${dir.path}/preview.bin');
+      await target.writeAsBytes([1, 2, 3]);
+      final c1 = Completer<void>();
+      final c2 = Completer<void>();
+      final f1 = TempPreviewCleaner.savePreview(target, () => c1.future);
+      final f2 = TempPreviewCleaner.savePreview(target, () => c2.future);
+      c1.complete();
+      await f1;
+      var deleteDone = false;
+      final delFut = TempPreviewCleaner.deleteQuietly(target).then((_) {
+        deleteDone = true;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      // 第二个保存尚未结束，deleteQuietly 必须等待而不提前删文件
+      expect(deleteDone, isFalse);
+      expect(await target.exists(), isTrue);
+      c2.complete();
+      await Future.wait([f2, delFut]);
+      expect(deleteDone, isTrue);
+      expect(await target.exists(), isFalse);
     });
   });
 }

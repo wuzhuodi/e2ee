@@ -2,15 +2,33 @@
   const REPO = "wuzhuodi/qivern";
   const RELEASE_FALLBACK = `https://github.com/${REPO}/releases/latest`;
 
-  // 1. Theme toggle
+  // 1. Theme toggle (gracefully degrade when localStorage is blocked in sandboxed WebViews)
   const root = document.documentElement;
   const themeBtn = document.getElementById("theme-toggle");
   const brandLogo = document.getElementById("brand-logo");
-  const savedTheme = localStorage.getItem("e2ee-site-theme");
-  const preferred = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  const readSavedTheme = () => {
+    try {
+      return window.localStorage.getItem("e2ee-site-theme");
+    } catch (_) {
+      return null;
+    }
+  };
+  const writeSavedTheme = (mode) => {
+    try {
+      window.localStorage.setItem("e2ee-site-theme", mode);
+    } catch (_) {
+      // Storage unavailable; keep theme state in memory/DOM only.
+    }
+  };
+  const savedTheme = readSavedTheme();
+  const preferred =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
   const setTheme = (mode) => {
     root.setAttribute("data-theme", mode);
-    localStorage.setItem("e2ee-site-theme", mode);
+    writeSavedTheme(mode);
     if (brandLogo) {
       brandLogo.src = mode === "light" ? "./logo-light.png" : "./logo-dark.png";
     }
