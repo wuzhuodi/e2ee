@@ -3,7 +3,7 @@
 const String kAdminAppName = 'Qivern Server Admin';
 const String kAdminAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '2.0.0',
+  defaultValue: '2.1.0',
 );
 const String kCopyrightOwner = 'Wu Zhuodi';
 const String kGitHubRepo = 'wuzhuodi/qivern';

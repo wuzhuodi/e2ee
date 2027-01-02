@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:libsignal/libsignal.dart';
 
+import 'l10n/app_locale.dart';
 import 'stores.dart';
 
 /// 身份钥变化异常：携带对方新公钥包，供上层弹安全码核对后决定接受。
@@ -309,6 +310,8 @@ class CryptoSession {
 
     final rotatedOrNew = !hasSigned || signedExpired || !hasKyber || kyberExpired || !hasFallback || existing == null;
     final pendingUpload = rotatedOrNew || (existing['pending_upload'] == true);
+    final identityUploadPending =
+        existing == null || (existing['identity_upload_pending'] == true);
 
     // 3. 清理超过 14 天宽限期的退役私钥（仅当新预钥已确认上传后才清理，避免长期断网时误删服务端仍在下发的旧预钥）
     final graceMs = retiredPreKeyGracePeriod.inMilliseconds;
@@ -369,6 +372,7 @@ class CryptoSession {
       'retired_signed_prekeys': keptRetiredSigned,
       'retired_kyber_prekeys': keptRetiredKyber,
       'pending_upload': pendingUpload,
+      'identity_upload_pending': identityUploadPending,
     };
     await identityStore.saveBundleMeta(meta);
 
@@ -393,9 +397,14 @@ class CryptoSession {
   /// 公钥包已确认成功上传至服务端后调用，清除待补传标记（H-1）。
   Future<void> markBundleUploaded() async {
     final existing = await identityStore.loadBundleMeta();
-    if (existing == null || existing['pending_upload'] != true) return;
+    if (existing == null) return;
+    if (existing['pending_upload'] != true &&
+        existing['identity_upload_pending'] != true) {
+      return;
+    }
     final updated = Map<String, dynamic>.from(existing)
-      ..['pending_upload'] = false;
+      ..['pending_upload'] = false
+      ..['identity_upload_pending'] = false;
     await identityStore.saveBundleMeta(updated);
   }
 
@@ -411,21 +420,30 @@ class CryptoSession {
     final signedCreatedAt = existing?['signed_prekey_created_at'] as int? ?? 0;
     final kyberCreatedAt = existing?['kyber_prekey_created_at'] as int? ?? 0;
     final hasPendingUpload = existing?['pending_upload'] == true;
+    final isFreshIdentity =
+        existing == null || existing['identity_upload_pending'] == true;
     final needsRotation =
-        existing == null ||
+        isFreshIdentity ||
         hasPendingUpload ||
         signedCreatedAt <= 0 ||
         (nowMs - signedCreatedAt) >= preKeyRotationInterval.inMilliseconds ||
         kyberCreatedAt <= 0 ||
         (nowMs - kyberCreatedAt) >= preKeyRotationInterval.inMilliseconds;
 
-    final ecNeeded = serverEcCount < lowEcOpkThreshold
-        ? (defaultEcOpkBatchSize - serverEcCount).clamp(1, defaultEcOpkBatchSize)
-        : 0;
-    final kyberNeeded = serverKyberCount < lowKyberOpkThreshold
-        ? (defaultKyberOpkBatchSize - serverKyberCount)
-            .clamp(1, defaultKyberOpkBatchSize)
-        : 0;
+    // 新设备/重置身份首次上传时，服务端会因 identity_pub 变化清空旧设备预钥池，
+    // 不能沿用服务端返回的旧设备预钥余量跳过 OPK 生成。
+    final ecNeeded = isFreshIdentity
+        ? defaultEcOpkBatchSize
+        : (serverEcCount < lowEcOpkThreshold
+            ? (defaultEcOpkBatchSize - serverEcCount)
+                .clamp(1, defaultEcOpkBatchSize)
+            : 0);
+    final kyberNeeded = isFreshIdentity
+        ? defaultKyberOpkBatchSize
+        : (serverKyberCount < lowKyberOpkThreshold
+            ? (defaultKyberOpkBatchSize - serverKyberCount)
+                .clamp(1, defaultKyberOpkBatchSize)
+            : 0);
 
     if (!needsRotation && ecNeeded == 0 && kyberNeeded == 0) {
       return null;
@@ -578,7 +596,7 @@ class CryptoSession {
       final cipher = _cipherFor(peer);
       final bytes = base64Decode(encoded);
       if (bytes.length < 2) {
-        throw const FormatException('密文长度无效');
+        throw FormatException(appL10n.errCiphertextTooShort);
       }
       final msgType = bytes[0];
       final ct = Uint8List.fromList(bytes.sublist(1));

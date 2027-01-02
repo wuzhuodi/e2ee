@@ -5,6 +5,7 @@ import 'dart:ui' show Size;
 import 'package:dartssh2/dartssh2.dart';
 import 'package:e2ee_admin/app_info.dart';
 import 'package:e2ee_admin/error_utils.dart';
+import 'package:e2ee_admin/l10n/app_locale.dart';
 import 'package:e2ee_admin/main.dart';
 import 'package:e2ee_admin/models.dart';
 import 'package:e2ee_admin/update_checker.dart';
@@ -35,6 +36,10 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     UpdateChecker.debugResetStartupCheck();
+    AppLocaleController.instance.resetForTest(
+      language: AppLanguage.zh,
+      needsFirstLaunchSelection: false,
+    );
   });
 
   test('ServerProfile, HostKeyPromptInfo, and DashboardSnapshot parse cleanly',
@@ -164,15 +169,15 @@ void main() {
     expect(await UpdateChecker.readAutoCheckEnabled(), isTrue);
 
     expect(UpdateChecker.compareVersions('v$kAdminAppVersion', kAdminAppVersion), 0);
-    expect(UpdateChecker.compareVersions('v2.0.0', kAdminAppVersion), 0);
-    expect(UpdateChecker.compareVersions('v2.0.0', '2.0.0-rc.1'), 1);
-    expect(UpdateChecker.compareVersions('v2.1.0', kAdminAppVersion), 1);
-    expect(UpdateChecker.compareVersions('v1.5.1', kAdminAppVersion), -1);
+    expect(UpdateChecker.compareVersions('v2.1.0', kAdminAppVersion), 0);
+    expect(UpdateChecker.compareVersions('v2.1.0', '2.1.0-rc.1'), 1);
+    expect(UpdateChecker.compareVersions('v2.2.0', kAdminAppVersion), 1);
+    expect(UpdateChecker.compareVersions('v2.0.0', kAdminAppVersion), -1);
 
     final draftClient = _FakeHttpClient((_) async {
       return http.Response.bytes(
         utf8.encode(jsonEncode({
-          'tag_name': 'v2.0.0',
+          'tag_name': 'v2.2.0',
           'draft': true,
           'prerelease': false,
         })),
@@ -186,11 +191,11 @@ void main() {
     final newerClient = _FakeHttpClient((_) async {
       return http.Response.bytes(
         utf8.encode(jsonEncode({
-          'tag_name': 'v2.1.0',
+          'tag_name': 'v2.2.0',
           'draft': false,
           'prerelease': false,
           'body': '新增管理端功能',
-          'html_url': 'https://github.com/wuzhuodi/qivern/releases/tag/v2.1.0',
+          'html_url': 'https://github.com/wuzhuodi/qivern/releases/tag/v2.2.0',
         })),
         200,
       );
@@ -198,7 +203,7 @@ void main() {
     final newerRes =
         await UpdateChecker.checkLatestRelease(httpClient: newerClient);
     expect(newerRes.hasUpdate, isTrue);
-    expect(newerRes.latestRelease?.normalizedVersion, '2.1.0');
+    expect(newerRes.latestRelease?.normalizedVersion, '2.2.0');
   });
 
   testWidgets('E2eeAdminApp renders SSH ConnectPage and opens About dialog',

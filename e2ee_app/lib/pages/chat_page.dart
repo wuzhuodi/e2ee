@@ -16,6 +16,7 @@ import '../crypto.dart';
 import '../error_utils.dart';
 import '../file_safety.dart';
 import '../image_utils.dart';
+import '../l10n/app_locale.dart';
 import '../message_payload.dart';
 import '../notifications.dart';
 import '../temp_cleanup.dart';
@@ -143,7 +144,12 @@ class _ChatPageState extends State<ChatPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(friendlyErrorMessage(e, fallback: '消息发送失败，请稍后重试')),
+          content: Text(
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatSendFailedFallback,
+            ),
+          ),
         ),
       );
     } finally {
@@ -233,31 +239,34 @@ class _ChatPageState extends State<ChatPage> {
     if (_preparingMedia || _sending) return;
     final choice = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.image_outlined),
-              title: const Text('发送图片'),
-              subtitle: const Text('相册 / 拍照 / 本地图片'),
-              onTap: () => Navigator.pop(ctx, 'image'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.videocam_outlined),
-              title: const Text('发送视频'),
-              subtitle: const Text('端到端加密传输，上限 50 MB'),
-              onTap: () => Navigator.pop(ctx, 'video'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.attach_file),
-              title: const Text('发送文件'),
-              subtitle: const Text('任意文档/压缩包等，端到端加密，上限 50 MB'),
-              onTap: () => Navigator.pop(ctx, 'file'),
-            ),
-          ],
-        ),
-      ),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.image_outlined),
+                title: Text(l10n.chatAttachImageTitle),
+                subtitle: Text(l10n.chatAttachImageSubtitle),
+                onTap: () => Navigator.pop(ctx, 'image'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.videocam_outlined),
+                title: Text(l10n.chatAttachVideoTitle),
+                subtitle: Text(l10n.chatAttachVideoSubtitle),
+                onTap: () => Navigator.pop(ctx, 'video'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.attach_file),
+                title: Text(l10n.chatAttachFileTitle),
+                subtitle: Text(l10n.chatAttachFileSubtitle),
+                onTap: () => Navigator.pop(ctx, 'file'),
+              ),
+            ],
+          ),
+        );
+      },
     );
     if (!mounted || choice == null) return;
     if (choice == 'image') {
@@ -273,27 +282,40 @@ class _ChatPageState extends State<ChatPage> {
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
       return showModalBottomSheet<ImageSource>(
         context: context,
-        builder: (ctx) => SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: Icon(
-                  isVideo ? Icons.video_library_outlined : Icons.photo_library_outlined,
+        builder: (ctx) {
+          final l10n = ctx.l10n;
+          return SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  leading: Icon(
+                    isVideo
+                        ? Icons.video_library_outlined
+                        : Icons.photo_library_outlined,
+                  ),
+                  title: Text(
+                    isVideo
+                        ? l10n.chatPickVideoGallery
+                        : l10n.chatPickImageGallery,
+                  ),
+                  onTap: () => Navigator.pop(ctx, ImageSource.gallery),
                 ),
-                title: Text(isVideo ? '从相册选择视频' : '从相册选择图片'),
-                onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-              ),
-              ListTile(
-                leading: Icon(
-                  isVideo ? Icons.videocam_outlined : Icons.camera_alt_outlined,
+                ListTile(
+                  leading: Icon(
+                    isVideo
+                        ? Icons.videocam_outlined
+                        : Icons.camera_alt_outlined,
+                  ),
+                  title: Text(
+                    isVideo ? l10n.chatRecordVideo : l10n.chatTakePhoto,
+                  ),
+                  onTap: () => Navigator.pop(ctx, ImageSource.camera),
                 ),
-                title: Text(isVideo ? '拍摄视频' : '拍照'),
-                onTap: () => Navigator.pop(ctx, ImageSource.camera),
-              ),
-            ],
-          ),
-        ),
+              ],
+            ),
+          );
+        },
       );
     }
     return ImageSource.gallery;
@@ -318,7 +340,10 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            friendlyErrorMessage(e, fallback: '选择图片失败，请检查相册或相机权限'),
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatPickImageFailedFallback,
+            ),
           ),
         ),
       );
@@ -343,7 +368,12 @@ class _ChatPageState extends State<ChatPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(friendlyErrorMessage(e, fallback: '图片处理失败，请换一张图片重试')),
+          content: Text(
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatProcessImageFailedFallback,
+            ),
+          ),
         ),
       );
     } finally {
@@ -360,9 +390,9 @@ class _ChatPageState extends State<ChatPage> {
         if (source == null || !mounted) return;
         picked = await _picker.pickVideo(source: source);
       } else {
-        const videoGroup = XTypeGroup(
-          label: '视频',
-          extensions: ['mp4', 'mov', 'm4v', 'mkv', 'webm', 'avi'],
+        final videoGroup = XTypeGroup(
+          label: context.l10n.chatVideoTypeLabel,
+          extensions: const ['mp4', 'mov', 'm4v', 'mkv', 'webm', 'avi'],
         );
         picked = await openFile(acceptedTypeGroups: [videoGroup]);
       }
@@ -372,7 +402,10 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            friendlyErrorMessage(e, fallback: '选择视频失败，请检查相册或相机权限'),
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatPickVideoFailedFallback,
+            ),
           ),
         ),
       );
@@ -384,10 +417,10 @@ class _ChatPageState extends State<ChatPage> {
     try {
       final fileSize = await picked.length();
       if (fileSize <= 0) {
-        throw const FormatException('视频文件为空');
+        throw FormatException(appL10n.chatErrEmptyVideo);
       }
       if (fileSize > MessagePayload.maxAttachmentBytes) {
-        throw const FormatException('视频超过 50 MB 上限，请选择更小的视频');
+        throw FormatException(appL10n.chatErrVideoTooLarge);
       }
       final name = picked.name.isNotEmpty
           ? picked.name
@@ -414,7 +447,12 @@ class _ChatPageState extends State<ChatPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(friendlyErrorMessage(e, fallback: '读取视频失败，请重新选择')),
+          content: Text(
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatReadVideoFailedFallback,
+            ),
+          ),
         ),
       );
     } finally {
@@ -432,7 +470,12 @@ class _ChatPageState extends State<ChatPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(friendlyErrorMessage(e, fallback: '选择文件失败，请重试')),
+          content: Text(
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatPickFileFailedFallback,
+            ),
+          ),
         ),
       );
       return;
@@ -443,10 +486,10 @@ class _ChatPageState extends State<ChatPage> {
     try {
       final fileSize = await picked.length();
       if (fileSize <= 0) {
-        throw const FormatException('文件为空');
+        throw FormatException(appL10n.chatErrEmptyFile);
       }
       if (fileSize > MessagePayload.maxAttachmentBytes) {
-        throw const FormatException('文件超过 50 MB 上限');
+        throw FormatException(appL10n.chatErrFileTooLarge);
       }
       final name = picked.name.isNotEmpty
           ? picked.name
@@ -476,7 +519,12 @@ class _ChatPageState extends State<ChatPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(friendlyErrorMessage(e, fallback: '读取文件失败，请检查文件是否完整')),
+          content: Text(
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatReadFileFailedFallback,
+            ),
+          ),
         ),
       );
     } finally {
@@ -511,45 +559,43 @@ class _ChatPageState extends State<ChatPage> {
     final accept = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: const Row(
-          children: [
-            Icon(Icons.warning_amber, color: Colors.orange),
-            SizedBox(width: 8),
-            Text('安全码已变更'),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '用户 "$targetPeer" 的安全码发生了变更。这可能是对方更换了设备，'
-              '也可能是有人试图冒充（中间人攻击）。',
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              '请通过当面、电话等可信渠道，与对方核对下面的 60 位安全码：',
-            ),
-            const SizedBox(height: 12),
-            SelectableText(
-              _format(sn),
-              textAlign: TextAlign.center,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 14),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Row(
+            children: [
+              const Icon(Icons.warning_amber, color: Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(child: Text(l10n.chatSafetyNumberChangedTitle)),
+            ],
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('已核对，信任新钥'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(l10n.chatSafetyNumberChangedBody(targetPeer)),
+              const SizedBox(height: 12),
+              Text(l10n.chatSafetyNumberVerifyHint),
+              const SizedBox(height: 12),
+              SelectableText(
+                _format(sn),
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 14),
+              ),
+            ],
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(l10n.commonCancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(l10n.chatTrustNewKeyButton),
+            ),
+          ],
+        );
+      },
     );
 
     if (!mounted) return;
@@ -559,13 +605,14 @@ class _ChatPageState extends State<ChatPage> {
         await retrySend();
         onSuccess?.call();
         if (!mounted) return;
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已信任新安全码')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(context.l10n.chatTrustedNewKeySnack)),
+        );
       } on IdentityChangedException catch (next) {
         if (!mounted) return;
         if (next.peer == targetPeer) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('对方安全码再次发生变更，请重新核对')),
+            SnackBar(content: Text(context.l10n.chatKeyChangedAgainSnack)),
           );
           return;
         }
@@ -581,7 +628,10 @@ class _ChatPageState extends State<ChatPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              friendlyErrorMessage(e, fallback: '确认新安全码失败，请稍后重试'),
+              friendlyErrorMessage(
+                e,
+                fallback: context.l10n.chatConfirmNewKeyFailedFallback,
+              ),
             ),
           ),
         );
@@ -589,8 +639,9 @@ class _ChatPageState extends State<ChatPage> {
     } else {
       widget.client.rejectIdentityChange(targetPeer);
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('已取消，未发送消息')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(context.l10n.chatCancelledNotSentSnack)),
+      );
     }
   }
 
@@ -600,20 +651,23 @@ class _ChatPageState extends State<ChatPage> {
       if (!mounted) return;
       showDialog(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text('与 $peer 的安全码'),
-          content: SelectableText(
-            _format(sn),
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 15),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('关闭'),
+        builder: (ctx) {
+          final l10n = ctx.l10n;
+          return AlertDialog(
+            title: Text(l10n.chatSafetyNumberTitle(peer)),
+            content: SelectableText(
+              _format(sn),
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 15),
             ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(l10n.commonClose),
+              ),
+            ],
+          );
+        },
       );
     } catch (e) {
       debugPrint('查看安全码失败: $e');
@@ -621,7 +675,10 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            friendlyErrorMessage(e, fallback: '暂时无法查看安全码，请先发送一条消息建立连接'),
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatSafetyNumberFailedFallback,
+            ),
           ),
         ),
       );
@@ -650,6 +707,7 @@ class _ChatPageState extends State<ChatPage> {
         listenable: widget.client,
         builder: (ctx, _) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           final group = widget.client.groupOf(widget.peer) ?? initialGroup;
           final showOnline =
               widget.client.canShowOnlineStatus && widget.client.connected;
@@ -659,8 +717,12 @@ class _ChatPageState extends State<ChatPage> {
                   .length
               : 0;
           final titleText = showOnline
-              ? '${group.name}（${group.members.length} 人，$onlineCount 人在线）'
-              : '${group.name}（${group.members.length} 人）';
+              ? l10n.chatGroupInfoHeaderOnline(
+                  group.name,
+                  group.members.length,
+                  onlineCount,
+                )
+              : l10n.chatGroupInfoHeaderCount(group.name, group.members.length);
 
           return SafeArea(
             child: ConstrainedBox(
@@ -689,7 +751,7 @@ class _ChatPageState extends State<ChatPage> {
                             await _inviteMember(group.id);
                           },
                           icon: const Icon(Icons.person_add_outlined, size: 18),
-                          label: const Text('邀请'),
+                          label: Text(l10n.commonInvite),
                         ),
                       ],
                     ),
@@ -707,7 +769,7 @@ class _ChatPageState extends State<ChatPage> {
                               children: [
                                 Flexible(
                                   child: Text(
-                                    isMe ? '$m（我）' : m,
+                                    isMe ? l10n.commonMeSuffix(m) : m,
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
@@ -716,7 +778,9 @@ class _ChatPageState extends State<ChatPage> {
                                   _buildPresenceDot(ctx, memberOnline, size: 8),
                                   const SizedBox(width: 4),
                                   Text(
-                                    memberOnline ? '在线' : '离线',
+                                    memberOnline
+                                        ? l10n.commonOnline
+                                        : l10n.commonOffline,
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: memberOnline
@@ -734,7 +798,7 @@ class _ChatPageState extends State<ChatPage> {
                                       Icons.verified_user_outlined,
                                       size: 20,
                                     ),
-                                    tooltip: '查看安全码',
+                                    tooltip: l10n.chatViewSafetyNumberTooltip,
                                     onPressed: () {
                                       Navigator.pop(ctx);
                                       _showSafetyNumber(m);
@@ -751,7 +815,7 @@ class _ChatPageState extends State<ChatPage> {
                         style:
                             TextButton.styleFrom(foregroundColor: Colors.red),
                         icon: const Icon(Icons.exit_to_app),
-                        label: const Text('退出群聊'),
+                        label: Text(l10n.chatLeaveGroupButton),
                         onPressed: () async {
                           Navigator.pop(ctx);
                           try {
@@ -771,7 +835,8 @@ class _ChatPageState extends State<ChatPage> {
                                 content: Text(
                                   friendlyErrorMessage(
                                     e,
-                                    fallback: '退出群聊失败，请检查网络后重试',
+                                    fallback:
+                                        context.l10n.chatLeaveGroupFailedFallback,
                                   ),
                                 ),
                               ),
@@ -802,73 +867,80 @@ class _ChatPageState extends State<ChatPage> {
 
     final name = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('邀请新成员'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                controller: ctrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: '对方用户名',
-                  border: OutlineInputBorder(),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Text(l10n.chatInviteMemberTitle),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  decoration: InputDecoration(
+                    labelText: l10n.homePeerUsernameLabel,
+                    border: const OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => Navigator.pop(ctx, ctrl.text.trim()),
                 ),
-                onSubmitted: (_) => Navigator.pop(ctx, ctrl.text.trim()),
-              ),
-              if (candidates.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                Text(
-                  '从服务器成员选择：',
-                  style: Theme.of(ctx).textTheme.labelMedium,
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: candidates.map((u) {
-                    final online = widget.client.isPeerOnline(u.username);
-                    return ActionChip(
-                      avatar: online == null
-                          ? null
-                          : _buildPresenceDot(ctx, online, size: 8),
-                      label: Text(u.username),
-                      onPressed: () => Navigator.pop(ctx, u.username),
-                    );
-                  }).toList(),
-                ),
+                if (candidates.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    l10n.homeSelectFromMembers,
+                    style: Theme.of(ctx).textTheme.labelMedium,
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: candidates.map((u) {
+                      final online = widget.client.isPeerOnline(u.username);
+                      return ActionChip(
+                        avatar: online == null
+                            ? null
+                            : _buildPresenceDot(ctx, online, size: 8),
+                        label: Text(u.username),
+                        onPressed: () => Navigator.pop(ctx, u.username),
+                      );
+                    }).toList(),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('邀请'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(l10n.commonCancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: Text(l10n.commonInvite),
+            ),
+          ],
+        );
+      },
     );
     ctrl.dispose();
     if (name == null || name.isEmpty || !mounted) return;
     try {
       await widget.client.addGroupMember(groupId, name);
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('已邀请 $name 加入群聊')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(context.l10n.chatInvitedMemberSnack(name))),
+      );
     } catch (e) {
       debugPrint('邀请成员失败: $e');
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            friendlyErrorMessage(e, fallback: '邀请成员失败，请确认用户名是否正确'),
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatInviteMemberFailedFallback,
+            ),
           ),
         ),
       );
@@ -912,7 +984,9 @@ class _ChatPageState extends State<ChatPage> {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                launched ? '已打开预览: $fileName' : '无法预览，请使用「另存为」保存文件',
+                launched
+                    ? context.l10n.chatPreviewOpenedSnack(fileName)
+                    : context.l10n.chatPreviewFailedUseSaveAsSnack,
               ),
             ),
           );
@@ -921,23 +995,23 @@ class _ChatPageState extends State<ChatPage> {
         if (isDangerousExecutableFileName(fileName)) {
           final proceed = await showDialog<bool>(
             context: context,
-            builder: (ctx) => AlertDialog(
-              title: const Text('安全提示'),
-              content: Text(
-                '文件「$fileName」属于可执行程序或脚本类型，可能包含恶意代码。\n'
-                '为保障设备安全，应用不会直接运行该文件。确认要将其保存到本地吗？',
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx, false),
-                  child: const Text('取消'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(ctx, true),
-                  child: const Text('仍然另存为'),
-                ),
-              ],
-            ),
+            builder: (ctx) {
+              final l10n = ctx.l10n;
+              return AlertDialog(
+                title: Text(l10n.chatSecurityNoticeTitle),
+                content: Text(l10n.chatDangerousFileBody(fileName)),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: Text(l10n.commonCancel),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: Text(l10n.chatSaveAnywayButton),
+                  ),
+                ],
+              );
+            },
           );
           if (proceed != true || !mounted) return;
         }
@@ -945,7 +1019,11 @@ class _ChatPageState extends State<ChatPage> {
         final location = await getSaveLocation(
           suggestedName: fileName,
           acceptedTypeGroups: [
-            if (ext.isNotEmpty) XTypeGroup(label: '文件', extensions: [ext]),
+            if (ext.isNotEmpty)
+              XTypeGroup(
+                label: context.l10n.chatFileTypeLabel,
+                extensions: [ext],
+              ),
           ],
         );
         if (location == null || !mounted) return;
@@ -957,10 +1035,10 @@ class _ChatPageState extends State<ChatPage> {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('已保存到: $savedPath'),
+            content: Text(context.l10n.chatSavedToPathSnack(savedPath)),
             action: (Platform.isWindows || Platform.isMacOS)
                 ? SnackBarAction(
-                    label: '打开所在目录',
+                    label: context.l10n.chatOpenFolderAction,
                     onPressed: () {
                       if (Platform.isWindows) {
                         Process.run('explorer.exe', ['/select,', savedPath]);
@@ -1040,11 +1118,11 @@ class _ChatPageState extends State<ChatPage> {
           } on MissingPluginException {
             final len = await tmpFile.length();
             if (len > 16 * 1024 * 1024) {
-              throw Exception('当前设备不支持大文件流式导出，请升级应用版本');
+              throw Exception(appL10n.chatErrLargeFileExportUnsupported);
             }
             final bytes = await tmpFile.readAsBytes();
             final savedUri = await FilePicker.saveFile(
-              dialogTitle: '选择文件保存位置',
+              dialogTitle: appL10n.chatChooseSaveLocationTitle,
               fileName: fileName,
               bytes: bytes,
               mimeType: mime,
@@ -1054,7 +1132,7 @@ class _ChatPageState extends State<ChatPage> {
           if (!mounted) return;
           if (!saved) return; // 用户取消保存
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已保存文件: $fileName')),
+            SnackBar(content: Text(context.l10n.chatSavedFileSnack(fileName))),
           );
         } finally {
           await TempPreviewCleaner.deleteFileQuietly(tmpFile);
@@ -1066,7 +1144,10 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            friendlyErrorMessage(e, fallback: '文件下载或解密失败，请稍后重试'),
+            friendlyErrorMessage(
+              e,
+              fallback: context.l10n.chatDownloadDecryptFailedFallback,
+            ),
           ),
         ),
       );
@@ -1088,7 +1169,9 @@ class _ChatPageState extends State<ChatPage> {
         if (!granted) {
           if (!feedbackContext.mounted) return;
           ScaffoldMessenger.of(feedbackContext).showSnackBar(
-            const SnackBar(content: Text('未获得相册权限，无法保存视频')),
+            SnackBar(
+              content: Text(feedbackContext.l10n.chatGalleryNoPermissionVideo),
+            ),
           );
           return;
         }
@@ -1096,7 +1179,7 @@ class _ChatPageState extends State<ChatPage> {
       await Gal.putVideo(videoPath);
       if (!feedbackContext.mounted) return;
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
-        const SnackBar(content: Text('视频已保存到系统相册')),
+        SnackBar(content: Text(feedbackContext.l10n.chatVideoSavedToGallery)),
       );
     } catch (e) {
       debugPrint('保存视频失败: $e');
@@ -1104,7 +1187,10 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
         SnackBar(
           content: Text(
-            friendlyErrorMessage(e, fallback: '保存视频到相册失败，请检查相册权限和存储空间'),
+            friendlyErrorMessage(
+              e,
+              fallback: feedbackContext.l10n.chatSaveVideoFailedFallback,
+            ),
           ),
         ),
       );
@@ -1139,6 +1225,7 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Widget _buildAttachmentBubble(BuildContext context, Message m) {
+    final l10n = context.l10n;
     final attId = m.attachmentId ?? '';
     final busy = _downloadingAttachments.contains(attId);
     final isDesktop =
@@ -1146,6 +1233,8 @@ class _ChatPageState extends State<ChatPage> {
     final fg = m.outgoing
         ? Theme.of(context).colorScheme.onPrimary
         : Theme.of(context).colorScheme.onSurface;
+    final typeLabel =
+        m.isVideo ? l10n.chatEncryptedVideoLabel : l10n.chatEncryptedFileLabel;
 
     return InkWell(
       borderRadius: BorderRadius.circular(14),
@@ -1187,7 +1276,7 @@ class _ChatPageState extends State<ChatPage> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        m.imageName ?? (m.isVideo ? '加密视频' : '加密文件'),
+                        m.imageName ?? typeLabel,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -1197,7 +1286,10 @@ class _ChatPageState extends State<ChatPage> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '${m.isVideo ? '加密视频' : '加密文件'} · ${_formatSize(m.fileSize)}',
+                        l10n.chatEncryptedMediaSubtitle(
+                          typeLabel,
+                          _formatSize(m.fileSize),
+                        ),
                         style: TextStyle(
                           color: fg.withValues(alpha: 0.8),
                           fontSize: 12,
@@ -1226,7 +1318,9 @@ class _ChatPageState extends State<ChatPage> {
                       m.isVideo ? Icons.play_arrow : Icons.open_in_new,
                       size: 16,
                     ),
-                    label: Text(m.isVideo ? '播放' : '打开'),
+                    label: Text(
+                      m.isVideo ? l10n.chatPlayButton : l10n.chatOpenButton,
+                    ),
                   ),
                   TextButton.icon(
                     style: TextButton.styleFrom(
@@ -1238,7 +1332,7 @@ class _ChatPageState extends State<ChatPage> {
                         ? null
                         : () => _handleAttachmentAction(m, openDirectly: false),
                     icon: const Icon(Icons.download_outlined, size: 16),
-                    label: const Text('另存为'),
+                    label: Text(l10n.chatSaveAsButton),
                   ),
                 ] else if (m.isVideo) ...[
                   TextButton.icon(
@@ -1251,7 +1345,7 @@ class _ChatPageState extends State<ChatPage> {
                         ? null
                         : () => _handleAttachmentAction(m, openDirectly: true),
                     icon: const Icon(Icons.play_arrow, size: 16),
-                    label: const Text('播放'),
+                    label: Text(l10n.chatPlayButton),
                   ),
                   TextButton.icon(
                     style: TextButton.styleFrom(
@@ -1263,7 +1357,7 @@ class _ChatPageState extends State<ChatPage> {
                         ? null
                         : () => _handleAttachmentAction(m, openDirectly: false),
                     icon: const Icon(Icons.download_outlined, size: 16),
-                    label: const Text('保存到相册'),
+                    label: Text(l10n.chatSaveToGalleryButton),
                   ),
                 ] else
                   TextButton.icon(
@@ -1276,7 +1370,7 @@ class _ChatPageState extends State<ChatPage> {
                         ? null
                         : () => _handleAttachmentAction(m, openDirectly: false),
                     icon: const Icon(Icons.download_outlined, size: 16),
-                    label: const Text('解密另存为'),
+                    label: Text(l10n.chatDecryptSaveAsButton),
                   ),
               ],
             ),
@@ -1324,6 +1418,7 @@ class _ChatPageState extends State<ChatPage> {
             body: Center(child: Icon(Icons.lock_outline, size: 48)),
           );
         }
+        final l10n = context.l10n;
         final group = widget.client.groupOf(widget.peer);
         final title = widget.client.conversationTitle(widget.peer);
         final pendingKeyPeers = _isGroup
@@ -1362,8 +1457,11 @@ class _ChatPageState extends State<ChatPage> {
                 if (_isGroup && group != null)
                   Text(
                     groupOnlineCount != null
-                        ? '${group.members.length} 位成员（$groupOnlineCount 人在线） · 端到端加密'
-                        : '${group.members.length} 位成员 · 端到端加密',
+                        ? l10n.chatGroupSubtitleOnline(
+                            group.members.length,
+                            groupOnlineCount,
+                          )
+                        : l10n.chatGroupSubtitleCount(group.members.length),
                     style: Theme.of(context).textTheme.bodySmall,
                   )
                 else if (!_isGroup && peerOnline != null)
@@ -1374,7 +1472,9 @@ class _ChatPageState extends State<ChatPage> {
                       const SizedBox(width: 5),
                       Flexible(
                         child: Text(
-                          '${peerOnline ? "在线" : "离线"} · 端到端加密',
+                          l10n.chatPeerSubtitle(
+                            peerOnline ? l10n.commonOnline : l10n.commonOffline,
+                          ),
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
@@ -1387,18 +1487,18 @@ class _ChatPageState extends State<ChatPage> {
               if (_isGroup)
                 IconButton(
                   icon: const Icon(Icons.group_outlined),
-                  tooltip: '群成员与安全码',
+                  tooltip: l10n.chatGroupMembersTooltip,
                   onPressed: _showGroupInfo,
                 )
               else
                 IconButton(
                   icon: const Icon(Icons.verified_user_outlined),
-                  tooltip: '安全码',
+                  tooltip: l10n.chatSafetyNumberTooltip,
                   onPressed: () => _showSafetyNumber(widget.peer),
                 ),
               if (widget.onClose != null)
                 IconButton(
-                  tooltip: '关闭会话',
+                  tooltip: l10n.chatCloseChatTooltip,
                   icon: const Icon(Icons.close),
                   onPressed: widget.onClose,
                 ),
@@ -1425,7 +1525,7 @@ class _ChatPageState extends State<ChatPage> {
                         Expanded(
                           child: Text(
                             widget.client.error ??
-                                '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用',
+                                l10n.homeUpgradeRequiredFallback,
                             style: TextStyle(
                               fontSize: 12,
                               color: Theme.of(context)
@@ -1444,9 +1544,9 @@ class _ChatPageState extends State<ChatPage> {
                             padding: const EdgeInsets.symmetric(horizontal: 8),
                             minimumSize: const Size(0, 28),
                           ),
-                          child: const Text(
-                            '检查更新',
-                            style: TextStyle(fontSize: 12),
+                          child: Text(
+                            l10n.homeCheckUpdateButton,
+                            style: const TextStyle(fontSize: 12),
                           ),
                         ),
                       ],
@@ -1472,7 +1572,7 @@ class _ChatPageState extends State<ChatPage> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            widget.client.error ?? '登录已过期，请重新登录',
+                            widget.client.error ?? l10n.homeAuthExpiredFallback,
                             style: TextStyle(
                               fontSize: 12,
                               color: Theme.of(context)
@@ -1503,9 +1603,9 @@ class _ChatPageState extends State<ChatPage> {
                             padding: const EdgeInsets.symmetric(horizontal: 8),
                             minimumSize: const Size(0, 28),
                           ),
-                          child: const Text(
-                            '重新登录',
-                            style: TextStyle(fontSize: 12),
+                          child: Text(
+                            l10n.homeReloginButton,
+                            style: const TextStyle(fontSize: 12),
                           ),
                         ),
                       ],
@@ -1533,8 +1633,8 @@ class _ChatPageState extends State<ChatPage> {
                           Expanded(
                             child: Text(
                               widget.client.kickedByOtherDevice
-                                  ? '该账号已在其他设备登录（点此重新接管）'
-                                  : '当前已断线，重连后才能发送消息（点此重试）',
+                                  ? l10n.homeBannerKicked
+                                  : l10n.chatBannerDisconnected,
                               style: TextStyle(
                                 fontSize: 12,
                                 color: Theme.of(context)
@@ -1559,15 +1659,17 @@ class _ChatPageState extends State<ChatPage> {
                     ),
                     title: Text(
                       _isGroup
-                          ? '群成员 ${pendingKeyPeers.first} 安全码已变更，需核对后信任'
-                          : '对方安全码已变更，需核对后信任',
+                          ? l10n.chatGroupKeyChangedBanner(
+                              pendingKeyPeers.first,
+                            )
+                          : l10n.chatPeerKeyChangedBanner,
                     ),
                     trailing: TextButton(
                       onPressed: () => _showIdentityChangeDialog(
                         targetPeer: pendingKeyPeers.first,
                         retrySend: () async {},
                       ),
-                      child: const Text('核对'),
+                      child: Text(l10n.chatVerifyButton),
                     ),
                   ),
                 ),
@@ -1593,7 +1695,7 @@ class _ChatPageState extends State<ChatPage> {
                                         strokeWidth: 2,
                                       ),
                                     )
-                                  : const Text('加载更早消息'),
+                                  : Text(l10n.chatLoadEarlierMessages),
                             ),
                           );
                         }
@@ -1759,7 +1861,9 @@ class _ChatPageState extends State<ChatPage> {
                                           .bodyMedium,
                                     ),
                                     Text(
-                                      '${_formatSize(_pendingImage!.bytes.length)} · 点击发送按钮发送',
+                                      l10n.chatPendingImageReady(
+                                        _formatSize(_pendingImage!.bytes.length),
+                                      ),
                                       style: Theme.of(context)
                                           .textTheme
                                           .bodySmall,
@@ -1769,7 +1873,7 @@ class _ChatPageState extends State<ChatPage> {
                               ),
                               IconButton(
                                 icon: const Icon(Icons.close, size: 20),
-                                tooltip: '取消图片',
+                                tooltip: l10n.chatCancelImageTooltip,
                                 onPressed: _sending
                                     ? null
                                     : () =>
@@ -1815,7 +1919,12 @@ class _ChatPageState extends State<ChatPage> {
                                           .bodyMedium,
                                     ),
                                     Text(
-                                      '${_pendingAttachment!.isVideo ? '视频' : '文件'} · ${_formatSize(_pendingAttachment!.size)} · 点击发送按钮加密发送',
+                                      l10n.chatPendingAttachmentReady(
+                                        _pendingAttachment!.isVideo
+                                            ? l10n.chatVideoTypeLabel
+                                            : l10n.chatFileTypeLabel,
+                                        _formatSize(_pendingAttachment!.size),
+                                      ),
                                       style: Theme.of(context)
                                           .textTheme
                                           .bodySmall,
@@ -1825,7 +1934,7 @@ class _ChatPageState extends State<ChatPage> {
                               ),
                               IconButton(
                                 icon: const Icon(Icons.close, size: 20),
-                                tooltip: '取消附件',
+                                tooltip: l10n.chatCancelAttachmentTooltip,
                                 onPressed: _sending
                                     ? null
                                     : () => setState(
@@ -1846,7 +1955,7 @@ class _ChatPageState extends State<ChatPage> {
                                     ),
                                   )
                                 : const Icon(Icons.add_circle_outline),
-                            tooltip: '发送图片/视频/文件',
+                            tooltip: l10n.chatAttachTooltip,
                             onPressed: (_preparingMedia || _sending)
                                 ? null
                                 : _showAttachMenu,
@@ -1854,9 +1963,9 @@ class _ChatPageState extends State<ChatPage> {
                           Expanded(
                             child: TextField(
                               controller: _input,
-                              decoration: const InputDecoration(
-                                hintText: '输入消息',
-                                border: OutlineInputBorder(),
+                              decoration: InputDecoration(
+                                hintText: l10n.chatInputHint,
+                                border: const OutlineInputBorder(),
                               ),
                               onSubmitted: (_) => _send(),
                             ),
@@ -1871,7 +1980,7 @@ class _ChatPageState extends State<ChatPage> {
                                     ),
                                   )
                                 : const Icon(Icons.send),
-                            tooltip: '发送',
+                            tooltip: l10n.chatSendTooltip,
                             onPressed:
                                 (_sending || _preparingMedia) ? null : _send,
                           ),
@@ -1901,52 +2010,55 @@ class _ChatPageState extends State<ChatPage> {
         child: Scaffold(
           backgroundColor: Colors.black,
           body: Builder(
-            builder: (scaffoldCtx) => Stack(
-              children: [
-                Center(
-                  child: InteractiveViewer(
-                    minScale: 0.5,
-                    maxScale: 4.0,
-                    child: Image.memory(bytes),
-                  ),
-                ),
-                Positioned(
-                  top: 16,
-                  right: 16,
-                  child: SafeArea(
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          icon: const Icon(
-                            Icons.download_outlined,
-                            color: Colors.white,
-                            size: 28,
-                          ),
-                          tooltip: '保存图片',
-                          onPressed: () => _saveImage(
-                            bytes,
-                            name: name,
-                            mime: mime,
-                            feedbackContext: scaffoldCtx,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        IconButton(
-                          icon: const Icon(
-                            Icons.close,
-                            color: Colors.white,
-                            size: 28,
-                          ),
-                          tooltip: '关闭',
-                          onPressed: () => Navigator.pop(ctx),
-                        ),
-                      ],
+            builder: (scaffoldCtx) {
+              final l10n = scaffoldCtx.l10n;
+              return Stack(
+                children: [
+                  Center(
+                    child: InteractiveViewer(
+                      minScale: 0.5,
+                      maxScale: 4.0,
+                      child: Image.memory(bytes),
                     ),
                   ),
-                ),
-              ],
-            ),
+                  Positioned(
+                    top: 16,
+                    right: 16,
+                    child: SafeArea(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: const Icon(
+                              Icons.download_outlined,
+                              color: Colors.white,
+                              size: 28,
+                            ),
+                            tooltip: l10n.chatSaveImageTooltip,
+                            onPressed: () => _saveImage(
+                              bytes,
+                              name: name,
+                              mime: mime,
+                              feedbackContext: scaffoldCtx,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.close,
+                              color: Colors.white,
+                              size: 28,
+                            ),
+                            tooltip: l10n.commonClose,
+                            onPressed: () => Navigator.pop(ctx),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -1968,7 +2080,11 @@ class _ChatPageState extends State<ChatPage> {
           if (!granted) {
             if (!feedbackContext.mounted) return;
             ScaffoldMessenger.of(feedbackContext).showSnackBar(
-              const SnackBar(content: Text('未获得相册写入权限，无法保存图片')),
+              SnackBar(
+                content: Text(
+                  feedbackContext.l10n.chatGalleryNoWritePermissionImage,
+                ),
+              ),
             );
             return;
           }
@@ -1979,7 +2095,7 @@ class _ChatPageState extends State<ChatPage> {
         );
         if (!feedbackContext.mounted) return;
         ScaffoldMessenger.of(feedbackContext).showSnackBar(
-          const SnackBar(content: Text('已保存到系统相册')),
+          SnackBar(content: Text(feedbackContext.l10n.chatImageSavedToGallery)),
         );
         return;
       }
@@ -1988,7 +2104,7 @@ class _ChatPageState extends State<ChatPage> {
           (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
         final ext = p.extension(fileName).replaceFirst('.', '').toLowerCase();
         final typeGroup = XTypeGroup(
-          label: '图片',
+          label: feedbackContext.l10n.chatImageTypeLabel,
           extensions: [
             if (ext.isNotEmpty) ext,
             'jpg',
@@ -2006,14 +2122,20 @@ class _ChatPageState extends State<ChatPage> {
         await File(location.path).writeAsBytes(bytes, flush: true);
         if (!feedbackContext.mounted) return;
         ScaffoldMessenger.of(feedbackContext).showSnackBar(
-          SnackBar(content: Text('已保存到: ${location.path}')),
+          SnackBar(
+            content: Text(
+              feedbackContext.l10n.chatSavedToPathSnack(location.path),
+            ),
+          ),
         );
         return;
       }
 
       if (!feedbackContext.mounted) return;
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
-        const SnackBar(content: Text('当前平台暂不支持保存图片')),
+        SnackBar(
+          content: Text(feedbackContext.l10n.chatSaveImageUnsupportedPlatform),
+        ),
       );
     } catch (e) {
       debugPrint('保存图片失败: $e');
@@ -2021,7 +2143,10 @@ class _ChatPageState extends State<ChatPage> {
       ScaffoldMessenger.of(feedbackContext).showSnackBar(
         SnackBar(
           content: Text(
-            friendlyErrorMessage(e, fallback: '保存图片失败，请检查相册权限和存储空间'),
+            friendlyErrorMessage(
+              e,
+              fallback: feedbackContext.l10n.chatSaveImageFailedFallback,
+            ),
           ),
         ),
       );

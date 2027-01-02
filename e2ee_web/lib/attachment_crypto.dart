@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:libsignal/libsignal.dart';
 
+import 'l10n/app_locale.dart';
+
 /// 分块流式附件加密（v2）魔数头："E2EECHK1"。
 final Uint8List kChunkedAttachmentMagic = Uint8List.fromList(
   utf8.encode('E2EECHK1'),
@@ -224,7 +226,7 @@ Uint8List decryptAttachmentBytesAuto({
   ).getUint32(0, Endian.big);
   if (chunkSize < kMinAttachmentChunkSize ||
       chunkSize > kMaxAttachmentChunkSize) {
-    throw const FormatException('分块附件块大小头字段非法');
+    throw FormatException(appL10n.errChunkHeaderInvalid);
   }
 
   final key = Uint8List.fromList(base64Decode(keyBase64));
@@ -239,7 +241,7 @@ Uint8List decryptAttachmentBytesAuto({
 
     while (offset < ciphertext.length) {
       if (offset + 4 > ciphertext.length) {
-        throw const FormatException('分块附件长度字段截断');
+        throw FormatException(appL10n.errChunkLengthTruncated);
       }
       final ctLen = ByteData.sublistView(
         ciphertext,
@@ -250,7 +252,7 @@ Uint8List decryptAttachmentBytesAuto({
       if (ctLen < 16 ||
           ctLen > chunkSize + 16 ||
           offset + ctLen > ciphertext.length) {
-        throw const FormatException('分块附件密文长度非法或截断');
+        throw FormatException(appL10n.errChunkCiphertextInvalid);
       }
       final ctSlice = Uint8List.sublistView(ciphertext, offset, offset + ctLen);
       offset += ctLen;
@@ -268,7 +270,7 @@ Uint8List decryptAttachmentBytesAuto({
       chunkIndex++;
     }
     if (!sawFinal) {
-      throw const FormatException('分块附件缺少结束块');
+      throw FormatException(appL10n.errChunkMissingFinal);
     }
     return out.takeBytes();
   } finally {

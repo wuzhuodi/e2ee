@@ -1,15 +1,17 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'l10n/app_locale.dart';
+
 /// 消息负载类型。
 enum MessageKind { text, image, video, file }
 
 /// 解密后的消息内容：纯文本、内嵌图片、端到端加密视频或通用文件；
 /// 同时支持单聊与群聊信封元数据。
 class MessagePayload {
-  const MessagePayload._({
+  const MessagePayload._(
+    this._text, {
     required this.kind,
-    required this.text,
     this.imageBytes,
     this.imageMime,
     this.imageName,
@@ -29,8 +31,8 @@ class MessagePayload {
     String? groupName,
     String? sender,
   }) : this._(
+         text,
          kind: MessageKind.text,
-         text: text,
          groupId: groupId,
          groupName: groupName,
          sender: sender,
@@ -44,8 +46,8 @@ class MessagePayload {
     String? groupName,
     String? sender,
   }) : this._(
+         '',
          kind: MessageKind.image,
-         text: '[图片]',
          imageBytes: bytes,
          imageMime: mime,
          imageName: name,
@@ -66,8 +68,8 @@ class MessagePayload {
     String? groupName,
     String? sender,
   }) : this._(
+         '',
          kind: MessageKind.video,
-         text: '[视频] $name',
          imageMime: mime,
          imageName: name,
          attachmentId: attachmentId,
@@ -92,8 +94,8 @@ class MessagePayload {
     String? groupName,
     String? sender,
   }) : this._(
+         '',
          kind: MessageKind.file,
-         text: '[文件] $name',
          imageMime: mime,
          imageName: name,
          attachmentId: attachmentId,
@@ -112,7 +114,7 @@ class MessagePayload {
   static const int maxAttachmentBytes = 50 * 1024 * 1024;
 
   final MessageKind kind;
-  final String text;
+  final String _text;
   final Uint8List? imageBytes;
   final String? imageMime;
   final String? imageName;
@@ -124,6 +126,17 @@ class MessagePayload {
   final String? groupId;
   final String? groupName;
   final String? sender;
+
+  /// Dynamically localized display/preview text for media payloads while
+  /// returning exact plaintext for text payloads.
+  String get text {
+    return switch (kind) {
+      MessageKind.text => _text,
+      MessageKind.image => appL10n.mediaPreviewImage,
+      MessageKind.video => appL10n.mediaPreviewVideo(imageName ?? ''),
+      MessageKind.file => appL10n.mediaPreviewFile(imageName ?? ''),
+    };
+  }
 
   bool get isImage => kind == MessageKind.image;
   bool get isVideo => kind == MessageKind.video;
@@ -255,7 +268,7 @@ class MessagePayload {
         final dataStr = decoded['data'];
         if (dataStr is! String || dataStr.isEmpty) {
           return MessagePayload.text(
-            '[图片消息无效]',
+            appL10n.mediaInvalidImage,
             groupId: groupId,
             groupName: groupName,
             sender: sender,
@@ -265,7 +278,7 @@ class MessagePayload {
         const maxImageBase64Len = ((maxImageBytes + 2) ~/ 3) * 4 + 4;
         if (dataStr.length > maxImageBase64Len) {
           return MessagePayload.text(
-            '[图片消息损坏或过大]',
+            appL10n.mediaCorruptOrOversizeImage,
             groupId: groupId,
             groupName: groupName,
             sender: sender,
@@ -274,7 +287,7 @@ class MessagePayload {
         final bytes = base64Decode(dataStr);
         if (bytes.isEmpty || bytes.length > maxImageBytes) {
           return MessagePayload.text(
-            '[图片消息损坏或过大]',
+            appL10n.mediaCorruptOrOversizeImage,
             groupId: groupId,
             groupName: groupName,
             sender: sender,
@@ -311,7 +324,7 @@ class MessagePayload {
             name is! String ||
             name.isEmpty) {
           return MessagePayload.text(
-            type == 'video' ? '[视频消息无效]' : '[文件消息无效]',
+            type == 'video' ? appL10n.mediaInvalidVideo : appL10n.mediaInvalidFile,
             groupId: groupId,
             groupName: groupName,
             sender: sender,

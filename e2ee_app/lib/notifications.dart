@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import 'l10n/app_locale.dart';
+
 /// 跨平台（Android / iOS / Windows）本地消息通知服务。
 class NotificationService {
   NotificationService._();
@@ -96,10 +98,11 @@ class NotificationService {
     }
 
     try {
-      const androidDetails = AndroidNotificationDetails(
+      final l10n = appL10n;
+      final androidDetails = AndroidNotificationDetails(
         'e2ee_messages',
-        '加密消息通知',
-        channelDescription: '收到 Qivern 新加密消息时通知',
+        l10n.notifChannelName,
+        channelDescription: l10n.notifChannelDesc,
         importance: Importance.high,
         priority: Priority.high,
         visibility: NotificationVisibility.private,
@@ -112,7 +115,7 @@ class NotificationService {
         presentSound: true,
       );
       const windowsDetails = WindowsNotificationDetails();
-      const details = NotificationDetails(
+      final details = NotificationDetails(
         android: androidDetails,
         iOS: darwinDetails,
         macOS: darwinDetails,
@@ -123,8 +126,8 @@ class NotificationService {
       if (_nextId > 100000) _nextId = 100;
       await _plugin.show(
         id: id,
-        title: '新消息通知',
-        body: '您收到一条新加密消息，请进入应用查看',
+        title: l10n.notifTitle,
+        body: l10n.notifBody,
         notificationDetails: details,
         payload: null,
       );

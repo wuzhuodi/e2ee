@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
 
 import 'account_storage.dart';
+import 'l10n/app_locale.dart';
 
 /// 解锁方式枚举。
 enum UnlockMethod {
@@ -83,8 +84,9 @@ class VaultPrefs {
 
 /// 密码错误异常。
 class VaultWrongPasswordException implements Exception {
-  const VaultWrongPasswordException([this.message = '本地主密码错误']);
-  final String message;
+  const VaultWrongPasswordException([this._message]);
+  final String? _message;
+  String get message => _message ?? appL10n.vaultWrongPassword;
   @override
   String toString() => message;
 }
@@ -94,7 +96,7 @@ class VaultRateLimitedException implements Exception {
   const VaultRateLimitedException(this.remainingSeconds);
   final int remainingSeconds;
   @override
-  String toString() => '主密码连续验证失败，请等待 $remainingSeconds 秒后再试';
+  String toString() => appL10n.vaultRateLimited(remainingSeconds);
 }
 
 /// PIN 码错误异常（携带剩余尝试次数）。
@@ -102,32 +104,32 @@ class VaultWrongPinException implements Exception {
   const VaultWrongPinException(this.remainingAttempts);
   final int remainingAttempts;
   @override
-  String toString() => 'PIN 码错误，还可尝试 $remainingAttempts 次';
+  String toString() => appL10n.vaultWrongPin(remainingAttempts);
 }
 
 /// PIN 码连续输错达上限，快捷槽已删除，必须回退主密码。
 class VaultPinLockedException implements Exception {
-  const VaultPinLockedException([
-    this.message = 'PIN 码连续输错 5 次，已清除 PIN 快捷解锁，请使用本地主密码解锁',
-  ]);
-  final String message;
+  const VaultPinLockedException([this._message]);
+  final String? _message;
+  String get message => _message ?? appL10n.vaultPinLocked;
   @override
   String toString() => message;
 }
 
 /// 生物验证失败或用户取消异常（不删除槽位，允许重试）。
 class VaultBiometricFailedException implements Exception {
-  const VaultBiometricFailedException([this.message = '生物验证未通过，请重试或改用主密码解锁']);
-  final String message;
+  const VaultBiometricFailedException([this._message]);
+  final String? _message;
+  String get message => _message ?? appL10n.vaultBiometricFailed;
   @override
   String toString() => message;
 }
 
 /// 硬件绑定生物密钥因生物特征集合变更或系统重置已失效（自动清除槽位，需主密码重绑）。
 class VaultBiometricInvalidatedException extends VaultBiometricFailedException {
-  const VaultBiometricInvalidatedException([
-    super.message = '检测到设备生物特征变更，生物解锁密钥已自动失效，请使用本地主密码解锁',
-  ]);
+  const VaultBiometricInvalidatedException([super._message]);
+  @override
+  String get message => _message ?? appL10n.vaultBiometricInvalidated;
 }
 
 /// 内存态解锁会话：仅在解锁期间持有 DEK 与两把派生子密钥，锁定时显式清零。
@@ -143,17 +145,17 @@ class VaultSession {
   bool get isLocked => _locked;
 
   Uint8List get dbSubkey {
-    if (_locked) throw StateError('本地保险库已锁定');
+    if (_locked) throw StateError(appL10n.vaultLocked);
     return Uint8List.fromList(_dbSubkey);
   }
 
   String get dbSubkeyHex {
-    if (_locked) throw StateError('本地保险库已锁定');
+    if (_locked) throw StateError(appL10n.vaultLocked);
     return _bytesToHex(_dbSubkey);
   }
 
   Uint8List get signalSubkey {
-    if (_locked) throw StateError('本地保险库已锁定');
+    if (_locked) throw StateError(appL10n.vaultLocked);
     return Uint8List.fromList(_signalSubkey);
   }
 
@@ -230,13 +232,17 @@ class BrowserBiometricAdapter implements BiometricAdapter {
     required String alias,
     required Uint8List dek,
     required String reason,
-  }) async => throw const VaultBiometricFailedException('请使用主密码或 PIN 码');
+  }) async => throw VaultBiometricFailedException(
+    appL10n.vaultBrowserUsePasswordOrPin,
+  );
   @override
   Future<Uint8List> unwrapDek({
     required String alias,
     required Map<String, dynamic> wrappedMeta,
     required String reason,
-  }) async => throw const VaultBiometricInvalidatedException('请使用主密码或 PIN 码');
+  }) async => throw VaultBiometricInvalidatedException(
+    appL10n.vaultBrowserUsePasswordOrPin,
+  );
 }
 
 /// Argon2id KDF 参数配置。
@@ -411,10 +417,12 @@ class VaultManager {
   /// 首次创建保险库：生成随机 32 字节 DEK，用主密码派生 KEK 包裹并持久化 vault_meta_$username。
   Future<VaultSession> createVault(String username, String password) async {
     if (password.length < minMasterPasswordLength) {
-      throw ArgumentError('本地主密码长度至少 $minMasterPasswordLength 位');
+      throw ArgumentError(
+        appL10n.welcomeErrMasterMinLen(minMasterPasswordLength),
+      );
     }
     if (await hasVault(username)) {
-      throw StateError('该账号已存在本地保险库，请直接解锁或重置本地数据');
+      throw StateError(appL10n.vaultAlreadyExists);
     }
     final dek = _randomBytes(32);
     try {
@@ -526,7 +534,9 @@ class VaultManager {
     String? serverBase,
   }) => _withUserLock(_masterLocks, username, () async {
     if (newPassword.length < minMasterPasswordLength) {
-      throw ArgumentError('新密码长度至少 $minMasterPasswordLength 位');
+      throw ArgumentError(
+        appL10n.settingsErrNewMasterMinLen(minMasterPasswordLength),
+      );
     }
     final dek = (await _unwrapDekWithPasswordGuardedMetaUnlocked(
       username,
@@ -554,7 +564,9 @@ class VaultManager {
     username,
     () => _withPinLock(username, () async {
       if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
-        throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
+        throw ArgumentError(
+          appL10n.welcomeErrPinFormat(minPinLength, maxPinLength),
+        );
       }
       final dek = (await _unwrapDekWithPasswordGuardedMetaUnlocked(
         username,
@@ -632,7 +644,7 @@ class VaultManager {
     final metaRaw = await _store.read(_pinWrappedKey(username));
     final devRaw = await _store.read(_pinDeviceKey(username));
     if (metaRaw == null || devRaw == null) {
-      throw const VaultPinLockedException('尚未启用 PIN 码解锁，请使用本地主密码');
+      throw VaultPinLockedException(appL10n.vaultPinNotEnabled);
     }
 
     final Map<String, dynamic> meta;
@@ -645,7 +657,7 @@ class VaultManager {
     try {
       final decoded = jsonDecode(metaRaw);
       if (decoded is! Map<String, dynamic>) {
-        throw const FormatException('PIN 元数据格式损坏');
+        throw FormatException(appL10n.vaultPinMetaCorrupted);
       }
       meta = decoded;
       version = (meta['version'] as int?) ?? 1;
@@ -656,7 +668,7 @@ class VaultManager {
       deviceSecret = Uint8List.fromList(base64Decode(devRaw));
     } catch (e) {
       debugPrint('PIN 本地元数据读取异常: $e');
-      throw const FormatException('PIN 快捷解锁数据异常（未扣减尝试次数），请改用主密码或重新设置 PIN');
+      throw FormatException(appL10n.vaultPinDataError);
     }
 
     Uint8List? pinKdfKey;
@@ -726,9 +738,7 @@ class VaultManager {
     String? serverBase,
   }) => _withUserLock(_masterLocks, username, () async {
     if (!await _biometrics.isAvailable()) {
-      throw const VaultBiometricFailedException(
-        '当前设备不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码',
-      );
+      throw VaultBiometricFailedException(appL10n.settingsBioUnsupportedSnack);
     }
     final dek = (await _unwrapDekWithPasswordGuardedMetaUnlocked(
       username,
@@ -740,7 +750,7 @@ class VaultManager {
       final hwMeta = await _biometrics.wrapDek(
         alias: alias,
         dek: dek,
-        reason: '验证生物特征以启用硬件级快捷解锁',
+        reason: appL10n.vaultBioWrapReason,
       );
       await _store.delete(_legacyBioWrapSecretKey(username));
       try {
@@ -787,12 +797,12 @@ class VaultManager {
       _withUserLock(_masterLocks, username, () async {
         final metaRaw = await _store.read(_bioWrappedKey(username));
         if (metaRaw == null) {
-          throw const VaultBiometricFailedException('尚未启用生物验证解锁');
+          throw VaultBiometricFailedException(appL10n.vaultBioNotEnabled);
         }
         if (!await _biometrics.isAvailable()) {
           await _disableBiometricUnlockInternal(username);
-          throw const VaultBiometricInvalidatedException(
-            '当前设备硬件生物验证不可用，请使用本地主密码解锁',
+          throw VaultBiometricInvalidatedException(
+            appL10n.vaultBioUnavailable,
           );
         }
 
@@ -802,8 +812,8 @@ class VaultManager {
           if (decoded is! Map<String, dynamic> ||
               decoded['hardware_bound'] != true) {
             await _disableBiometricUnlockInternal(username);
-            throw const VaultBiometricInvalidatedException(
-              '检测到旧版非硬件绑定生物解锁数据，已自动清理，请使用主密码重新启用',
+            throw VaultBiometricInvalidatedException(
+              appL10n.vaultBioLegacyCleared,
             );
           }
           meta = decoded;
@@ -811,8 +821,8 @@ class VaultManager {
           rethrow;
         } catch (_) {
           await _disableBiometricUnlockInternal(username);
-          throw const VaultBiometricInvalidatedException(
-            '生物解锁元数据损坏，已清除，请使用本地主密码解锁',
+          throw VaultBiometricInvalidatedException(
+            appL10n.vaultBioMetaCorrupted,
           );
         }
 
@@ -822,7 +832,7 @@ class VaultManager {
           final dek = await _biometrics.unwrapDek(
             alias: alias,
             wrappedMeta: hwMeta,
-            reason: '验证身份以解锁 Qivern',
+            reason: appL10n.vaultBioUnwrapReason,
           );
           try {
             return await _buildSession(username, dek);
@@ -938,7 +948,7 @@ class VaultManager {
   }) async {
     final raw = await _store.read(_vaultMetaKey(username));
     if (raw == null) {
-      throw const VaultWrongPasswordException('尚未初始化本地保险库');
+      throw VaultWrongPasswordException(appL10n.vaultNotInitialized);
     }
     final Map<String, dynamic> meta;
     final int version;
@@ -949,7 +959,7 @@ class VaultManager {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
-        throw const FormatException('本地保险库元数据格式损坏');
+        throw FormatException(appL10n.vaultMetaFormatCorrupted);
       }
       meta = decoded;
       version = (meta['version'] as int?) ?? 1;
@@ -959,7 +969,7 @@ class VaultManager {
       kdf = KdfParams.fromJson(meta['kdf_params'] as Map<String, dynamic>);
     } catch (e) {
       debugPrint('本地保险库元数据读取异常: $e');
-      throw const FormatException('本地保险库数据损坏，无法解析，请重置本地数据');
+      throw FormatException(appL10n.vaultDataCorruptedReset);
     }
 
     final kek = await _deriveArgon2id(password, salt, kdf);

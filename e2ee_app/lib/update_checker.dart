@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'app_info.dart';
+import 'l10n/app_locale.dart';
 
 /// 检查更新专用友好异常（消息均为可直接展示给用户的中文文案）。
 class UpdateCheckException implements Exception {
@@ -239,15 +240,15 @@ class UpdateChecker {
         );
       }
       if (resp.statusCode >= 500) {
-        throw const UpdateCheckException('GitHub 服务暂时不可用，请稍后再试');
+        throw UpdateCheckException(appL10n.updateErrGitHubUnavailable);
       }
       if (resp.statusCode != 200) {
-        throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
+        throw UpdateCheckException(appL10n.updateErrFetchFailed);
       }
 
       final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
       if (decoded is! Map<String, dynamic>) {
-        throw const UpdateCheckException('版本信息格式异常，请稍后重试');
+        throw UpdateCheckException(appL10n.updateErrInvalidFormat);
       }
 
       // 二次校验：绝不把草稿（draft）或预发布版本（prerelease）当作最新正式版
@@ -293,19 +294,19 @@ class UpdateChecker {
     } on UpdateCheckException {
       rethrow;
     } on TimeoutException {
-      throw const UpdateCheckException('连接 GitHub 检查更新超时，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrTimeout);
     } on HandshakeException {
-      throw const UpdateCheckException('连接 GitHub 安全校验失败，请检查网络环境');
+      throw UpdateCheckException(appL10n.updateErrTls);
     } on TlsException {
-      throw const UpdateCheckException('连接 GitHub 安全校验失败，请检查网络环境');
+      throw UpdateCheckException(appL10n.updateErrTls);
     } on SocketException {
-      throw const UpdateCheckException('无法连接 GitHub 检查更新，请检查网络连接');
+      throw UpdateCheckException(appL10n.updateErrNetwork);
     } on http.ClientException {
-      throw const UpdateCheckException('无法连接 GitHub 检查更新，请检查网络连接');
+      throw UpdateCheckException(appL10n.updateErrNetwork);
     } on FormatException {
-      throw const UpdateCheckException('解析版本更新信息失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrParseFailed);
     } catch (_) {
-      throw const UpdateCheckException('检查更新失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrGeneric);
     } finally {
       if (ownsClient) {
         client.close();
@@ -338,7 +339,7 @@ class UpdateChecker {
       );
     }
     if (webResp.statusCode == 429) {
-      throw const UpdateCheckException('检查更新过于频繁，请稍后再试');
+      throw UpdateCheckException(appL10n.updateErrRateLimited);
     }
 
     String tagName = '';
@@ -392,7 +393,7 @@ class UpdateChecker {
         }
       }
     } else {
-      throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrFetchFailed);
     }
 
     final parts = parseVersionParts(tagName);
@@ -537,79 +538,90 @@ class UpdateChecker {
     final dateLabel = info.publishedDateLabel;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            Icon(Icons.system_update_alt, color: cs.primary),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text('发现新版本 v${info.normalizedVersion}'),
-            ),
-          ],
-        ),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440, maxHeight: 380),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Row(
             children: [
-              Text(
-                '当前版本：v$currentVersion  ->  最新正式版：v${info.normalizedVersion}'
-                '${dateLabel != null ? "（$dateLabel）" : ""}',
-                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 12),
-              Flexible(
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: SingleChildScrollView(
-                    child: SelectableText(
-                      info.body.isNotEmpty
-                          ? info.body
-                          : '请前往 GitHub Release 页面查看详情并下载安装包。',
-                      style: const TextStyle(fontSize: 13, height: 1.45),
-                    ),
-                  ),
-                ),
+              Icon(Icons.system_update_alt, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(l10n.updateDialogTitle(info.normalizedVersion)),
               ),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('稍后'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440, maxHeight: 380),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  dateLabel != null
+                      ? l10n.updateDialogVersionLineWithDate(
+                          currentVersion,
+                          info.normalizedVersion,
+                          dateLabel,
+                        )
+                      : l10n.updateDialogVersionLine(
+                          currentVersion,
+                          info.normalizedVersion,
+                        ),
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                ),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        info.body.isNotEmpty
+                            ? info.body
+                            : l10n.updateDialogDefaultBody,
+                        style: const TextStyle(fontSize: 13, height: 1.45),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
-          TextButton(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: info.htmlUrl));
-              if (!ctx.mounted) return;
-              Navigator.pop(ctx);
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('已复制下载页面链接到剪贴板')),
-                );
-              }
-            },
-            child: const Text('复制链接'),
-          ),
-          FilledButton.icon(
-            onPressed: () async {
-              Navigator.pop(ctx);
-              await openReleaseUrl(context, info.htmlUrl);
-            },
-            icon: const Icon(Icons.open_in_new, size: 18),
-            label: const Text('前往下载'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(l10n.commonLater),
+            ),
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: info.htmlUrl));
+                if (!ctx.mounted) return;
+                Navigator.pop(ctx);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(context.l10n.updateLinkCopiedSnack)),
+                  );
+                }
+              },
+              child: Text(l10n.commonCopyLink),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                Navigator.pop(ctx);
+                await openReleaseUrl(context, info.htmlUrl);
+              },
+              icon: const Icon(Icons.open_in_new, size: 18),
+              label: Text(l10n.updateGoDownloadButton),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -623,7 +635,7 @@ class UpdateChecker {
     if (!_isTrustedGitHubReleaseUrl(url, repo)) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已拦截不受信任的更新下载链接')),
+        SnackBar(content: Text(context.l10n.updateUntrustedUrlSnack)),
       );
       return;
     }
@@ -642,7 +654,9 @@ class UpdateChecker {
     await Clipboard.setData(ClipboardData(text: url));
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('无法直接打开浏览器，已将下载链接复制到剪贴板')),
+      SnackBar(
+        content: Text(context.l10n.updateOpenBrowserFailedCopiedSnack),
+      ),
     );
   }
 
@@ -651,9 +665,9 @@ class UpdateChecker {
     final messenger = ScaffoldMessenger.of(context);
     const releasesUrl = 'https://github.com/$kGitHubRepo/releases';
     messenger.showSnackBar(
-      const SnackBar(
-        content: Text('正在检查最新版本...'),
-        duration: Duration(seconds: 2),
+      SnackBar(
+        content: Text(context.l10n.updateCheckingSnack),
+        duration: const Duration(seconds: 2),
       ),
     );
     try {
@@ -664,11 +678,12 @@ class UpdateChecker {
         await showUpdateDialog(context, result.latestRelease!);
         return;
       }
+      final l10n = context.l10n;
       messenger.showSnackBar(
         SnackBar(
-          content: const Text('暂未检测到更新的正式版，请前往发布页获取最新版'),
+          content: Text(l10n.updateNoNewerReleaseSnack),
           action: SnackBarAction(
-            label: '打开发布页',
+            label: l10n.updateOpenReleasesAction,
             onPressed: () {
               if (context.mounted) {
                 unawaited(openReleaseUrl(context, releasesUrl));
@@ -680,11 +695,12 @@ class UpdateChecker {
     } catch (_) {
       if (!context.mounted) return;
       messenger.hideCurrentSnackBar();
+      final l10n = context.l10n;
       messenger.showSnackBar(
         SnackBar(
-          content: const Text('检查更新失败，请前往 GitHub 发布页手动下载最新版'),
+          content: Text(l10n.updateCheckFailedOpenReleasesSnack),
           action: SnackBarAction(
-            label: '打开发布页',
+            label: l10n.updateOpenReleasesAction,
             onPressed: () {
               if (context.mounted) {
                 unawaited(openReleaseUrl(context, releasesUrl));

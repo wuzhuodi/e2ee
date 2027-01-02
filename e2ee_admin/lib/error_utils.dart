@@ -3,6 +3,9 @@ import 'dart:io';
 
 import 'package:dartssh2/dartssh2.dart';
 
+import 'l10n/app_locale.dart';
+import 'l10n/remote_messages.dart';
+
 class AdminOperationException implements Exception {
   const AdminOperationException(this.userMessage);
 
@@ -12,56 +15,100 @@ class AdminOperationException implements Exception {
   String toString() => userMessage;
 }
 
+bool _looksLikeLowLevelParseError(String message) {
+  final lower = message.toLowerCase();
+  return lower.contains('unexpected character') ||
+      lower.contains('unexpected end of input') ||
+      lower.contains('invalid radix') ||
+      lower.contains('invalid base64') ||
+      lower.contains('invalid pem') ||
+      lower.contains('invalid utf-8') ||
+      lower.contains('unexpected extension') ||
+      lower.contains('missing extension') ||
+      lower.contains('format exception');
+}
+
+bool _looksLikeTechnicalError(String raw) {
+  if (raw.startsWith('Instance of ')) return true;
+  if (raw.contains('\n#0 ')) return true;
+  if (raw.contains('Bad state:') || raw.contains('Null check operator')) {
+    return true;
+  }
+  return RegExp(
+    r'\b(StateError|RangeError|TypeError|ArgumentError|NoSuchMethodError|'
+    r'UnsupportedError|AssertionError|FormatException|StackTrace)\b',
+  ).hasMatch(raw);
+}
+
 String friendlyAdminError(
   Object error, {
-  String fallback = '操作失败，请检查网络连接或服务器配置',
+  String? fallback,
 }) {
+  final l10n = appL10n;
+  final fallbackMsg = fallback ?? l10n.errOperationFailed;
+
   if (error is AdminOperationException) {
-    return error.userMessage;
+    return translateRemoteMessage(error.userMessage);
+  }
+  if (error is Error) {
+    return fallbackMsg;
   }
   if (error is TimeoutException) {
-    return '连接或命令执行超时，请检查服务器 IP、SSH 端口及网络代理设置';
+    return l10n.errTimeout;
   }
   if (error is SSHAuthFailError) {
-    return 'SSH 认证失败，请检查用户名、密码或私钥是否正确';
+    return l10n.errSshAuthFailed;
   }
   if (error is SSHAuthAbortError) {
-    return '已取消连接（主机指纹未确认或认证中止）';
+    return l10n.errSshAuthAborted;
   }
   if (error is SSHHostkeyError) {
-    return '服务器 SSH 主机密钥校验未通过，连接已中止';
+    return l10n.errSshHostKeyFailed;
   }
   if (error is SSHChannelOpenError) {
-    return '无法打开远程 SSH 会话通道，请稍后重试';
+    return l10n.errSshChannelOpenFailed;
   }
   if (error is SocketException) {
     final msg = error.message.toLowerCase();
     if (msg.contains('refused')) {
-      return '连接被拒绝，请确认服务器 SSH 服务已启动且端口号正确';
+      return l10n.errSocketRefused;
     }
     if (msg.contains('timed out')) {
-      return '连接服务器超时，请检查防火墙或本地代理（如 TUN 模式）是否拦截了 SSH 端口';
+      return l10n.errSocketTimedOut;
     }
     if (msg.contains('failed host lookup')) {
-      return '无法解析服务器域名或地址，请检查输入是否正确';
+      return l10n.errSocketHostLookup;
     }
-    return '网络连接异常，无法通过 SSH 连接到服务器';
+    return l10n.errSocketGeneric;
   }
   if (error is FileSystemException) {
-    return '本地文件读写失败，请检查文件路径和访问权限';
+    return l10n.errFileSystem;
   }
   if (error is FormatException) {
     final m = error.message.trim();
-    if (RegExp(r'[\u4e00-\u9fff]').hasMatch(m)) {
-      return m;
+    if (m.isNotEmpty) {
+      if (RegExp(r'[\u4e00-\u9fff]').hasMatch(m)) {
+        return translateRemoteMessage(m);
+      }
+      if (AppLocaleController.instance.isEnglish &&
+          !_looksLikeLowLevelParseError(m)) {
+        return m;
+      }
     }
-    return '密钥或返回数据格式无效，请检查私钥内容或服务端目录';
+    return l10n.errInvalidFormat;
   }
-  final raw = error.toString().replaceFirst(RegExp(r'^Exception:\s*'), '').trim();
-  if (raw.isNotEmpty && RegExp(r'[\u4e00-\u9fff]').hasMatch(raw)) {
-    return raw;
+  final raw =
+      error.toString().replaceFirst(RegExp(r'^Exception:\s*'), '').trim();
+  if (raw.isNotEmpty) {
+    if (RegExp(r'[\u4e00-\u9fff]').hasMatch(raw)) {
+      return translateRemoteMessage(raw);
+    }
+    if (AppLocaleController.instance.isEnglish &&
+        !_looksLikeTechnicalError(raw)) {
+      return raw;
+    }
   }
-  return fallback;
+  return fallbackMsg;
 }
 
 String formatBytes(int bytes) {

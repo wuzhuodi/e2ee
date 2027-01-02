@@ -7,6 +7,7 @@ import '../api.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../l10n/app_locale.dart';
 import '../notifications.dart';
 import '../update_checker.dart';
 import 'chat_page.dart';
@@ -143,29 +144,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _showCreateMenu() async {
     final choice = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.person_add_outlined),
-              title: const Text('发起单聊'),
-              onTap: () => Navigator.pop(ctx, 'dm'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.group_add_outlined),
-              title: const Text('创建群聊'),
-              onTap: () => Navigator.pop(ctx, 'group'),
-            ),
-            if (widget.client.canShowServerUsers)
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
               ListTile(
-                leading: const Icon(Icons.people_outline),
-                title: const Text('查看服务器成员'),
-                onTap: () => Navigator.pop(ctx, 'members'),
+                leading: const Icon(Icons.person_add_outlined),
+                title: Text(l10n.homeNewDm),
+                onTap: () => Navigator.pop(ctx, 'dm'),
               ),
-          ],
-        ),
-      ),
+              ListTile(
+                leading: const Icon(Icons.group_add_outlined),
+                title: Text(l10n.homeCreateGroup),
+                onTap: () => Navigator.pop(ctx, 'group'),
+              ),
+              if (widget.client.canShowServerUsers)
+                ListTile(
+                  leading: const Icon(Icons.people_outline),
+                  title: Text(l10n.homeViewServerMembers),
+                  onTap: () => Navigator.pop(ctx, 'members'),
+                ),
+            ],
+          ),
+        );
+      },
     );
     if (!mounted || choice == null) return;
     if (choice == 'dm') {
@@ -203,7 +207,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }) {
     final avatar = CircleAvatar(child: Icon(icon));
     if (online == null) return avatar;
-    final label = online ? '在线' : '离线';
+    final l10n = context.l10n;
+    final label = online ? l10n.commonOnline : l10n.commonOffline;
     return Semantics(
       label: label,
       child: Tooltip(
@@ -241,6 +246,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         listenable: widget.client,
         builder: (ctx, _) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           if (!widget.client.canShowServerUsers) {
             return SafeArea(
               child: Padding(
@@ -251,11 +257,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     Icon(Icons.visibility_off_outlined,
                         size: 40, color: cs.outline),
                     const SizedBox(height: 12),
-                    const Text('服务器管理员已关闭成员列表显示'),
+                    Text(l10n.homeServerMembersDisabled),
                     const SizedBox(height: 12),
                     TextButton(
                       onPressed: () => Navigator.pop(ctx),
-                      child: const Text('关闭'),
+                      child: Text(l10n.commonClose),
                     ),
                   ],
                 ),
@@ -284,8 +290,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   .length
               : 0;
           final headerTitle = showOnline
-              ? '服务器成员（$onlineCount/${users.length} 在线）'
-              : '服务器成员（共 ${users.length} 人）';
+              ? l10n.homeServerMembersOnlineHeader(onlineCount, users.length)
+              : l10n.homeServerMembersCountHeader(users.length);
 
           return SafeArea(
             child: ConstrainedBox(
@@ -310,7 +316,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         ),
                         IconButton(
                           icon: const Icon(Icons.refresh, size: 20),
-                          tooltip: '刷新成员列表',
+                          tooltip: l10n.homeRefreshMembersTooltip,
                           onPressed: !widget.client.connected
                               ? null
                               : () async {
@@ -324,7 +330,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                         content: Text(
                                           friendlyErrorMessage(
                                             e,
-                                            fallback: '刷新成员列表失败',
+                                            fallback:
+                                                ctx.l10n.homeRefreshMembersFailed,
                                           ),
                                         ),
                                       ),
@@ -341,8 +348,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         child: Center(
                           child: Text(
                             widget.client.connected
-                                ? '正在加载成员列表…'
-                                : '当前未连接服务器，连接后可查看成员列表',
+                                ? l10n.homeLoadingMembers
+                                : l10n.homeOfflineMembersHint,
                             style: TextStyle(color: cs.onSurfaceVariant),
                           ),
                         ),
@@ -364,12 +371,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 online: online,
                               ),
                               title: Text(
-                                isMe ? '${u.username}（我）' : u.username,
+                                isMe
+                                    ? l10n.commonMeSuffix(u.username)
+                                    : u.username,
                               ),
                               subtitle: online == null
                                   ? null
                                   : Text(
-                                      online ? '在线' : '离线',
+                                      online
+                                          ? l10n.commonOnline
+                                          : l10n.commonOffline,
                                       style: TextStyle(
                                         fontSize: 12,
                                         color: online
@@ -412,10 +423,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           void submit() {
             final v = ctrl.text.trim();
             if (v.isEmpty) {
-              setDialogState(() => inlineError = '请输入对方用户名');
+              setDialogState(() => inlineError = l10n.homeErrEmptyPeer);
               return;
             }
             Navigator.pop(ctx, v);
@@ -428,7 +440,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               : const <ServerUser>[];
 
           return AlertDialog(
-            title: const Text('新聊天'),
+            title: Text(l10n.homeNewChatTitle),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -437,16 +449,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   TextField(
                     controller: ctrl,
                     autofocus: true,
-                    decoration: const InputDecoration(
-                      labelText: '对方用户名',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.homePeerUsernameLabel,
+                      border: const OutlineInputBorder(),
                     ),
                     onSubmitted: (_) => submit(),
                   ),
                   if (candidates.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     Text(
-                      '从服务器成员选择：',
+                      l10n.homeSelectFromMembers,
                       style: Theme.of(ctx).textTheme.labelMedium,
                     ),
                     const SizedBox(height: 6),
@@ -478,11 +490,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(ctx),
-                child: const Text('取消'),
+                child: Text(l10n.commonCancel),
               ),
               FilledButton(
                 onPressed: submit,
-                child: const Text('确定'),
+                child: Text(l10n.commonOk),
               ),
             ],
           );
@@ -509,6 +521,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           Future<void> submit() async {
             if (submitting) return;
             final groupName = nameCtrl.text.trim();
@@ -518,11 +531,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 .where((e) => e.isNotEmpty)
                 .toList();
             if (groupName.isEmpty) {
-              setDialogState(() => inlineError = '请填写群名称');
+              setDialogState(() => inlineError = l10n.homeErrEmptyGroupName);
               return;
             }
             if (members.isEmpty) {
-              setDialogState(() => inlineError = '请至少填写一位其他成员用户名');
+              setDialogState(() => inlineError = l10n.homeErrEmptyGroupMembers);
               return;
             }
             setDialogState(() {
@@ -537,8 +550,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               if (ctx.mounted) {
                 setDialogState(() {
                   submitting = false;
-                  inlineError =
-                      friendlyErrorMessage(e, fallback: '创建群聊失败，请检查网络或成员用户名');
+                  inlineError = friendlyErrorMessage(
+                    e,
+                    fallback: ctx.l10n.homeErrCreateGroupFallback,
+                  );
                 });
               }
             }
@@ -556,7 +571,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               .toSet();
 
           return AlertDialog(
-            title: const Text('创建加密群聊'),
+            title: Text(l10n.homeCreateGroupTitle),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -566,20 +581,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     controller: nameCtrl,
                     autofocus: true,
                     enabled: !submitting,
-                    decoration: const InputDecoration(
-                      labelText: '群名称',
-                      hintText: '例如：测试群',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.homeGroupNameLabel,
+                      hintText: l10n.homeGroupNameHint,
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 12),
                   TextField(
                     controller: membersCtrl,
                     enabled: !submitting,
-                    decoration: const InputDecoration(
-                      labelText: '成员用户名（逗号或空格分隔）',
-                      hintText: '例如：2, 3（自动包含自己）',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.homeGroupMembersLabel,
+                      hintText: l10n.homeGroupMembersHint,
+                      border: const OutlineInputBorder(),
                     ),
                     onChanged: (_) => setDialogState(() {}),
                     onSubmitted: (_) => submit(),
@@ -587,7 +602,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   if (candidates.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     Text(
-                      '点选服务器成员：',
+                      l10n.homePickServerMembers,
                       style: Theme.of(ctx).textTheme.labelMedium,
                     ),
                     const SizedBox(height: 6),
@@ -637,7 +652,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             actions: [
               TextButton(
                 onPressed: submitting ? null : () => Navigator.pop(ctx),
-                child: const Text('取消'),
+                child: Text(l10n.commonCancel),
               ),
               FilledButton(
                 onPressed: submitting ? null : submit,
@@ -647,7 +662,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         width: 16,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Text('创建'),
+                    : Text(l10n.commonCreate),
               ),
             ],
           );
@@ -669,7 +684,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final hh = t.hour.toString().padLeft(2, '0');
     final mm = t.minute.toString().padLeft(2, '0');
     if (msgDay == today) return '$hh:$mm';
-    if (today.difference(msgDay).inDays == 1) return '昨天 $hh:$mm';
+    if (today.difference(msgDay).inDays == 1) {
+      return context.l10n.homeYesterdayTime('$hh:$mm');
+    }
     final mon = t.month.toString().padLeft(2, '0');
     final day = t.day.toString().padLeft(2, '0');
     return '$mon-$day';
@@ -736,6 +753,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           );
         }
 
+        final l10n = context.l10n;
         final contacts = widget.client.contacts
             .where(
               (peer) => widget.client
@@ -750,10 +768,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         final reconnecting = widget.client.reconnecting;
         final kicked = widget.client.kickedByOtherDevice;
         final statusLabel = connected
-            ? '在线'
+            ? l10n.commonOnline
             : reconnecting
-                ? '重连中'
-                : '离线';
+                ? l10n.commonReconnecting
+                : l10n.commonOffline;
         final statusColor = connected ? cs.primary : cs.tertiary;
 
         final scaffold = Scaffold(
@@ -771,9 +789,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
                 const SizedBox(width: 8),
                 Semantics(
-                  label: connected ? '已连接服务器' : '未连接服务器',
+                  label: connected
+                      ? l10n.homeConnectedSemantic
+                      : l10n.homeDisconnectedSemantic,
                   child: Tooltip(
-                    message: connected ? '服务器已连接' : '服务器未连接',
+                    message: connected
+                        ? l10n.homeConnectedTooltip
+                        : l10n.homeDisconnectedTooltip,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 7,
@@ -807,19 +829,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               if (widget.client.canShowServerUsers)
                 IconButton(
                   icon: const Icon(Icons.people_outline),
-                  tooltip: '服务器成员',
+                  tooltip: l10n.homeServerMembersTooltip,
                   onPressed: _showServerMembers,
                 ),
               IconButton(
                 icon: const Icon(Icons.lock_outline),
-                tooltip: '立即锁定',
+                tooltip: l10n.homeLockNowTooltip,
                 onPressed: () => widget.client.lock(),
               ),
               IconButton(
                 icon: const Icon(Icons.refresh),
                 tooltip: connected
-                    ? (widget.client.canShowServerUsers ? '刷新群组与成员' : '刷新群组')
-                    : '重新连接',
+                    ? (widget.client.canShowServerUsers
+                        ? l10n.homeRefreshGroupsAndMembersTooltip
+                        : l10n.homeRefreshGroupsTooltip)
+                    : l10n.homeReconnectTooltip,
                 onPressed: () async {
                   try {
                     if (!connected) {
@@ -836,7 +860,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
                         content: Text(
-                          friendlyErrorMessage(e, fallback: '刷新失败，请检查网络后重试'),
+                          friendlyErrorMessage(
+                            e,
+                            fallback: context.l10n.homeRefreshFailedFallback,
+                          ),
                         ),
                       ),
                     );
@@ -845,7 +872,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
               IconButton(
                 icon: const Icon(Icons.settings),
-                tooltip: '设置',
+                tooltip: l10n.homeSettingsTooltip,
                 onPressed: () => Navigator.push(
                   context,
                   MaterialPageRoute(
@@ -881,12 +908,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   onChanged: (value) =>
                       setState(() => _search = value.toLowerCase().trim()),
                   decoration: InputDecoration(
-                    hintText: '搜索会话',
+                    hintText: l10n.homeSearchHint,
                     prefixIcon: const Icon(Icons.search, size: 21),
                     suffixIcon: _search.isEmpty
                         ? null
                         : IconButton(
-                            tooltip: '清空搜索',
+                            tooltip: l10n.homeClearSearchTooltip,
                             icon: const Icon(Icons.close, size: 18),
                             onPressed: () {
                               _searchCtrl.clear();
@@ -922,7 +949,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         Expanded(
                           child: Text(
                             widget.client.error ??
-                                '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用',
+                                l10n.homeUpgradeRequiredFallback,
                             style: TextStyle(
                               color: cs.onErrorContainer,
                               fontSize: 13,
@@ -938,7 +965,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             padding: const EdgeInsets.symmetric(horizontal: 10),
                             minimumSize: const Size(0, 32),
                           ),
-                          child: const Text('检查更新'),
+                          child: Text(l10n.homeCheckUpdateButton),
                         ),
                       ],
                     ),
@@ -962,7 +989,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            widget.client.error ?? '登录已过期，请重新登录',
+                            widget.client.error ?? l10n.homeAuthExpiredFallback,
                             style: TextStyle(
                               color: cs.onErrorContainer,
                               fontSize: 13,
@@ -990,7 +1017,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             padding: const EdgeInsets.symmetric(horizontal: 10),
                             minimumSize: const Size(0, 32),
                           ),
-                          child: const Text('重新登录'),
+                          child: Text(l10n.homeReloginButton),
                         ),
                       ],
                     ),
@@ -1017,10 +1044,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           Expanded(
                             child: Text(
                               kicked
-                                  ? '该账号已在其他设备登录（点此重新接管）'
+                                  ? l10n.homeBannerKicked
                                   : reconnecting
-                                      ? '连接已断开，正在重连（点此重试）'
-                                      : '未连接到服务器（点此重试）',
+                                      ? l10n.homeBannerReconnecting
+                                      : l10n.homeBannerOffline,
                               style: TextStyle(
                                 color: cs.onErrorContainer,
                                 fontSize: 13,
@@ -1035,12 +1062,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               Expanded(
                 child: contacts.isEmpty
                     ? Center(
-                        child: Text(
-                          _search.isNotEmpty
-                              ? '没有匹配的会话'
-                              : widget.client.canShowServerUsers
-                                  ? '暂无会话，可点击右上角成员图标或右下角 + 开始聊天'
-                                  : '暂无会话，点右下角 + 开始单聊或群聊',
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: Text(
+                            _search.isNotEmpty
+                                ? l10n.homeNoMatchingChats
+                                : widget.client.canShowServerUsers
+                                    ? l10n.homeNoChatsWithMembers
+                                    : l10n.homeNoChatsDefault,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: cs.onSurfaceVariant),
+                          ),
                         ),
                       )
                     : ListView.builder(
@@ -1077,7 +1109,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 ),
                                 if (hasKeyWarn)
                                   Tooltip(
-                                    message: '对方安全码已变更，待核对',
+                                    message: l10n.homeKeyChangedTooltip,
                                     child: Icon(
                                       Icons.warning_amber,
                                       size: 18,
@@ -1106,7 +1138,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 if (unread > 0) ...[
                                   const SizedBox(height: 4),
                                   Semantics(
-                                    label: '$unread 条未读消息',
+                                    label: l10n.homeUnreadSemantic(unread),
                                     child: Container(
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 6,
@@ -1140,7 +1172,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
           floatingActionButton: FloatingActionButton(
-            tooltip: '新建单聊或群聊',
+            tooltip: l10n.homeNewChatFabTooltip,
             onPressed: _showCreateMenu,
             child: const Icon(Icons.add),
           ),
@@ -1162,20 +1194,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 Expanded(
                   child: !activeValid
                       ? Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.forum_outlined,
-                                size: 60,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(height: 18),
-                              Text(
-                                '选择会话或发起聊天',
-                                style: Theme.of(context).textTheme.titleLarge,
-                              ),
-                            ],
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.forum_outlined,
+                                  size: 60,
+                                  color: cs.primary,
+                                ),
+                                const SizedBox(height: 18),
+                                Text(
+                                  l10n.homeSelectChatPlaceholder,
+                                  textAlign: TextAlign.center,
+                                  style: Theme.of(context).textTheme.titleLarge,
+                                ),
+                              ],
+                            ),
                           ),
                         )
                       : ChatPage(

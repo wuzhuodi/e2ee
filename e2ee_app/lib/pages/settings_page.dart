@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../l10n/app_locale.dart';
 import '../screen_security.dart';
 import '../update_checker.dart';
 import '../vault.dart';
@@ -35,7 +36,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _preventScreenRecording = true;
   bool _autoCheckUpdate = false;
   bool _checkingUpdate = false;
-  String _updateStatusSubtitle = '仅检查 GitHub 最新正式版（Latest），排除草稿版本';
+  String? _updateStatusSubtitle;
 
   /// 本地存储命名空间（服务器 + 用户名），用于所有保险库操作。
   String get _user => widget.client.storageId;
@@ -73,40 +74,50 @@ class _SettingsPageState extends State<SettingsPage> {
       widget.client.isServerForcePreventScreenRecording;
 
   Future<void> _togglePreventScreenshot(bool enabled) async {
+    final l10n = context.l10n;
     if (!enabled && _isServerForcedScreenshot) {
-      _snack('当前服务器管理员已强制开启禁止截屏，无法手动关闭');
+      _snack(l10n.settingsForceScreenshotBlocked);
       return;
     }
     final ok = await ScreenSecurity.update(preventScreenshot: enabled);
     if (!mounted) return;
     if (!ok && !enabled && ScreenSecurity.isServerForcedScreenshot) {
-      _snack('当前服务器管理员已强制开启禁止截屏，无法手动关闭');
+      _snack(context.l10n.settingsForceScreenshotBlocked);
       return;
     }
     setState(() => _preventScreenshot = enabled);
     if (!ok) {
-      _snack('当前系统未能应用屏幕保护策略，请检查系统权限或版本');
+      _snack(context.l10n.settingsScreenSecurityFailed);
     } else {
-      _snack(enabled ? '已开启禁止截屏保护' : '已关闭禁止截屏保护');
+      _snack(
+        enabled
+            ? context.l10n.settingsPreventScreenshotEnabled
+            : context.l10n.settingsPreventScreenshotDisabled,
+      );
     }
   }
 
   Future<void> _togglePreventScreenRecording(bool enabled) async {
+    final l10n = context.l10n;
     if (!enabled && _isServerForcedScreenRecording) {
-      _snack('当前服务器管理员已强制开启禁止录屏，无法手动关闭');
+      _snack(l10n.settingsForceRecordingBlocked);
       return;
     }
     final ok = await ScreenSecurity.update(preventScreenRecording: enabled);
     if (!mounted) return;
     if (!ok && !enabled && ScreenSecurity.isServerForcedScreenRecording) {
-      _snack('当前服务器管理员已强制开启禁止录屏，无法手动关闭');
+      _snack(context.l10n.settingsForceRecordingBlocked);
       return;
     }
     setState(() => _preventScreenRecording = enabled);
     if (!ok) {
-      _snack('当前系统未能应用录屏保护策略，请检查系统权限或版本');
+      _snack(context.l10n.settingsRecordingSecurityFailed);
     } else {
-      _snack(enabled ? '已开启禁止录屏保护' : '已关闭禁止录屏保护');
+      _snack(
+        enabled
+            ? context.l10n.settingsPreventRecordingEnabled
+            : context.l10n.settingsPreventRecordingDisabled,
+      );
     }
   }
 
@@ -128,40 +139,45 @@ class _SettingsPageState extends State<SettingsPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  Future<String?> _promptMasterPassword({String title = '验证本地主密码'}) async {
+  Future<String?> _promptMasterPassword({String? title}) async {
     final ctrl = TextEditingController();
     var obscure = true;
     final res = await showDialog<String>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: Text(title),
-          content: TextField(
-            controller: ctrl,
-            autofocus: true,
-            obscureText: obscure,
-            decoration: InputDecoration(
-              labelText: '本地主密码',
-              border: const OutlineInputBorder(),
-              suffixIcon: IconButton(
-                tooltip: obscure ? '显示密码' : '隐藏密码',
-                icon: Icon(obscure ? Icons.visibility_off : Icons.visibility),
-                onPressed: () => setDialogState(() => obscure = !obscure),
+        builder: (ctx, setDialogState) {
+          final l10n = ctx.l10n;
+          return AlertDialog(
+            title: Text(title ?? l10n.settingsVerifyMasterPwdTitle),
+            content: TextField(
+              controller: ctrl,
+              autofocus: true,
+              obscureText: obscure,
+              decoration: InputDecoration(
+                labelText: l10n.settingsMasterPwdLabel,
+                border: const OutlineInputBorder(),
+                suffixIcon: IconButton(
+                  tooltip: obscure
+                      ? l10n.commonShowPassword
+                      : l10n.commonHidePassword,
+                  icon: Icon(obscure ? Icons.visibility_off : Icons.visibility),
+                  onPressed: () => setDialogState(() => obscure = !obscure),
+                ),
               ),
+              onSubmitted: (_) => Navigator.pop(ctx, ctrl.text),
             ),
-            onSubmitted: (_) => Navigator.pop(ctx, ctrl.text),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, ctrl.text),
-              child: const Text('确认'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: Text(l10n.commonCancel),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, ctrl.text),
+                child: Text(l10n.commonConfirm),
+              ),
+            ],
+          );
+        },
       ),
     );
     ctrl.dispose();
@@ -173,7 +189,8 @@ class _SettingsPageState extends State<SettingsPage> {
     final prefs = widget.client.prefs;
     if (method == UnlockMethod.password) {
       await widget.client.updatePrefs(prefs.copyWith(unlockMethod: method));
-      _snack('已切换为本地主密码解锁');
+      if (!mounted) return;
+      _snack(context.l10n.settingsSwitchedToMaster);
       return;
     }
 
@@ -185,13 +202,14 @@ class _SettingsPageState extends State<SettingsPage> {
       await widget.client.updatePrefs(
         widget.client.prefs.copyWith(unlockMethod: UnlockMethod.pin),
       );
-      _snack('已切换为 PIN 码解锁（连续输错 5 次自动回退主密码）');
+      if (!mounted) return;
+      _snack(context.l10n.settingsSwitchedToPin);
       return;
     }
 
     if (method == UnlockMethod.biometric) {
       if (!_bioAvailable) {
-        _snack('当前设备不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码');
+        _snack(context.l10n.settingsBioUnsupportedDevice);
         return;
       }
       if (!_hasBio) {
@@ -201,7 +219,8 @@ class _SettingsPageState extends State<SettingsPage> {
       await widget.client.updatePrefs(
         widget.client.prefs.copyWith(unlockMethod: UnlockMethod.biometric),
       );
-      _snack('已切换为硬件绑定生物验证解锁');
+      if (!mounted) return;
+      _snack(context.l10n.settingsSwitchedToBio);
     }
   }
 
@@ -220,24 +239,29 @@ class _SettingsPageState extends State<SettingsPage> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           Future<void> submit() async {
             if (submitting) return;
             final pwd = pwdCtrl.text;
             final pin = pinCtrl.text.trim();
             final confirmPin = confirmPinCtrl.text.trim();
             if (pwd.isEmpty) {
-              setDialogState(() => inlineError = '请输入当前本地主密码');
+              setDialogState(
+                () => inlineError = l10n.settingsErrCurrentMasterEmpty,
+              );
               return;
             }
             if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
               setDialogState(
-                () => inlineError =
-                    'PIN 码需为 ${VaultManager.minPinLength}~${VaultManager.maxPinLength} 位纯数字',
+                () => inlineError = l10n.welcomeErrPinDigits(
+                  VaultManager.minPinLength,
+                  VaultManager.maxPinLength,
+                ),
               );
               return;
             }
             if (pin != confirmPin) {
-              setDialogState(() => inlineError = '两次输入的 PIN 码不一致');
+              setDialogState(() => inlineError = l10n.welcomeErrPinMismatch);
               return;
             }
             setDialogState(() {
@@ -257,23 +281,27 @@ class _SettingsPageState extends State<SettingsPage> {
               if (ctx.mounted) {
                 setDialogState(() {
                   submitting = false;
-                  inlineError =
-                      friendlyErrorMessage(e, fallback: '设置 PIN 码失败，请重试');
+                  inlineError = friendlyErrorMessage(
+                    e,
+                    fallback: ctx.l10n.settingsErrSetPinFallback,
+                  );
                 });
               }
             }
           }
 
           return AlertDialog(
-            title: Text(_hasPin ? '修改 PIN 码' : '启用 PIN 码快捷解锁'),
+            title: Text(
+              _hasPin ? l10n.settingsEditPinTitle : l10n.settingsEnablePinTitle,
+            ),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    '需先验证本地主密码。PIN 码要求 6~8 位数字，连续输错 5 次将自动失效并回退主密码。',
-                    style: TextStyle(fontSize: 12),
+                  Text(
+                    l10n.settingsPinDialogInfo,
+                    style: const TextStyle(fontSize: 12),
                   ),
                   const SizedBox(height: 12),
                   TextField(
@@ -281,10 +309,12 @@ class _SettingsPageState extends State<SettingsPage> {
                     obscureText: obscurePwd,
                     enabled: !submitting,
                     decoration: InputDecoration(
-                      labelText: '本地主密码',
+                      labelText: l10n.settingsMasterPwdLabel,
                       border: const OutlineInputBorder(),
                       suffixIcon: IconButton(
-                        tooltip: obscurePwd ? '显示密码' : '隐藏密码',
+                        tooltip: obscurePwd
+                            ? l10n.commonShowPassword
+                            : l10n.commonHidePassword,
                         icon: Icon(
                           obscurePwd ? Icons.visibility_off : Icons.visibility,
                         ),
@@ -301,9 +331,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     keyboardType: TextInputType.number,
                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                     maxLength: VaultManager.maxPinLength,
-                    decoration: const InputDecoration(
-                      labelText: '新 PIN 码（6~8 位数字）',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.settingsNewPinLabel,
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 8),
@@ -314,9 +344,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     keyboardType: TextInputType.number,
                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                     maxLength: VaultManager.maxPinLength,
-                    decoration: const InputDecoration(
-                      labelText: '确认 PIN 码',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.settingsConfirmPinLabel,
+                      border: const OutlineInputBorder(),
                     ),
                     onSubmitted: (_) => submit(),
                   ),
@@ -333,7 +363,7 @@ class _SettingsPageState extends State<SettingsPage> {
             actions: [
               TextButton(
                 onPressed: submitting ? null : () => Navigator.pop(ctx, false),
-                child: const Text('取消'),
+                child: Text(l10n.commonCancel),
               ),
               FilledButton(
                 onPressed: submitting ? null : submit,
@@ -343,7 +373,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         width: 16,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Text('保存'),
+                    : Text(l10n.commonSave),
               ),
             ],
           );
@@ -356,7 +386,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
     if (ok == true) {
       await _loadCapabilities();
-      _snack('PIN 码已设置');
+      if (mounted) _snack(context.l10n.settingsPinSavedSnack);
       return true;
     }
     return false;
@@ -366,20 +396,23 @@ class _SettingsPageState extends State<SettingsPage> {
     if (_busy) return;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('停用并删除 PIN 码'),
-        content: const Text('确定停用并永久删除已配置的 PIN 快捷解锁槽位吗？之后将改用主密码或生物验证解锁。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认删除'),
-          ),
-        ],
-      ),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Text(l10n.settingsDisablePinTitle),
+          content: Text(l10n.settingsDisablePinBody),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(l10n.commonCancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(l10n.commonDeleteConfirm),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
     setState(() => _busy = true);
@@ -388,17 +421,26 @@ class _SettingsPageState extends State<SettingsPage> {
       final latestPrefs = await VaultManager.instance.loadPrefs(_user);
       await widget.client.updatePrefs(latestPrefs);
       await _loadCapabilities();
-      _snack('已停用并删除 PIN 码解锁');
+      if (mounted) _snack(context.l10n.settingsPinDisabledSnack);
     } catch (e) {
       debugPrint('删除 PIN 码失败: $e');
-      _snack(friendlyErrorMessage(e, fallback: '删除 PIN 码失败，请重试'));
+      if (mounted) {
+        _snack(
+          friendlyErrorMessage(
+            e,
+            fallback: context.l10n.settingsDisablePinFailedFallback,
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<bool> _enableBiometric() async {
-    final pwd = await _promptMasterPassword(title: '验证主密码以启用生物验证');
+    final pwd = await _promptMasterPassword(
+      title: context.l10n.settingsVerifyMasterForBioTitle,
+    );
     if (!mounted || pwd == null || pwd.isEmpty) return false;
 
     setState(() => _busy = true);
@@ -412,7 +454,14 @@ class _SettingsPageState extends State<SettingsPage> {
       return true;
     } catch (e) {
       debugPrint('启用生物验证失败: $e');
-      _snack(friendlyErrorMessage(e, fallback: '启用生物验证失败，请重试'));
+      if (mounted) {
+        _snack(
+          friendlyErrorMessage(
+            e,
+            fallback: context.l10n.settingsEnableBioFailedFallback,
+          ),
+        );
+      }
       return false;
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -423,20 +472,23 @@ class _SettingsPageState extends State<SettingsPage> {
     if (_busy) return;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('停用并删除生物验证'),
-        content: const Text('确定停用生物验证并清除硬件密钥槽位吗？之后将改用本地主密码或 PIN 码解锁。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认删除'),
-          ),
-        ],
-      ),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Text(l10n.settingsDisableBioTitle),
+          content: Text(l10n.settingsDisableBioBody),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(l10n.commonCancel),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(l10n.commonDeleteConfirm),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
     setState(() => _busy = true);
@@ -445,10 +497,17 @@ class _SettingsPageState extends State<SettingsPage> {
       final latestPrefs = await VaultManager.instance.loadPrefs(_user);
       await widget.client.updatePrefs(latestPrefs);
       await _loadCapabilities();
-      _snack('已停用并删除硬件生物解锁');
+      if (mounted) _snack(context.l10n.settingsBioDisabledSnack);
     } catch (e) {
       debugPrint('删除生物验证失败: $e');
-      _snack(friendlyErrorMessage(e, fallback: '停用生物验证失败，请重试'));
+      if (mounted) {
+        _snack(
+          friendlyErrorMessage(
+            e,
+            fallback: context.l10n.settingsDisableBioFailedFallback,
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -469,24 +528,30 @@ class _SettingsPageState extends State<SettingsPage> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           Future<void> submit() async {
             if (submitting) return;
             final oldPwd = oldCtrl.text;
             final newPwd = newCtrl.text;
             final confirmPwd = confirmCtrl.text;
             if (oldPwd.isEmpty) {
-              setDialogState(() => inlineError = '请输入当前本地主密码');
+              setDialogState(
+                () => inlineError = l10n.settingsErrCurrentMasterEmpty,
+              );
               return;
             }
             if (newPwd.length < VaultManager.minMasterPasswordLength) {
               setDialogState(
-                () => inlineError =
-                    '新密码长度至少 ${VaultManager.minMasterPasswordLength} 位',
+                () => inlineError = l10n.settingsErrNewMasterMinLength(
+                  VaultManager.minMasterPasswordLength,
+                ),
               );
               return;
             }
             if (newPwd != confirmPwd) {
-              setDialogState(() => inlineError = '两次输入的新密码不一致');
+              setDialogState(
+                () => inlineError = l10n.settingsErrNewMasterMismatch,
+              );
               return;
             }
             setDialogState(() {
@@ -506,23 +571,25 @@ class _SettingsPageState extends State<SettingsPage> {
               if (ctx.mounted) {
                 setDialogState(() {
                   submitting = false;
-                  inlineError =
-                      friendlyErrorMessage(e, fallback: '修改主密码失败，请检查当前密码');
+                  inlineError = friendlyErrorMessage(
+                    e,
+                    fallback: ctx.l10n.settingsErrChangeMasterFallback,
+                  );
                 });
               }
             }
           }
 
           return AlertDialog(
-            title: const Text('修改本地主密码'),
+            title: Text(l10n.settingsChangeMasterTitle),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    '修改主密码仅重新加密本地主密钥信封，无需重写聊天记录与 Signal 会话。',
-                    style: TextStyle(fontSize: 12),
+                  Text(
+                    l10n.settingsChangeMasterInfo,
+                    style: const TextStyle(fontSize: 12),
                   ),
                   const SizedBox(height: 12),
                   TextField(
@@ -530,10 +597,12 @@ class _SettingsPageState extends State<SettingsPage> {
                     obscureText: obscure,
                     enabled: !submitting,
                     decoration: InputDecoration(
-                      labelText: '当前本地主密码',
+                      labelText: l10n.settingsCurrentMasterLabel,
                       border: const OutlineInputBorder(),
                       suffixIcon: IconButton(
-                        tooltip: obscure ? '显示密码' : '隐藏密码',
+                        tooltip: obscure
+                            ? l10n.commonShowPassword
+                            : l10n.commonHidePassword,
                         icon: Icon(
                           obscure ? Icons.visibility_off : Icons.visibility,
                         ),
@@ -547,9 +616,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     controller: newCtrl,
                     obscureText: obscure,
                     enabled: !submitting,
-                    decoration: const InputDecoration(
-                      labelText: '新本地主密码（至少 8 位）',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.settingsNewMasterLabel,
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 10),
@@ -557,9 +626,9 @@ class _SettingsPageState extends State<SettingsPage> {
                     controller: confirmCtrl,
                     obscureText: obscure,
                     enabled: !submitting,
-                    decoration: const InputDecoration(
-                      labelText: '确认新本地主密码',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.settingsConfirmNewMasterLabel,
+                      border: const OutlineInputBorder(),
                     ),
                     onSubmitted: (_) => submit(),
                   ),
@@ -576,7 +645,7 @@ class _SettingsPageState extends State<SettingsPage> {
             actions: [
               TextButton(
                 onPressed: submitting ? null : () => Navigator.pop(ctx, false),
-                child: const Text('取消'),
+                child: Text(l10n.commonCancel),
               ),
               FilledButton(
                 onPressed: submitting ? null : submit,
@@ -586,7 +655,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         width: 16,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Text('修改'),
+                    : Text(l10n.commonEdit),
               ),
             ],
           );
@@ -602,24 +671,25 @@ class _SettingsPageState extends State<SettingsPage> {
       final latestPrefs = await VaultManager.instance.loadPrefs(_user);
       await widget.client.updatePrefs(latestPrefs);
       if (mounted) {
-        _snack('本地主密码已修改，原 PIN/生物快捷解锁已自动重置');
+        _snack(context.l10n.settingsMasterChangedSnack);
       }
     }
   }
 
   Future<void> _pickAutoLockTimeout() async {
-    const options = <(int, String)>[
-      (0, '切后台立即锁定'),
-      (60, '1 分钟'),
-      (300, '5 分钟（默认）'),
-      (900, '15 分钟'),
-      (-1, '从不自动锁定（纯热启动免验）'),
+    final l10n = context.l10n;
+    final options = <(int, String)>[
+      (0, l10n.settingsAutoLockImmediate),
+      (60, l10n.welcomeTimeout1Min),
+      (300, l10n.settingsAutoLock5MinDefault),
+      (900, l10n.welcomeTimeout15Min),
+      (-1, l10n.settingsAutoLockNeverPureWarm),
     ];
     final current = widget.client.prefs.autoLockSeconds;
     final picked = await showDialog<int>(
       context: context,
       builder: (ctx) => SimpleDialog(
-        title: const Text('自动锁定超时时间'),
+        title: Text(ctx.l10n.settingsAutoLockDialogTitle),
         children: options
             .map(
               (o) => SimpleDialogOption(
@@ -648,13 +718,14 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   String _autoLockLabel(int secs) {
+    final l10n = context.l10n;
     return switch (secs) {
-      0 => '切后台立即锁定',
-      60 => '1 分钟',
-      300 => '5 分钟',
-      900 => '15 分钟',
-      -1 => '从不自动锁定',
-      _ => '$secs 秒',
+      0 => l10n.settingsAutoLockImmediate,
+      60 => l10n.welcomeTimeout1Min,
+      300 => l10n.welcomeTimeout5Min,
+      900 => l10n.welcomeTimeout15Min,
+      -1 => l10n.welcomeTimeoutNever,
+      _ => l10n.settingsAutoLockSeconds(secs),
     };
   }
 
@@ -678,41 +749,39 @@ class _SettingsPageState extends State<SettingsPage> {
     final cs = Theme.of(context).colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            Icon(Icons.delete_forever, color: cs.error),
-            const SizedBox(width: 8),
-            const Expanded(child: Text('清除本地聊天记录与密钥')),
-          ],
-        ),
-        content: const Text(
-          '此操作将永久物理删除本机上的：\n'
-          '• 全部聊天历史数据库（不保留先前群聊与私人聊天名称）\n'
-          '• 自动退出已加入的所有群聊并清空服务端未送达消息\n'
-          '• 本地保险库主密钥与快捷解锁槽\n'
-          '• 全部 Signal 身份钥与会话密钥\n\n'
-          '操作不可恢复，删除后对方需重新核对你的 60 位安全码。确定继续吗？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(Icons.delete_forever, color: cs.error),
+              const SizedBox(width: 8),
+              Expanded(child: Text(l10n.settingsWipeTitle)),
+            ],
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: cs.error,
-              foregroundColor: cs.onError,
+          content: Text(l10n.settingsWipeBody),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(l10n.commonCancel),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认彻底清除'),
-          ),
-        ],
-      ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: cs.error,
+                foregroundColor: cs.onError,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(l10n.settingsWipeConfirmButton),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
 
-    final pwd = await _promptMasterPassword(title: '请输入本地主密码以确认清除');
+    final pwd = await _promptMasterPassword(
+      title: context.l10n.settingsVerifyMasterForWipeTitle,
+    );
     if (pwd == null || pwd.isEmpty || !mounted) return;
 
     setState(() => _busy = true);
@@ -727,7 +796,12 @@ class _SettingsPageState extends State<SettingsPage> {
       debugPrint('清除数据主密码校验失败: $e');
       if (mounted) {
         setState(() => _busy = false);
-        _snack(friendlyErrorMessage(e, fallback: '主密码验证失败，已取消清除'));
+        _snack(
+          friendlyErrorMessage(
+            e,
+            fallback: context.l10n.settingsWipeVerifyFailedFallback,
+          ),
+        );
       }
       return;
     }
@@ -754,41 +828,88 @@ class _SettingsPageState extends State<SettingsPage> {
       final cs = Theme.of(context).colorScheme;
       final confirmed = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: Row(
-            children: [
-              Icon(Icons.notifications_off_outlined, color: cs.error),
-              const SizedBox(width: 8),
-              const Expanded(child: Text('确认关闭窗口时直接退出？')),
-            ],
-          ),
-          content: const Text(
-            '开启后，点击窗口关闭按钮将完全退出应用并断开与服务器的连接，'
-            '退出期间将无法收到任何新消息通知。\n\n'
-            '如需在后台继续接收通知，请选择「最小化到系统托盘」。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
+        builder: (ctx) {
+          final l10n = ctx.l10n;
+          return AlertDialog(
+            title: Row(
+              children: [
+                Icon(Icons.notifications_off_outlined, color: cs.error),
+                const SizedBox(width: 8),
+                Expanded(child: Text(l10n.settingsWinExitConfirmTitle)),
+              ],
             ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: cs.error,
-                foregroundColor: cs.onError,
+            content: Text(l10n.settingsWinExitConfirmBody),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(l10n.commonCancel),
               ),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('确认，我知道无法收到通知'),
-            ),
-          ],
-        ),
+              FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.error,
+                  foregroundColor: cs.onError,
+                ),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(l10n.settingsWinExitConfirmButton),
+              ),
+            ],
+          );
+        },
       );
       if (confirmed != true || !mounted) return;
     }
     await WindowCloseBehavior.setCloseToTray(closeToTray);
     if (!mounted) return;
     setState(() => _closeToTray = closeToTray);
-    _snack(closeToTray ? '关闭窗口时将最小化到系统托盘' : '关闭窗口时将直接退出应用');
+    _snack(
+      closeToTray
+          ? context.l10n.settingsWinCloseToTraySnack
+          : context.l10n.settingsWinCloseExitSnack,
+    );
+  }
+
+  Future<void> _showLanguageDialog() async {
+    final current = AppLocaleController.instance.language;
+    final picked = await showDialog<AppLanguage>(
+      context: context,
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        final cs = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: Text(l10n.settingsLanguageDialogTitle),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final lang in AppLanguage.values)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    lang == current
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    color: lang == current ? cs.primary : null,
+                  ),
+                  title: Text(lang.nativeName),
+                  subtitle: Text(
+                    lang == AppLanguage.zh
+                        ? l10n.langSubtitleZh
+                        : l10n.langSubtitleEn,
+                  ),
+                  onTap: () => Navigator.pop(ctx, lang),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(l10n.commonCancel),
+            ),
+          ],
+        );
+      },
+    );
+    if (picked == null || picked == current) return;
+    await AppLocaleController.instance.setLanguage(picked);
   }
 
   Future<void> _openSection(SettingsSection section) async {
@@ -815,14 +936,18 @@ class _SettingsPageState extends State<SettingsPage> {
     await UpdateChecker.setAutoCheckEnabled(enabled);
     if (!mounted) return;
     setState(() => _autoCheckUpdate = enabled);
-    _snack(enabled ? '已开启每次启动自动检查更新' : '已关闭启动自动检查更新');
+    _snack(
+      enabled
+          ? context.l10n.settingsAutoUpdateEnabledSnack
+          : context.l10n.settingsAutoUpdateDisabledSnack,
+    );
   }
 
   Future<void> _manualCheckUpdate() async {
     if (_checkingUpdate) return;
     setState(() {
       _checkingUpdate = true;
-      _updateStatusSubtitle = '正在连接 GitHub 检查最新正式版…';
+      _updateStatusSubtitle = context.l10n.settingsUpdateCheckingSubtitle;
     });
     try {
       final result = await UpdateChecker.checkLatestRelease();
@@ -831,19 +956,25 @@ class _SettingsPageState extends State<SettingsPage> {
         final latest = result.latestRelease!;
         setState(() {
           _checkingUpdate = false;
-          _updateStatusSubtitle = '发现新版本 v${latest.normalizedVersion}，点击查看详情';
+          _updateStatusSubtitle =
+              context.l10n.settingsUpdateFoundSubtitle(latest.normalizedVersion);
         });
         await UpdateChecker.showUpdateDialog(context, latest);
       } else {
+        final latestText =
+            context.l10n.settingsUpdateLatestSubtitle(kAppVersion);
         setState(() {
           _checkingUpdate = false;
-          _updateStatusSubtitle = '当前已是最新版本（v$kAppVersion）';
+          _updateStatusSubtitle = latestText;
         });
-        _snack('当前已是最新版本（v$kAppVersion）');
+        _snack(latestText);
       }
     } catch (e) {
       if (!mounted) return;
-      final msg = friendlyErrorMessage(e, fallback: '检查更新失败，请稍后重试');
+      final msg = friendlyErrorMessage(
+        e,
+        fallback: context.l10n.updateErrGeneric,
+      );
       setState(() {
         _checkingUpdate = false;
         _updateStatusSubtitle = msg;
@@ -853,12 +984,13 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   String _sectionTitle(SettingsSection? section) {
+    final l10n = context.l10n;
     return switch (section) {
-      null => '设置',
-      SettingsSection.account => '用户名与服务器',
-      SettingsSection.security => '安全',
-      SettingsSection.notifications => '通知',
-      SettingsSection.about => '关于',
+      null => l10n.settingsTitle,
+      SettingsSection.account => l10n.settingsAccountSection,
+      SettingsSection.security => l10n.settingsSecuritySection,
+      SettingsSection.notifications => l10n.settingsNotificationsSection,
+      SettingsSection.about => l10n.settingsAboutSection,
     };
   }
 
@@ -878,7 +1010,10 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: widget.client,
+      listenable: Listenable.merge([
+        widget.client,
+        AppLocaleController.instance,
+      ]),
       builder: (context, _) {
         final List<Widget> children = switch (widget.section) {
           null => _buildCategoryList(),
@@ -898,17 +1033,18 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _buildCategoryList() {
+    final l10n = context.l10n;
     final client = widget.client;
     final prefs = client.prefs;
     final unlockLabel = switch (prefs.unlockMethod) {
-      UnlockMethod.password => '本地主密码',
-      UnlockMethod.pin => 'PIN 码',
-      UnlockMethod.biometric => '生物验证',
+      UnlockMethod.password => l10n.settingsUnlockMethodMasterShort,
+      UnlockMethod.pin => l10n.settingsUnlockMethodPinShort,
+      UnlockMethod.biometric => l10n.settingsUnlockMethodBioShort,
     };
     return [
       ListTile(
         leading: const Icon(Icons.account_circle_outlined),
-        title: const Text('用户名与服务器'),
+        title: Text(l10n.settingsAccountSection),
         subtitle: Text(
           '${client.username} · ${client.base}',
           maxLines: 1,
@@ -919,27 +1055,38 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
       ListTile(
         leading: const Icon(Icons.shield_outlined),
-        title: const Text('安全'),
-        subtitle: Text('解锁方式：$unlockLabel · 应用锁 · 本地数据'),
+        title: Text(l10n.settingsSecuritySection),
+        subtitle: Text(l10n.settingsSecuritySummary(unlockLabel)),
         trailing: const Icon(Icons.chevron_right),
         onTap: () => _openSection(SettingsSection.security),
       ),
       ListTile(
         leading: const Icon(Icons.notifications_outlined),
-        title: const Text('通知'),
+        title: Text(l10n.settingsNotificationsSection),
         subtitle: Text(
           [
-            prefs.notificationsEnabled ? '新消息通知已开启' : '新消息通知已关闭',
+            prefs.notificationsEnabled
+                ? l10n.settingsNotifEnabledShort
+                : l10n.settingsNotifDisabledShort,
             if (WindowCloseBehavior.isSupported)
-              _closeToTray ? '关闭窗口最小化到托盘' : '关闭窗口直接退出',
+              _closeToTray
+                  ? l10n.settingsWinTrayShort
+                  : l10n.settingsWinExitShort,
           ].join(' · '),
         ),
         trailing: const Icon(Icons.chevron_right),
         onTap: () => _openSection(SettingsSection.notifications),
       ),
       ListTile(
+        leading: const Icon(Icons.language),
+        title: Text(l10n.settingsLanguage),
+        subtitle: Text(AppLocaleController.instance.language.nativeName),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: _showLanguageDialog,
+      ),
+      ListTile(
         leading: const Icon(Icons.info_outline),
-        title: const Text('关于'),
+        title: Text(l10n.settingsAboutSection),
         subtitle: const Text('$kAppName v$kAppVersion'),
         trailing: const Icon(Icons.chevron_right),
         onTap: () => _openSection(SettingsSection.about),
@@ -949,25 +1096,26 @@ class _SettingsPageState extends State<SettingsPage> {
 
   List<Widget> _buildAccountSection() {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final client = widget.client;
     final connected = client.connected;
     return [
-      _groupHeader('账号信息'),
+      _groupHeader(l10n.settingsAccountInfoHeader),
       ListTile(
         leading: const Icon(Icons.person_outline),
-        title: const Text('用户名'),
+        title: Text(l10n.settingsUsernameLabel),
         trailing: Text(client.username),
       ),
       ListTile(
         leading: const Icon(Icons.dns_outlined),
-        title: const Text('当前服务器'),
+        title: Text(l10n.settingsCurrentServerLabel),
         subtitle: SelectableText(client.base),
         trailing: IconButton(
-          tooltip: '复制服务器地址',
+          tooltip: l10n.settingsCopyServerTooltip,
           icon: const Icon(Icons.copy, size: 20),
           onPressed: () async {
             await Clipboard.setData(ClipboardData(text: client.base));
-            _snack('已复制服务器地址');
+            if (mounted) _snack(context.l10n.settingsServerCopiedSnack);
           },
         ),
       ),
@@ -975,40 +1123,53 @@ class _SettingsPageState extends State<SettingsPage> {
         leading: Icon(
           connected ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
         ),
-        title: const Text('连接状态'),
+        title: Text(l10n.settingsConnectionStatusLabel),
         trailing: Text(
           connected
-              ? '在线'
+              ? l10n.commonOnline
               : client.reconnecting
-                  ? '重连中'
-                  : '离线',
+                  ? l10n.commonReconnecting
+                  : l10n.commonOffline,
           style: TextStyle(color: connected ? cs.primary : cs.tertiary),
         ),
         onTap: connected ? null : () => client.reconnectNow(),
       ),
       ListTile(
         leading: const Icon(Icons.admin_panel_settings_outlined),
-        title: const Text('服务器功能策略'),
+        title: Text(l10n.settingsServerPolicyLabel),
         subtitle: Text(
           !client.serverConfigLoaded
-              ? (connected ? '正在同步服务器功能开关…' : '连接服务器后自动同步')
-              : '成员列表：${client.canShowServerUsers ? "已开启" : "已关闭"} · '
-                  '在线状态：${client.canShowOnlineStatus ? "已开启" : "已关闭"} · '
-                  '强制防截屏：${client.isServerForcePreventScreenshot ? "已强制" : "未强制"} · '
-                  '强制防录屏：${client.isServerForcePreventScreenRecording ? "已强制" : "未强制"}（由服务器管理员设置）',
+              ? (connected
+                  ? l10n.settingsServerPolicySyncing
+                  : l10n.settingsServerPolicyOffline)
+              : l10n.settingsServerPolicySummary(
+                  client.canShowServerUsers
+                      ? l10n.settingsPolicyEnabled
+                      : l10n.settingsPolicyDisabled,
+                  client.canShowOnlineStatus
+                      ? l10n.settingsPolicyEnabled
+                      : l10n.settingsPolicyDisabled,
+                  client.isServerForcePreventScreenshot
+                      ? l10n.settingsPolicyForced
+                      : l10n.settingsPolicyNotForced,
+                  client.isServerForcePreventScreenRecording
+                      ? l10n.settingsPolicyForced
+                      : l10n.settingsPolicyNotForced,
+                ),
         ),
       ),
-      const ListTile(
-        leading: Icon(Icons.key_outlined),
-        title: Text('本地密钥隔离'),
-        subtitle: Text('本机保险库、Signal 身份钥与聊天记录按「服务器 + 用户名」独立存储，不同服务器的同名账号使用不同密钥'),
+      ListTile(
+        leading: const Icon(Icons.key_outlined),
+        title: Text(l10n.settingsKeyIsolationTitle),
+        subtitle: Text(l10n.settingsKeyIsolationSubtitle),
       ),
       const Divider(),
       ListTile(
         enabled: !_busy,
         leading: Icon(Icons.logout, color: cs.tertiary),
-        title: Text('登出', style: TextStyle(color: cs.tertiary)),
-        subtitle: const Text('仅退出登录并锁定内存密钥，保留本地加密记录'),
+        title: Text(l10n.settingsLogoutTitle,
+            style: TextStyle(color: cs.tertiary)),
+        subtitle: Text(l10n.settingsLogoutSubtitle),
         onTap: _logoutOnly,
       ),
     ];
@@ -1016,17 +1177,18 @@ class _SettingsPageState extends State<SettingsPage> {
 
   List<Widget> _buildSecuritySection() {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final prefs = widget.client.prefs;
     final warmSkip = prefs.skipUnlockOnWarmStart;
     return [
-      _groupHeader('应用锁'),
+      _groupHeader(l10n.settingsAppLockHeader),
       SwitchListTile(
         secondary: const Icon(Icons.lock_clock_outlined),
-        title: const Text('热启动免验证'),
+        title: Text(l10n.welcomeSkipWarmStartTitle),
         subtitle: Text(
           warmSkip
-              ? '从后台切回前台无需重新验证（冷启动仍需验证，因密钥绝不明文落盘）'
-              : '从后台切回前台与冷启动均需重新验证',
+              ? l10n.settingsSkipWarmStartOnSubtitle
+              : l10n.settingsSkipWarmStartOffSubtitle,
         ),
         value: warmSkip,
         onChanged: _busy
@@ -1038,23 +1200,27 @@ class _SettingsPageState extends State<SettingsPage> {
       ListTile(
         enabled: warmSkip && !_busy,
         leading: const Icon(Icons.timer_outlined),
-        title: const Text('自动锁定超时时间'),
+        title: Text(l10n.settingsAutoLockTimeoutTitle),
         subtitle: Text(
-          warmSkip ? '长时间停留在后台时的兜底自动锁定时间' : '热启动已强制锁定，无需超时设置',
+          warmSkip
+              ? l10n.settingsAutoLockTimeoutOnSubtitle
+              : l10n.settingsAutoLockTimeoutOffSubtitle,
         ),
         trailing: Text(
-          warmSkip ? _autoLockLabel(prefs.autoLockSeconds) : '立即锁定',
+          warmSkip
+              ? _autoLockLabel(prefs.autoLockSeconds)
+              : l10n.welcomeTimeoutImmediate,
         ),
         onTap: (warmSkip && !_busy) ? _pickAutoLockTimeout : null,
       ),
       ListTile(
         leading: const Icon(Icons.lock_outline),
-        title: const Text('立即锁定'),
-        subtitle: const Text('立刻清除内存密钥与敏感缓存并关闭本地数据库'),
+        title: Text(l10n.homeLockNowTooltip),
+        subtitle: Text(l10n.settingsLockNowSubtitle),
         onTap: _busy ? null : () => widget.client.lock(),
       ),
       if (ScreenSecurity.isSupported) ...[
-        _groupHeader('屏幕隐私保护'),
+        _groupHeader(l10n.settingsScreenPrivacyHeader),
         ListenableBuilder(
           listenable: Listenable.merge([
             ScreenSecurity.serverForcedScreenshotNotifier,
@@ -1062,15 +1228,13 @@ class _SettingsPageState extends State<SettingsPage> {
             widget.client,
           ]),
           builder: (ctx, _) {
+            final l = ctx.l10n;
             final forcedSs = _isServerForcedScreenshot;
             final forcedSr = _isServerForcedScreenRecording;
             final bannerText = switch ((forcedSs, forcedSr)) {
-              (true, true) =>
-                '当前服务器管理员已强制开启禁止截屏与禁止录屏，无法手动关闭；如需恢复自主设置，请登出并更换其他服务器。',
-              (true, false) =>
-                '当前服务器管理员已强制开启禁止截屏，无法手动关闭（禁止录屏仍可自主调节）；如需解除强制锁定，请登出并更换其他服务器。',
-              (false, true) =>
-                '当前服务器管理员已强制开启禁止录屏，无法手动关闭（禁止截屏仍可自主调节）；如需解除强制锁定，请登出并更换其他服务器。',
+              (true, true) => l.settingsForceBothBanner,
+              (true, false) => l.settingsForceScreenshotOnlyBanner,
+              (false, true) => l.settingsForceRecordingOnlyBanner,
               (false, false) => null,
             };
             return Column(
@@ -1108,13 +1272,13 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                 SwitchListTile(
                   secondary: const Icon(Icons.screenshot_outlined),
-                  title: const Text('禁止截屏'),
+                  title: Text(l.settingsPreventScreenshotTitle),
                   subtitle: Text(
                     forcedSs
-                        ? '已由当前服务器管理员强制锁定开启（更换服务器前不可关闭）'
+                        ? l.settingsPreventScreenshotForcedSub
                         : ScreenSecurity.isSystemCoupled
-                            ? '阻止系统截屏与任务切换器缩略图；系统层与防录屏联动，两项均关闭时才允许捕获'
-                            : '启用硬件级防截屏保护（截屏将显示为空白/黑屏）',
+                            ? l.settingsPreventScreenshotCoupledSub
+                            : l.settingsPreventScreenshotIosSub,
                   ),
                   value: forcedSs ? true : _preventScreenshot,
                   onChanged:
@@ -1122,13 +1286,13 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 SwitchListTile(
                   secondary: const Icon(Icons.videocam_off_outlined),
-                  title: const Text('禁止录屏'),
+                  title: Text(l.settingsPreventRecordingTitle),
                   subtitle: Text(
                     forcedSr
-                        ? '已由当前服务器管理员强制锁定开启（更换服务器前不可关闭）'
+                        ? l.settingsPreventRecordingForcedSub
                         : ScreenSecurity.isSystemCoupled
-                            ? '阻止系统录屏与屏幕捕获（在支持的系统上同时启用实时录屏遮罩）'
-                            : '检测到系统录屏或 AirPlay 投屏时自动全屏遮蔽聊天内容',
+                            ? l.settingsPreventRecordingCoupledSub
+                            : l.settingsPreventRecordingIosSub,
                   ),
                   value: forcedSr ? true : _preventScreenRecording,
                   onChanged: (_busy || forcedSr)
@@ -1140,10 +1304,10 @@ class _SettingsPageState extends State<SettingsPage> {
           },
         ),
       ],
-      _groupHeader('解锁方式'),
+      _groupHeader(l10n.settingsUnlockMethodHeader),
       ListTile(
         leading: const Icon(Icons.vpn_key_outlined),
-        title: const Text('本地主密码（默认，最高安全）'),
+        title: Text(l10n.settingsUnlockMasterDefaultTitle),
         trailing: Icon(
           prefs.unlockMethod == UnlockMethod.password
               ? Icons.radio_button_checked
@@ -1153,9 +1317,11 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
       ListTile(
         leading: const Icon(Icons.pin_outlined),
-        title: const Text('PIN 码快捷解锁'),
+        title: Text(l10n.welcomeUnlockPinTitle),
         subtitle: Text(
-          _hasPin ? '已启用（6~8 位数字，连错 5 次自动回退主密码）' : '未设置，点击启用',
+          _hasPin
+              ? l10n.settingsPinEnabledSubtitle
+              : l10n.settingsPinNotSetSubtitle,
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1163,12 +1329,12 @@ class _SettingsPageState extends State<SettingsPage> {
             if (_hasPin) ...[
               TextButton(
                 onPressed: _busy ? null : _configurePin,
-                child: const Text('修改'),
+                child: Text(l10n.commonEdit),
               ),
               TextButton(
                 style: TextButton.styleFrom(foregroundColor: cs.error),
                 onPressed: _busy ? null : _disablePin,
-                child: const Text('停用并删除'),
+                child: Text(l10n.settingsDisableAndDelete),
               ),
             ],
             Icon(
@@ -1183,13 +1349,13 @@ class _SettingsPageState extends State<SettingsPage> {
       ListTile(
         enabled: (_bioAvailable || _hasBio) && !_busy,
         leading: const Icon(Icons.fingerprint),
-        title: const Text('生物验证（硬件密钥绑定）'),
+        title: Text(l10n.settingsBioHardwareTitle),
         subtitle: Text(
           !_bioAvailable
-              ? '当前设备不支持硬件绑定生物密钥（仅支持 Android Keystore / iOS Keychain）'
+              ? l10n.settingsBioUnsupportedSubtitle
               : _hasBio
-                  ? '已启用（新增或删除指纹/面容时由系统自动失效）'
-                  : '可用，点击验证主密码后绑定系统硬件密钥',
+                  ? l10n.settingsBioEnabledSubtitle
+                  : l10n.settingsBioAvailableSubtitle,
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1198,7 +1364,7 @@ class _SettingsPageState extends State<SettingsPage> {
               TextButton(
                 style: TextButton.styleFrom(foregroundColor: cs.error),
                 onPressed: _busy ? null : _disableBiometric,
-                child: const Text('停用并删除'),
+                child: Text(l10n.settingsDisableAndDelete),
               ),
             Icon(
               prefs.unlockMethod == UnlockMethod.biometric
@@ -1213,32 +1379,33 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
       ListTile(
         leading: const Icon(Icons.password_outlined),
-        title: const Text('修改本地解锁主密码'),
-        subtitle: const Text('仅重包主密钥信封，无需重写聊天记录'),
+        title: Text(l10n.settingsChangeMasterTitleTile),
+        subtitle: Text(l10n.settingsChangeMasterSubtitle),
         onTap: _busy ? null : _changeMasterPassword,
       ),
-      _groupHeader('本地数据'),
+      _groupHeader(l10n.settingsLocalDataHeader),
       ListTile(
         enabled: !_busy,
         leading: Icon(Icons.delete_forever, color: cs.error),
         title: Text(
-          '清除本地聊天记录与密钥',
+          l10n.settingsWipeTitle,
           style: TextStyle(color: cs.error),
         ),
-        subtitle: const Text('危险操作：删除本地数据库与密钥、退出所有群聊且不保留会话列表'),
+        subtitle: Text(l10n.settingsWipeSubtitle),
         onTap: _wipeLocalData,
       ),
     ];
   }
 
   List<Widget> _buildNotificationSection() {
+    final l10n = context.l10n;
     final prefs = widget.client.prefs;
     return [
-      _groupHeader('消息通知'),
+      _groupHeader(l10n.welcomeNotifHeader),
       SwitchListTile(
         secondary: const Icon(Icons.notifications_outlined),
-        title: const Text('新消息本地通知'),
-        subtitle: const Text('在后台或非当前会话收到消息时弹出隐私系统通知（不显示发送者与内容）'),
+        title: Text(l10n.welcomeNotifTitle),
+        subtitle: Text(l10n.welcomeNotifSubtitle),
         value: prefs.notificationsEnabled,
         onChanged: _busy
             ? null
@@ -1247,11 +1414,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
       ),
       if (WindowCloseBehavior.isSupported) ...[
-        _groupHeader('关闭窗口时'),
+        _groupHeader(l10n.settingsWinCloseHeader),
         ListTile(
           leading: const Icon(Icons.minimize),
-          title: const Text('最小化到系统托盘'),
-          subtitle: const Text('后台保持连接，可继续收到新消息通知（推荐）'),
+          title: Text(l10n.settingsWinTrayTitle),
+          subtitle: Text(l10n.settingsWinTraySubtitle),
           trailing: Icon(
             _closeToTray
                 ? Icons.radio_button_checked
@@ -1261,8 +1428,8 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         ListTile(
           leading: const Icon(Icons.power_settings_new),
-          title: const Text('直接退出应用'),
-          subtitle: const Text('完全退出并断开连接，退出后无法收到通知'),
+          title: Text(l10n.settingsWinExitTitle),
+          subtitle: Text(l10n.settingsWinExitSubtitle),
           trailing: Icon(
             !_closeToTray
                 ? Icons.radio_button_checked
@@ -1275,36 +1442,39 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _buildAboutSection() {
+    final l10n = context.l10n;
     return [
-      _groupHeader('应用信息'),
-      const ListTile(
-        leading: Icon(Icons.apps_outlined),
-        title: Text('应用名称'),
-        trailing: Text(kAppName),
+      _groupHeader(l10n.settingsAppInfoHeader),
+      ListTile(
+        leading: const Icon(Icons.apps_outlined),
+        title: Text(l10n.settingsAppNameLabel),
+        trailing: const Text(kAppName),
       ),
-      const ListTile(
-        leading: Icon(Icons.tag),
-        title: Text('版本号'),
-        trailing: Text('v$kAppVersion'),
+      ListTile(
+        leading: const Icon(Icons.tag),
+        title: Text(l10n.settingsVersionLabel),
+        trailing: const Text('v$kAppVersion'),
       ),
-      const ListTile(
-        leading: Icon(Icons.copyright_outlined),
-        title: Text('版权所有'),
-        trailing: Text('Wu Zhuodi'),
+      ListTile(
+        leading: const Icon(Icons.copyright_outlined),
+        title: Text(l10n.settingsCopyrightLabel),
+        trailing: const Text('Wu Zhuodi'),
       ),
-      _groupHeader('版本更新'),
+      _groupHeader(l10n.settingsUpdatesHeader),
       SwitchListTile(
         secondary: const Icon(Icons.autorenew_outlined),
-        title: const Text('每次启动应用自动检查更新'),
-        subtitle: const Text('每次打开应用时自动检查 GitHub 最新正式版，有新版本时弹窗提醒'),
+        title: Text(l10n.welcomeAutoUpdateTitle),
+        subtitle: Text(l10n.settingsAutoUpdateSubtitle),
         value: _autoCheckUpdate,
         onChanged: _toggleAutoCheckUpdate,
       ),
       ListTile(
         enabled: !_checkingUpdate,
         leading: const Icon(Icons.system_update_outlined),
-        title: const Text('检查更新'),
-        subtitle: Text(_updateStatusSubtitle),
+        title: Text(l10n.settingsCheckUpdateTitle),
+        subtitle: Text(
+          _updateStatusSubtitle ?? l10n.settingsUpdateDefaultSubtitle,
+        ),
         trailing: _checkingUpdate
             ? const SizedBox(
                 width: 18,

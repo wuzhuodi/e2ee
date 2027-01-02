@@ -8,6 +8,8 @@ class SceneDelegate: FlutterSceneDelegate {
 
   private var privacyBlurView: UIVisualEffectView?
   private var recordingShieldWindow: UIWindow?
+  private weak var recordingShieldLabel: UILabel?
+  private var recordingOverlayMessage: String?
   private var secureTextField: UITextField?
   private weak var secureLayer: CALayer?
   private var localNetworkBrowser: NWBrowser?
@@ -102,6 +104,23 @@ class SceneDelegate: FlutterSceneDelegate {
     applyScreenSecurityState()
   }
 
+  /// 由 AppDelegate MethodChannel 调用，同步当前应用语言的录屏隐私遮罩提示文案。
+  func updateRecordingOverlayMessage(_ message: String) {
+    recordingOverlayMessage = message
+    recordingShieldLabel?.text = resolvedRecordingOverlayMessage()
+  }
+
+  private func resolvedRecordingOverlayMessage() -> String {
+    if let custom = recordingOverlayMessage, !custom.isEmpty {
+      return custom
+    }
+    let primaryLang = Locale.preferredLanguages.first?.lowercased() ?? "zh"
+    if primaryLang.hasPrefix("zh") {
+      return "检测到正在录屏或投屏，已自动隐藏聊天内容"
+    }
+    return "Screen recording or mirroring detected. Chat content is hidden."
+  }
+
   private func syncSecureLayerFrames(for window: UIWindow) {
     guard let field = secureTextField else { return }
     CATransaction.begin()
@@ -176,13 +195,14 @@ class SceneDelegate: FlutterSceneDelegate {
     let vc = UIViewController()
     vc.view.backgroundColor = UIColor.systemBackground
     let label = UILabel()
-    label.text = "检测到正在录屏或投屏，已自动隐藏聊天内容"
+    label.text = resolvedRecordingOverlayMessage()
     label.textColor = UIColor.label
     label.font = UIFont.preferredFont(forTextStyle: .body)
     label.numberOfLines = 0
     label.textAlignment = .center
     label.translatesAutoresizingMaskIntoConstraints = false
     vc.view.addSubview(label)
+    recordingShieldLabel = label
     NSLayoutConstraint.activate([
       label.centerXAnchor.constraint(equalTo: vc.view.centerXAnchor),
       label.centerYAnchor.constraint(equalTo: vc.view.centerYAnchor),
@@ -195,6 +215,7 @@ class SceneDelegate: FlutterSceneDelegate {
   }
 
   private func hideRecordingShield() {
+    recordingShieldLabel = nil
     recordingShieldWindow?.isHidden = true
     recordingShieldWindow = nil
   }

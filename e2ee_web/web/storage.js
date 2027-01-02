@@ -16,13 +16,28 @@ function chatStorage(id, operation, params) {
   return run;
 }
 
+function _isZhStorageLang() {
+  try {
+    const raw = localStorage.getItem('flutter.app_language');
+    if (raw) {
+      const cleaned = raw.replace(/^["']|["']$/g, '').trim().toLowerCase();
+      if (cleaned === 'zh' || cleaned.startsWith('zh-')) return true;
+      if (cleaned === 'en' || cleaned.startsWith('en-')) return false;
+    }
+  } catch (_) {}
+  const nav = (navigator.language || '').toLowerCase();
+  return nav.startsWith('zh');
+}
+
 // A transaction is acknowledged only after IndexedDB has committed it.
 async function _chatStorageImpl(id, operation, params) {
   const name = 'e2ee-chat-' + id;
   const request = req => new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
-    req.onblocked = () => reject(new Error('请关闭其他聊天标签页'));
+    req.onblocked = () => reject(new Error(
+      _isZhStorageLang() ? '请关闭其他聊天标签页' : 'Please close other chat tabs'
+    ));
   });
   if (operation === 'delete') {
     await request(indexedDB.deleteDatabase(name));

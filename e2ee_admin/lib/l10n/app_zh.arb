@@ -1,0 +1,908 @@
+{
+  "@@locale": "zh",
+
+  "commonCancel": "取消",
+  "commonClose": "关闭",
+  "commonDone": "完成",
+  "commonCopy": "复制",
+  "commonBrowse": "浏览…",
+  "commonAbout": "关于",
+  "commonLater": "稍后",
+  "commonShowContent": "显示内容",
+  "commonHideContent": "隐藏内容",
+  "commonShowPassword": "显示密码",
+  "commonHidePassword": "隐藏密码",
+  "commonEnabled": "已开启",
+  "commonDisabled": "已关闭",
+  "commonForcedOn": "已强制开启",
+  "commonNotForced": "未强制",
+  "commonOnline": "在线",
+  "commonOffline": "离线",
+
+  "langTitle": "选择语言",
+  "langSubtitle": "您可以随时在顶部栏切换语言",
+  "langContinue": "继续",
+  "langNameZh": "简体中文",
+  "langNameEn": "English",
+  "langSwitchTooltip": "切换语言",
+  "langShortZh": "中文",
+  "langShortEn": "EN",
+
+  "errOperationFailed": "操作失败，请检查网络连接或服务器配置",
+  "errTimeout": "连接或命令执行超时，请检查服务器 IP、SSH 端口及网络代理设置",
+  "errSshAuthFailed": "SSH 认证失败，请检查用户名、密码或私钥是否正确",
+  "errSshAuthAborted": "已取消连接（主机指纹未确认或认证中止）",
+  "errSshHostKeyFailed": "服务器 SSH 主机密钥校验未通过，连接已中止",
+  "errSshChannelOpenFailed": "无法打开远程 SSH 会话通道，请稍后重试",
+  "errSocketRefused": "连接被拒绝，请确认服务器 SSH 服务已启动且端口号正确",
+  "errSocketTimedOut": "连接服务器超时，请检查防火墙或本地代理（如 TUN 模式）是否拦截了 SSH 端口",
+  "errSocketHostLookup": "无法解析服务器域名或地址，请检查输入是否正确",
+  "errSocketGeneric": "网络连接异常，无法通过 SSH 连接到服务器",
+  "errFileSystem": "本地文件读写失败，请检查文件路径和访问权限",
+  "errInvalidFormat": "密钥或返回数据格式无效，请检查私钥内容或服务端目录",
+  "errReadSecretFailed": "从系统凭据管理器读取已保存的 SSH 凭据失败：{detail}",
+  "@errReadSecretFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "errWriteSecretFailed": "保存 SSH 凭据到系统凭据管理器失败：{detail}",
+  "@errWriteSecretFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "errDeleteSecretFailed": "从系统凭据管理器清除 SSH 凭据失败，请手动检查凭据管理器：{detail}",
+  "@errDeleteSecretFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "errLoadKnownHostsFailed": "无法读取系统安全存储中的 SSH 主机指纹列表：{detail}",
+  "@errLoadKnownHostsFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "errMigrateKnownHostsFailed": "迁移 SSH 主机指纹至系统安全存储失败：{detail}",
+  "@errMigrateKnownHostsFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "errKnownHostsNotObject": "known_hosts 根节点不是 JSON 对象",
+  "errKnownHostsCorrupted": "系统安全存储中的 SSH 主机指纹数据已损坏，已拒绝自动降级信任，请排查凭据管理器：{detail}",
+  "@errKnownHostsCorrupted": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "errSaveKnownHostsFailed": "无法将 SSH 主机指纹安全保存到系统凭据管理器，已拒绝明文回退，请检查系统凭据管理器服务状态：{detail}",
+  "@errSaveKnownHostsFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+
+  "sshInvalidAppDir": "服务端部署目录必须为规范绝对路径（不可含 . / ..、// 或末尾斜杠）",
+  "sshInvalidServiceName": "systemd 服务名格式不合法或包含不支持的字符",
+  "sshSelectPrivateKey": "请选择本地 SSH 私钥文件",
+  "sshPrivateKeyNotFound": "指定的 SSH 私钥文件不存在",
+  "sshEnterPassword": "请输入 SSH 登录密码",
+  "sshKnownHostEntryCorrupted": "本地已知主机指纹记录已损坏，为防止中间人攻击已拒绝连接，请核实后重置主机指纹",
+  "sshDisconnected": "SSH 连接已断开",
+  "sshInitialLogsFailed": "初始读取服务日志失败：{detail}",
+  "@sshInitialLogsFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "sshNotConnected": "当前未连接到服务器，请先建立 SSH 连接",
+  "sshNoProfileSelected": "尚未选择服务器配置",
+  "sshVenvNotFound": "未找到服务端 Python 虚拟环境，请确认部署路径是否正确",
+  "sshRemoteExecFailed": "远程执行失败：{detail}",
+  "@sshRemoteExecFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteNoOutput": "远程服务器未返回结果（退出码 {exitCode}）",
+  "@sshRemoteNoOutput": {
+    "placeholders": {
+      "exitCode": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteInvalidResponse": "远程管理脚本返回格式异常",
+  "sshServerRejectedRequest": "服务端拒绝了该管理请求",
+  "sshUnsupportedServiceAction": "不支持的服务控制动作",
+  "sshSudoPasswordRequired": "当前 SSH 账号无免密 sudo 权限，请使用 root 账号或配置免密 systemctl 权限",
+  "sshServiceOpFailed": "服务操作失败",
+  "sshServiceOpFailedDetail": "服务操作失败：{detail}",
+  "@sshServiceOpFailedDetail": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "sshReadLogsFailed": "无法读取日志：{detail}",
+  "@sshReadLogsFailed": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "sshNoLogsOutput": "（暂无服务日志输出）",
+  "sshBackupPermissionDenied": "当前非 root SSH 账号无权向服务端 data/.backups 目录写入备份，请使用 root 或赋予该账号 chat 组写权限",
+  "sshBackupInvalidPath": "生成远程数据库快照失败（路径校验未通过）",
+
+  "sshRemoteInvalidUsername": "用户名格式无效（需为 1~64 位且不能包含空白或控制字符）",
+  "sshRemoteMissingParams": "缺少管理请求参数",
+  "sshRemoteDecodeFailed": "管理请求参数解码失败",
+  "sshRemoteAppDirNotFound": "未在 {appDir} 找到服务端程序目录，请检查部署路径",
+  "@sshRemoteAppDirNotFound": {
+    "placeholders": {
+      "appDir": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemotePasswordTooShort": "密码长度至少需要 8 位",
+  "sshRemoteNewPasswordTooShort": "新密码长度至少需要 8 位",
+  "sshRemoteUserExists": "用户 {username} 已存在",
+  "@sshRemoteUserExists": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteUserNotFound": "用户 {username} 不存在",
+  "@sshRemoteUserNotFound": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteGroupNotFound": "该群组不存在或已被解散",
+  "sshRemoteUnknownAction": "未知管理操作: {action}",
+  "@sshRemoteUnknownAction": {
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteServerError": "服务端执行异常: {detail}",
+  "@sshRemoteServerError": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteUptimeDays": "{days} 天 {hours} 小时 {mins} 分钟",
+  "@sshRemoteUptimeDays": {
+    "placeholders": {
+      "days": {
+        "type": "String"
+      },
+      "hours": {
+        "type": "String"
+      },
+      "mins": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteUptimeHours": "{hours} 小时 {mins} 分钟",
+  "@sshRemoteUptimeHours": {
+    "placeholders": {
+      "hours": {
+        "type": "String"
+      },
+      "mins": {
+        "type": "String"
+      }
+    }
+  },
+  "sshRemoteUptimeMins": "{mins} 分钟",
+  "@sshRemoteUptimeMins": {
+    "placeholders": {
+      "mins": {
+        "type": "String"
+      }
+    }
+  },
+
+  "updateGitHubUnavailable": "GitHub 服务暂时不可用，请稍后再试",
+  "updateFetchFailed": "获取版本更新信息失败，请稍后重试",
+  "updateFormatError": "版本信息格式异常，请稍后重试",
+  "updateTimeout": "连接 GitHub 检查更新超时，请稍后重试",
+  "updateTlsFailed": "连接 GitHub 安全校验失败，请检查网络环境",
+  "updateNetworkFailed": "无法连接 GitHub 检查更新，请检查网络连接",
+  "updateParseFailed": "解析版本更新信息失败，请稍后重试",
+  "updateCheckFailed": "检查更新失败，请稍后重试",
+  "updateRateLimited": "检查更新过于频繁，请稍后再试",
+  "updateNewVersionTitle": "发现新版本 v{version}",
+  "@updateNewVersionTitle": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "updateVersionCompare": "当前版本：v{current}  ->  最新正式版：v{latest}",
+  "@updateVersionCompare": {
+    "placeholders": {
+      "current": {
+        "type": "String"
+      },
+      "latest": {
+        "type": "String"
+      }
+    }
+  },
+  "updateVersionCompareWithDate": "当前版本：v{current}  ->  最新正式版：v{latest}（{date}）",
+  "@updateVersionCompareWithDate": {
+    "placeholders": {
+      "current": {
+        "type": "String"
+      },
+      "latest": {
+        "type": "String"
+      },
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "updateDefaultReleaseNotes": "请前往 GitHub Release 页面查看详情并下载 qivern-admin-windows.zip。",
+  "updateLinkCopied": "已复制下载页面链接到剪贴板",
+  "updateCopyLink": "复制链接",
+  "updateGoDownload": "前往下载",
+  "updateUntrustedUrlBlocked": "已拦截不受信任的更新下载链接",
+  "updateBrowserFallbackCopied": "无法直接打开浏览器，已将下载链接复制到剪贴板",
+  "updateOnlyLatestHint": "仅检查 GitHub 最新正式版（Latest），排除草稿版本",
+  "updateAutoCheckEnabled": "已开启每次启动自动检查更新",
+  "updateAutoCheckDisabled": "已关闭启动自动检查更新",
+  "updateCheckingStatus": "正在连接 GitHub 检查最新正式版…",
+  "updateFoundSubtitle": "发现新版本 v{version}，点击查看详情",
+  "@updateFoundSubtitle": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "updateUpToDate": "当前已是最新版本（v{version}）",
+  "@updateUpToDate": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "updateSectionAppInfo": "应用信息",
+  "updateAppNameLabel": "应用名称",
+  "updateVersionLabel": "版本号",
+  "updateCopyrightLabel": "版权所有",
+  "updateSectionUpdates": "版本更新",
+  "updateAutoCheckTitle": "每次启动应用自动检查更新",
+  "updateAutoCheckSubtitle": "每次打开应用时自动检查 GitHub 最新正式版，有新版本时弹窗提醒",
+  "updateCheckAction": "检查更新",
+
+  "connectPrivateKeyFilterLabel": "SSH 私钥文件",
+  "connectHostKeyChangedTitle": "警告：服务器 SSH 指纹已变化",
+  "connectHostKeyConfirmTitle": "确认服务器 SSH 主机指纹",
+  "connectHostKeyChangedBody": "服务器 {host}:{port} 返回的主机密钥与上次记录不一致！除非你确认重装过服务器系统或更换过 SSH 密钥，否则可能存在中间人攻击风险。",
+  "@connectHostKeyChangedBody": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      },
+      "port": {
+        "type": "int"
+      }
+    }
+  },
+  "connectHostKeyFirstBody": "首次连接到 {host}:{port}，请核对该服务器的 SSH 主机密钥指纹：",
+  "@connectHostKeyFirstBody": {
+    "placeholders": {
+      "host": {
+        "type": "String"
+      },
+      "port": {
+        "type": "int"
+      }
+    }
+  },
+  "connectHostKeyType": "密钥类型：{keyType}",
+  "@connectHostKeyType": {
+    "placeholders": {
+      "keyType": {
+        "type": "String"
+      }
+    }
+  },
+  "connectHostKeyVerifyMd5Hint": "核对提示：可在服务器执行 ssh-keygen -E md5 -lf /etc/ssh/ssh_host_*.pub 核对该 MD5 指纹。",
+  "connectHostKeyVerifySha256Hint": "核对提示：可在服务器执行 ssh-keygen -lf /etc/ssh/ssh_host_*.pub 核对该 SHA256 指纹。",
+  "connectHostKeyPreviousLabel": "此前保存的算法与指纹：",
+  "connectHostKeyDisconnect": "断开并取消",
+  "connectHostKeyUpdateContinue": "确认更新指纹并继续",
+  "connectHostKeyTrustConnect": "信任并连接",
+  "connectErrHostEmpty": "请输入服务器 IP 或域名",
+  "connectErrPortRange": "SSH 端口需在 1 ~ 65535 之间",
+  "connectErrUsernameEmpty": "请输入 SSH 登录用户名（如 root）",
+  "connectErrAppDirInvalid": "服务端部署目录需为绝对路径（默认 /opt/chat）",
+  "connectErrServiceEmpty": "请输入 systemd 服务名称（默认 chat）",
+  "connectSidebarBrand": "Qivern 服务器管理",
+  "connectNewServer": "新建服务器连接",
+  "connectEmptyProfiles": "暂无已保存的服务器\n连接成功后将自动保存在此处",
+  "connectRemoveProfileTooltip": "移除保存的配置",
+  "connectAboutSubtitle": "v{version} · 检查更新",
+  "@connectAboutSubtitle": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSidebarFooter": "通过加密 SSH 通道直连管理，无需暴露公网后台端口",
+  "connectFormTitle": "SSH 远程连接配置",
+  "connectFormSubtitle": "连接部署了 Qivern 聊天服务端的 Linux 服务器（Debian / Ubuntu）",
+  "connectRemarkLabel": "备注名称（可选）",
+  "connectRemarkHint": "例如：主服务器",
+  "connectHostLabel": "服务器 IP 或域名",
+  "connectHostHint": "例如：203.0.113.10 或 chat.example.com",
+  "connectPortLabel": "SSH 端口",
+  "connectUsernameLabel": "SSH 用户名",
+  "connectAuthPassword": "密码认证",
+  "connectAuthPrivateKey": "SSH 私钥文件",
+  "connectPrivateKeyPathLabel": "私钥文件路径（OpenSSH / PEM）",
+  "connectPasswordLabel": "SSH 登录密码",
+  "connectPassphraseLabel": "私钥口令 Passphrase（无口令可留空）",
+  "connectRememberSecret": "在 Windows 凭据管理器中安全记住密码",
+  "connectPathSettings": "路径设置",
+  "connectAppDirLabel": "服务端部署目录",
+  "connectServiceNameLabel": "systemd 服务名",
+  "connectConnectingBtn": "正在连接并加载数据…",
+  "connectConnectBtn": "连接服务器",
+
+  "usersErrUsernameEmpty": "请输入用户名",
+  "usersErrPasswordTooShort": "密码长度至少需要 8 位",
+  "usersCreateFailed": "创建账号失败",
+  "usersCreateTitle": "创建服务器新账号",
+  "usersUsernameLabel": "用户名",
+  "usersUsernameHint": "例如：alice",
+  "usersPasswordLabel": "登录密码（至少 8 位）",
+  "usersGenPasswordTooltip": "随机生成 14 位强密码",
+  "usersCreateConfirm": "创建账号",
+  "usersCreateSuccessTitle": "账号创建成功",
+  "usersCredentialsText": "用户名：{username}\n密码：{password}",
+  "@usersCredentialsText": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      },
+      "password": {
+        "type": "String"
+      }
+    }
+  },
+  "usersCredentialsCopied": "已复制新账号凭据到剪贴板",
+  "usersCopyCredentials": "复制账号密码",
+  "usersErrNewPasswordTooShort": "新密码长度至少需要 8 位",
+  "usersResetPasswordFailed": "重置密码失败",
+  "usersResetPasswordTitle": "重置密码：{username}",
+  "@usersResetPasswordTitle": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersNewPasswordLabel": "新登录密码（至少 8 位）",
+  "usersRevokeOnReset": "同时吊销该账号现有登录令牌并强制踢下线",
+  "usersResetConfirm": "确认重置",
+  "usersResetSuccess": "已重置 {username} 的密码",
+  "@usersResetSuccess": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersCopyNewPassword": "复制新密码",
+  "usersKickTitle": "强制下线：{username}",
+  "@usersKickTitle": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersKickBody": "将立即向服务端投递断开连接指令，终止「{username}」当前的在线连接。",
+  "@usersKickBody": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersKickRevokeTokens": "同时吊销全部有效登录令牌（共 {count} 个，需重新输入密码登录）",
+  "@usersKickRevokeTokens": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "usersKickConfirm": "确认踢下线",
+  "usersKickSuccess": "已向 {username} 发送强制下线指令",
+  "@usersKickSuccess": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersKickFailed": "强制下线失败",
+  "usersDeleteTitle": "删除账号：{username}",
+  "@usersDeleteTitle": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersDeleteBody": "确认彻底删除用户「{username}」吗？\n\n此操作不可撤销，服务端将自动：\n• 吊销该账号全部会话并断开在线连接\n• 清理该账号的公钥包、未投递离线密文与上传的加密附件\n• 将其从所有已加入的群聊中移除",
+  "@usersDeleteBody": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersDeleteConfirm": "确认彻底删除",
+  "usersDeleteSuccess": "账号 {username} 已删除",
+  "@usersDeleteSuccess": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersDeleteFailed": "删除账号失败",
+  "usersScreenSecFailed": "更新用户屏幕保护策略失败",
+  "usersScreenSecTitle": "单用户屏幕保护：{username}",
+  "@usersScreenSecTitle": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersScreenSecDesc": "仅对该账号生效，与服务器全局强制开关按逻辑或叠加（任一开启即生效）；保存后约 2 秒内自动推送至该用户在线客户端。",
+  "usersForceScreenshotTitle": "单独强制禁止截屏",
+  "usersForceScreenshotGlobalHint": "当前服务器已全局强制禁止截屏（此项关闭后仍受全局策略约束）",
+  "usersForceScreenshotUserHint": "开启后该用户无法在客户端设置中自行关闭禁止截屏",
+  "usersForceRecordingTitle": "单独强制禁止录屏",
+  "usersForceRecordingGlobalHint": "当前服务器已全局强制禁止录屏（此项关闭后仍受全局策略约束）",
+  "usersForceRecordingUserHint": "开启后该用户无法在客户端设置中自行关闭禁止录屏",
+  "usersSaveAndPush": "保存并推送",
+  "usersScreenSecUpdated": "已更新 {username} 的单独屏幕保护策略，在线客户端将在约 2 秒内同步生效",
+  "@usersScreenSecUpdated": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "usersLegacyServerNotice": "提示：检测到远程服务器上的 {appDir} 仍为旧版服务端代码，账号增删改密仍可正常写入数据库，但实时在线状态与免重启开关推送需将最新 server/ 目录更新至服务器后生效。",
+  "@usersLegacyServerNotice": {
+    "placeholders": {
+      "appDir": {
+        "type": "String"
+      }
+    }
+  },
+  "usersStatTotal": "总注册账号",
+  "usersStatOnline": "当前实时在线",
+  "usersStatOnlineLiveSub": "WebSocket 活跃连接",
+  "usersStatOnlineLegacySub": "需升级服务端以精确统计",
+  "usersStatSessions": "有效登录会话",
+  "usersStatSessionsSub": "30 天有效期内令牌",
+  "usersStatKeys": "已上传公钥账号",
+  "usersStatKeysSub": "首次登录客户端后自动上传",
+  "usersSearchHint": "搜索用户名…",
+  "usersCreateBtn": "创建新账号",
+  "usersEmptyList": "服务器暂无账号，请点击右上角创建",
+  "usersNoSearchMatch": "无匹配的用户名",
+  "usersMetaCreated": "ID: {id} · 创建于 {createdAt}",
+  "@usersMetaCreated": {
+    "placeholders": {
+      "id": {
+        "type": "int"
+      },
+      "createdAt": {
+        "type": "String"
+      }
+    }
+  },
+  "usersMetaCreatedOnline": "ID: {id} · 创建于 {createdAt} · 上线于 {onlineSince}",
+  "@usersMetaCreatedOnline": {
+    "placeholders": {
+      "id": {
+        "type": "int"
+      },
+      "createdAt": {
+        "type": "String"
+      },
+      "onlineSince": {
+        "type": "String"
+      }
+    }
+  },
+  "usersKeysReady": "公钥已就绪",
+  "usersKeysNotInit": "未初始化公钥",
+  "usersSessionPendingChip": "会话 {sessions} · 待收离线 {pending}",
+  "@usersSessionPendingChip": {
+    "placeholders": {
+      "sessions": {
+        "type": "int"
+      },
+      "pending": {
+        "type": "int"
+      }
+    }
+  },
+  "usersChipForceScreenshot": "强制禁截屏",
+  "usersChipForceRecording": "强制禁录屏",
+  "usersActionScreenSec": "屏幕保护",
+  "usersActionResetPwd": "重置密码",
+  "usersActionKick": "踢下线",
+  "usersActionDeleteTooltip": "删除该账号",
+
+  "policyUpdated": "服务器功能开关已更新，在线客户端将在约 2 秒内自动同步生效",
+  "policyUpdateFailed": "更新功能开关失败",
+  "policyTitle": "客户端人员与在线状态策略",
+  "policySubtitle": "两项功能完全独立设置，修改后运行中的服务端会在约 2 秒内通过 WebSocket 自动同步给所有在线客户端，无需重启服务。",
+  "policyShowUsersTitle": "显示服务器内人员列表 (show_users)",
+  "policyShowUsersDesc": "开启：客户端主页显示「服务器成员」入口，新建单聊、创建群聊及群内邀请时可直接点选成员。\n关闭：服务端禁用 /api/users 接口（返回 403），用户只能通过手动输入对方准确用户名发起会话。",
+  "policyShowOnlineTitle": "显示在线状态 (show_online)",
+  "policyShowOnlineDesc": "开启：客户端在单聊头像、聊天页顶部、群成员列表中实时展示在线/离线状态（即使关闭上方成员列表，已知联系人与同群成员仍可正常看到在线状态）。\n关闭：服务端停止推送一切 presence 上下线帧，所有客户端界面隐藏在线圆点与在线人数统计。",
+  "policyForceScreenshotTitle": "强制禁止截屏 (force_prevent_screenshot)",
+  "policyForceScreenshotDesc": "开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止截屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许截屏。",
+  "policyForceRecordingTitle": "强制禁止录屏 (force_prevent_screen_recording)",
+  "policyForceRecordingDesc": "开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止录屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许录屏。",
+  "policyMatrixBothOn": "当前策略：客户端可查看服务器完整成员目录并直接发起聊天，同时在成员列表、单聊与群聊中实时展示在线/离线状态。",
+  "policyMatrixUsersOnly": "当前策略：客户端可查看服务器成员目录并快捷选人发起单聊/群聊，但隐藏一切在线圆点、在线人数与上下线状态。",
+  "policyMatrixOnlineOnly": "当前策略：客户端隐藏「服务器成员」入口且禁止拉取全服用户名单（防枚举），但对用户已知的单聊联系人与同群成员仍实时显示在线状态。",
+  "policyMatrixBothOff": "当前策略：最高隐私模式——既不公开服务器成员列表，也不向任何客户端展示在线/离线状态。",
+
+  "groupsDissolveTitle": "解散群聊：{name}",
+  "@groupsDissolveTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsDissolveBody": "确认强制解散群聊「{name}」（共 {count} 位成员）吗？\n解散后将清空该群尚未投递的离线密文，并通知在线成员移除该群聊。",
+  "@groupsDissolveBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsDissolveConfirm": "确认解散",
+  "groupsDissolveSuccess": "已解散群聊「{name}」",
+  "@groupsDissolveSuccess": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsDissolveFailed": "解散群聊失败",
+  "groupsCleanupTitle": "高级暂存队列清理",
+  "groupsCleanupDesc": "除了清理超过 7 天的过期记录外，你还可以强制清空尚未送达的暂存数据：",
+  "groupsCleanupAllPending": "清空全部未送达的离线消息密文",
+  "groupsCleanupAllAttachments": "清空全部暂存的加密视频与文件附件",
+  "groupsCleanupExecute": "执行清理",
+  "groupsCleanupSummary": "清理完成：过期会话 {sessions} 条，离线密文 {pending} 条，加密附件 {attachments} 个，残留附件文件 {orphans} 个",
+  "@groupsCleanupSummary": {
+    "placeholders": {
+      "sessions": {
+        "type": "String"
+      },
+      "pending": {
+        "type": "String"
+      },
+      "attachments": {
+        "type": "String"
+      },
+      "orphans": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsCleanupFailed": "清理失败",
+  "groupsStatDbSize": "SQLite 数据库体积",
+  "groupsStatPending": "待投递离线密文",
+  "groupsStatPendingValue": "{count} 条",
+  "@groupsStatPendingValue": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsStatPendingSub": "占用 {size}（送达 ACK 后自动删除）",
+  "@groupsStatPendingSub": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsStatAttachments": "加密附件暂存",
+  "groupsStatAttachmentsValue": "{count} 个文件",
+  "@groupsStatAttachmentsValue": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsStatAttachmentsSub": "磁盘占用 {size}（最长保留 7 天）",
+  "@groupsStatAttachmentsSub": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "groupsStatSessions": "登录令牌表记录",
+  "groupsStatSessionsValue": "{count} 条",
+  "@groupsStatSessionsValue": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsStatSessionsSub": "其中已过期 {expired} 条",
+  "@groupsStatSessionsSub": {
+    "placeholders": {
+      "expired": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsBtnQuickCleanup": "一键清理过期缓存与孤立文件",
+  "groupsBtnDeepCleanup": "高级暂存队列清理…",
+  "groupsListHeader": "服务器群聊列表（共 {count} 个）",
+  "@groupsListHeader": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsEmpty": "当前服务器暂无任何群组",
+  "groupsMemberCount": "({count} 人)",
+  "@groupsMemberCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsMetaLine": "群 ID: {id} · 创建者: {creator} · 创建于 {createdAt} · 待投递群密文: {pending} 条",
+  "@groupsMetaLine": {
+    "placeholders": {
+      "id": {
+        "type": "String"
+      },
+      "creator": {
+        "type": "String"
+      },
+      "createdAt": {
+        "type": "String"
+      },
+      "pending": {
+        "type": "int"
+      }
+    }
+  },
+  "groupsDissolveBtn": "解散群聊",
+
+  "dashServiceActionRestart": "重启",
+  "dashServiceActionStart": "启动",
+  "dashServiceActionStop": "停止",
+  "dashConfirmServiceTitle": "确认{action}服务 ({target})？",
+  "@dashConfirmServiceTitle": {
+    "placeholders": {
+      "action": {
+        "type": "String"
+      },
+      "target": {
+        "type": "String"
+      }
+    }
+  },
+  "dashConfirmStopBody": "停止服务后所有聊天客户端将断开连接且无法收发消息，直到再次启动服务。",
+  "dashConfirmRestartBody": "重启服务将短暂断开当前在线的 WebSocket 连接（客户端会在数秒内自动重连）。",
+  "dashConfirmServiceBtn": "确认{action}",
+  "@dashConfirmServiceBtn": {
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
+  },
+  "dashServiceSuccess": "已成功{action}服务：{target}",
+  "@dashServiceSuccess": {
+    "placeholders": {
+      "action": {
+        "type": "String"
+      },
+      "target": {
+        "type": "String"
+      }
+    }
+  },
+  "dashServiceFailed": "{action}服务失败",
+  "@dashServiceFailed": {
+    "placeholders": {
+      "action": {
+        "type": "String"
+      }
+    }
+  },
+  "dashStatHostOs": "主机与系统",
+  "dashStatUptimeLoad": "系统运行时长与负载",
+  "dashStatLoadAvg": "Load Average: {load}",
+  "@dashStatLoadAvg": {
+    "placeholders": {
+      "load": {
+        "type": "String"
+      }
+    }
+  },
+  "dashStatMemory": "内存占用 ({percent}%)",
+  "@dashStatMemory": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "dashStatMemorySub": "总内存 {total}",
+  "@dashStatMemorySub": {
+    "placeholders": {
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "dashStatDisk": "磁盘占用 ({percent}%)",
+  "@dashStatDisk": {
+    "placeholders": {
+      "percent": {
+        "type": "String"
+      }
+    }
+  },
+  "dashStatDiskSub": "总空间 {total}",
+  "@dashStatDiskSub": {
+    "placeholders": {
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "dashSystemdTitle": "systemd 服务状态与控制",
+  "dashChatServiceLine": "聊天后端服务 ({unit})：{status}",
+  "@dashChatServiceLine": {
+    "placeholders": {
+      "unit": {
+        "type": "String"
+      },
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "dashServiceSince": "启动时间：{since}",
+  "@dashServiceSince": {
+    "placeholders": {
+      "since": {
+        "type": "String"
+      }
+    }
+  },
+  "dashNginxServiceLine": "反向代理服务 (nginx.service)：{status}",
+  "@dashNginxServiceLine": {
+    "placeholders": {
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "dashRestartNginx": "重启 Nginx",
+  "dashChatRunning": "聊天服务运行中",
+  "dashChatStopped": "聊天服务未运行",
+  "dashAutoRefresh": "自动刷新",
+  "dashRefreshAllTooltip": "立即刷新全部数据",
+  "dashRefreshFailed": "刷新失败",
+  "dashDisconnect": "断开连接",
+  "dashNavUsers": "账号管理",
+  "dashNavFeatures": "功能开关设置",
+  "dashNavGroupsStorage": "群聊与存储",
+  "dashNavOpsLogs": "服务运维与日志",
+
+  "backupFileFilterLabel": "SQLite 数据库备份",
+  "backupDownloadSuccess": "数据库备份下载成功（{size}）：{path}",
+  "@backupDownloadSuccess": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      },
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "backupDownloadFailed": "备份下载数据库失败",
+  "backupCardTitle": "数据库在线备份下载",
+  "backupCardDesc": "通过 SQLite Online Backup API 在不中断聊天服务的情况下生成一致性快照，并经 SFTP 加密下载到本机（服务端不存储明文聊天记录，仅包含账号、公钥包、群关系与未投递密文）。",
+  "backupDownloadBtn": "一键备份并下载 chat.db",
+
+  "logsHeader": "服务运行日志 (journalctl -u {service})",
+  "@logsHeader": {
+    "placeholders": {
+      "service": {
+        "type": "String"
+      }
+    }
+  },
+  "logsLinesLabel": "{count} 行",
+  "@logsLinesLabel": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "logsRefreshBtn": "刷新日志",
+  "logsCopied": "已复制全部日志到剪贴板"
+}

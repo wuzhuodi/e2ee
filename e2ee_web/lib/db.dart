@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:libsignal/libsignal.dart';
 
 import 'db_crypto.dart';
+import 'l10n/app_locale.dart';
 export 'db_crypto.dart' show StoredMessage;
 
 @JS('chatStorage')
@@ -23,7 +24,8 @@ class ChatDatabase {
   final String id;
   Aes256GcmSiv? _cipher;
   final Uint8List _indexKey;
-  Aes256GcmSiv get _active => _cipher ?? (throw StateError('数据库已锁定'));
+  Aes256GcmSiv get _active =>
+      _cipher ?? (throw StateError(appL10n.errDbLocked));
   int get plaintextMigrationFailureCount => 0;
 
   static Future<ChatDatabase> open(

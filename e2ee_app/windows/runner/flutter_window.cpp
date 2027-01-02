@@ -12,6 +12,17 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT kWmTrayIcon = WM_APP + 1;
 constexpr UINT kIdmTrayShow = 1001;
 constexpr UINT kIdmTrayExit = 1002;
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return std::wstring();
+  int len = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (len <= 0) return std::wstring();
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), len);
+  return out;
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -69,10 +80,9 @@ bool FlutterWindow::ApplyScreenCaptureProtection(HWND hwnd, bool block) {
 void FlutterWindow::ShowTrayMenu(HWND hwnd) {
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
-  // Menu items: Show main window / Exit (Unicode escapes for MSVC CP936/EN).
-  AppendMenuW(menu, MF_STRING, kIdmTrayShow, L"\u663e\u793a\u4e3b\u7a97\u53e3");
+  AppendMenuW(menu, MF_STRING, kIdmTrayShow, tray_show_label_.c_str());
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, kIdmTrayExit, L"\u9000\u51fa\u7a0b\u5e8f");
+  AppendMenuW(menu, MF_STRING, kIdmTrayExit, tray_exit_label_.c_str());
   SetMenuDefaultItem(menu, kIdmTrayShow, FALSE);
 
   POINT pt;
@@ -128,6 +138,25 @@ bool FlutterWindow::OnCreate() {
           if (args) {
             if (const auto* value = std::get_if<bool>(args)) {
               close_to_tray_ = *value;
+            }
+          }
+          result->Success();
+        } else if (call.method_name() == "setTrayLabels") {
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto it_show = map->find(flutter::EncodableValue("show"));
+            if (it_show != map->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_show->second)) {
+                auto wide = Utf8ToWide(*s);
+                if (!wide.empty()) tray_show_label_ = std::move(wide);
+              }
+            }
+            auto it_exit = map->find(flutter::EncodableValue("exit"));
+            if (it_exit != map->end()) {
+              if (const auto* s = std::get_if<std::string>(&it_exit->second)) {
+                auto wide = Utf8ToWide(*s);
+                if (!wide.empty()) tray_exit_label_ = std::move(wide);
+              }
             }
           }
           result->Success();

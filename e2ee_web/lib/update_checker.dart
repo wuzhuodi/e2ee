@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'app_info.dart';
+import 'l10n/app_locale.dart';
 
 /// 检查更新专用友好异常（消息均为可直接展示给用户的中文文案）。
 class UpdateCheckException implements Exception {
@@ -235,9 +236,7 @@ class UpdateChecker {
       if (resp.statusCode == 403 || resp.statusCode == 429) {
         if (kIsWeb) {
           // L-2: 浏览器环境下 github.com/releases/latest 与 releases.atom 无 CORS 响应头，直接提示限流
-          throw const UpdateCheckException(
-            'GitHub 接口当前触发访问限流，请稍后再试或直接前往 Releases 页面查看',
-          );
+          throw UpdateCheckException(appL10n.updateErrRateLimit);
         }
         // 非 Web 测试环境可回退 Web Latest 接口
         return await _checkLatestViaWebFallback(
@@ -248,15 +247,15 @@ class UpdateChecker {
         );
       }
       if (resp.statusCode >= 500) {
-        throw const UpdateCheckException('GitHub 服务暂时不可用，请稍后再试');
+        throw UpdateCheckException(appL10n.updateErrServerUnavailable);
       }
       if (resp.statusCode != 200) {
-        throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
+        throw UpdateCheckException(appL10n.updateErrFetchFailed);
       }
 
       final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
       if (decoded is! Map<String, dynamic>) {
-        throw const UpdateCheckException('版本信息格式异常，请稍后重试');
+        throw UpdateCheckException(appL10n.updateErrBadFormat);
       }
 
       // 二次校验：绝不把草稿（draft）或预发布版本（prerelease）当作最新正式版
@@ -302,13 +301,13 @@ class UpdateChecker {
     } on UpdateCheckException {
       rethrow;
     } on TimeoutException {
-      throw const UpdateCheckException('连接 GitHub 检查更新超时，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrTimeout);
     } on http.ClientException {
-      throw const UpdateCheckException('无法连接 GitHub 检查更新，请检查网络连接');
+      throw UpdateCheckException(appL10n.updateErrNetwork);
     } on FormatException {
-      throw const UpdateCheckException('解析版本更新信息失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrParseFailed);
     } catch (_) {
-      throw const UpdateCheckException('检查更新失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrGeneric);
     } finally {
       if (ownsClient) {
         client.close();
@@ -336,10 +335,10 @@ class UpdateChecker {
       );
     }
     if (webResp.statusCode == 429) {
-      throw const UpdateCheckException('检查更新过于频繁，请稍后再试');
+      throw UpdateCheckException(appL10n.updateErrTooFrequent);
     }
     if (webResp.statusCode != 200) {
-      throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateErrFetchFailed);
     }
 
     String tagName = '';
@@ -513,7 +512,11 @@ class UpdateChecker {
     String currentVersion = kAppVersion,
   }) async {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final dateLabel = info.publishedDateLabel;
+    final dateSuffix = dateLabel != null
+        ? l10n.updateDialogDateSuffix(dateLabel)
+        : '';
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -521,7 +524,7 @@ class UpdateChecker {
           children: [
             Icon(Icons.system_update_alt, color: cs.primary),
             const SizedBox(width: 8),
-            Expanded(child: Text('发现新版本 v${info.normalizedVersion}')),
+            Expanded(child: Text(l10n.updateDialogTitle(info.normalizedVersion))),
           ],
         ),
         content: ConstrainedBox(
@@ -531,8 +534,11 @@ class UpdateChecker {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '当前版本：v$currentVersion  ->  最新正式版：v${info.normalizedVersion}'
-                '${dateLabel != null ? "（$dateLabel）" : ""}',
+                l10n.updateDialogVersionCompare(
+                  currentVersion,
+                  info.normalizedVersion,
+                  dateSuffix,
+                ),
                 style: Theme.of(ctx).textTheme.bodySmall
                     ?.copyWith(color: cs.onSurfaceVariant),
               ),
@@ -549,7 +555,7 @@ class UpdateChecker {
                     child: SelectableText(
                       info.body.isNotEmpty
                           ? info.body
-                          : '请前往 GitHub Release 页面查看详情并下载安装包。',
+                          : l10n.updateDialogEmptyNotes,
                       style: const TextStyle(fontSize: 13, height: 1.45),
                     ),
                   ),
@@ -561,7 +567,7 @@ class UpdateChecker {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('稍后'),
+            child: Text(l10n.commonLater),
           ),
           TextButton(
             onPressed: () async {
@@ -571,10 +577,10 @@ class UpdateChecker {
               if (context.mounted) {
                 ScaffoldMessenger.of(
                   context,
-                ).showSnackBar(const SnackBar(content: Text('已复制下载页面链接到剪贴板')));
+                ).showSnackBar(SnackBar(content: Text(l10n.updateLinkCopied)));
               }
             },
-            child: const Text('复制链接'),
+            child: Text(l10n.updateCopyLink),
           ),
           FilledButton.icon(
             onPressed: () async {
@@ -582,7 +588,7 @@ class UpdateChecker {
               await openReleaseUrl(context, info.htmlUrl);
             },
             icon: const Icon(Icons.open_in_new, size: 18),
-            label: const Text('前往下载'),
+            label: Text(l10n.updateGoDownload),
           ),
         ],
       ),
@@ -596,10 +602,11 @@ class UpdateChecker {
     String url, {
     String repo = kGitHubRepo,
   }) async {
+    final l10n = context.l10n;
     if (!_isTrustedGitHubReleaseUrl(url, repo)) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('已拦截不受信任的更新下载链接')));
+          .showSnackBar(SnackBar(content: Text(l10n.updateUntrustedUrlBlocked)));
       return;
     }
     final uri = Uri.tryParse(url.trim());
@@ -614,17 +621,18 @@ class UpdateChecker {
     await Clipboard.setData(ClipboardData(text: url));
     if (!context.mounted) return;
     ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('无法直接打开浏览器，已将下载链接复制到剪贴板')));
+        .showSnackBar(SnackBar(content: Text(l10n.updateBrowserFallbackCopied)));
   }
 
   /// 服务端返回 426 / 4426 要求强制升级时调用：一键检查最新正式版并弹出更新对话框，未命中时引导至 GitHub Releases。
   static Future<void> promptUpgradeCheck(BuildContext context) async {
+    final l10n = context.l10n;
     final messenger = ScaffoldMessenger.of(context);
     const releasesUrl = 'https://github.com/$kGitHubRepo/releases';
     messenger.showSnackBar(
-      const SnackBar(
-        content: Text('正在检查最新版本...'),
-        duration: Duration(seconds: 2),
+      SnackBar(
+        content: Text(l10n.updateCheckingSnack),
+        duration: const Duration(seconds: 2),
       ),
     );
     try {
@@ -637,9 +645,9 @@ class UpdateChecker {
       }
       messenger.showSnackBar(
         SnackBar(
-          content: const Text('暂未检测到更新的正式版，请前往发布页获取最新版'),
+          content: Text(l10n.updateNotFoundSnack),
           action: SnackBarAction(
-            label: '打开发布页',
+            label: l10n.updateOpenReleases,
             onPressed: () {
               if (context.mounted) {
                 unawaited(openReleaseUrl(context, releasesUrl));
@@ -653,9 +661,9 @@ class UpdateChecker {
       messenger.hideCurrentSnackBar();
       messenger.showSnackBar(
         SnackBar(
-          content: const Text('检查更新失败，请前往 GitHub 发布页手动下载最新版'),
+          content: Text(l10n.updateFailedVisitReleases),
           action: SnackBarAction(
-            label: '打开发布页',
+            label: l10n.updateOpenReleases,
             onPressed: () {
               if (context.mounted) {
                 unawaited(openReleaseUrl(context, releasesUrl));

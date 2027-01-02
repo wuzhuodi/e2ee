@@ -37,6 +37,22 @@ class WindowCloseBehavior {
     await _apply(await readCloseToTray());
   }
 
+  /// 同步 Windows 系统托盘右键菜单的多语言文案。
+  static Future<void> syncTrayLabels({
+    required String showLabel,
+    required String exitLabel,
+  }) async {
+    if (!isSupported) return;
+    try {
+      await _channel.invokeMethod<void>('setTrayLabels', {
+        'show': showLabel,
+        'exit': exitLabel,
+      });
+    } catch (e) {
+      debugPrint('同步托盘菜单文案失败: $e');
+    }
+  }
+
   static Future<void> _apply(bool closeToTray) async {
     if (!isSupported) return;
     try {

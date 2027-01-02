@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'l10n/app_locale.dart';
+
 /// 消息负载类型。
 enum MessageKind { text, image, video, file }
 
@@ -9,7 +11,7 @@ enum MessageKind { text, image, video, file }
 class MessagePayload {
   const MessagePayload._({
     required this.kind,
-    required this.text,
+    required String rawText,
     this.imageBytes,
     this.imageMime,
     this.imageName,
@@ -21,7 +23,7 @@ class MessagePayload {
     this.groupId,
     this.groupName,
     this.sender,
-  });
+  }) : _text = rawText;
 
   const MessagePayload.text(
     String text, {
@@ -30,7 +32,7 @@ class MessagePayload {
     String? sender,
   }) : this._(
           kind: MessageKind.text,
-          text: text,
+          rawText: text,
           groupId: groupId,
           groupName: groupName,
           sender: sender,
@@ -45,7 +47,7 @@ class MessagePayload {
     String? sender,
   }) : this._(
           kind: MessageKind.image,
-          text: '[图片]',
+          rawText: '',
           imageBytes: bytes,
           imageMime: mime,
           imageName: name,
@@ -67,7 +69,7 @@ class MessagePayload {
     String? sender,
   }) : this._(
           kind: MessageKind.video,
-          text: '[视频] $name',
+          rawText: '',
           imageMime: mime,
           imageName: name,
           attachmentId: attachmentId,
@@ -93,7 +95,7 @@ class MessagePayload {
     String? sender,
   }) : this._(
           kind: MessageKind.file,
-          text: '[文件] $name',
+          rawText: '',
           imageMime: mime,
           imageName: name,
           attachmentId: attachmentId,
@@ -112,7 +114,7 @@ class MessagePayload {
   static const int maxAttachmentBytes = 50 * 1024 * 1024;
 
   final MessageKind kind;
-  final String text;
+  final String _text;
   final Uint8List? imageBytes;
   final String? imageMime;
   final String? imageName;
@@ -124,6 +126,16 @@ class MessagePayload {
   final String? groupId;
   final String? groupName;
   final String? sender;
+
+  /// 根据当前应用语言动态渲染预览文本（兼容 v2.0.0 线缆协议，不改变底层 JSON 格式）。
+  String get text {
+    return switch (kind) {
+      MessageKind.text => _text,
+      MessageKind.image => appL10n.mediaPreviewImage,
+      MessageKind.video => appL10n.mediaPreviewVideo(imageName ?? ''),
+      MessageKind.file => appL10n.mediaPreviewFile(imageName ?? ''),
+    };
+  }
 
   bool get isImage => kind == MessageKind.image;
   bool get isVideo => kind == MessageKind.video;
@@ -249,7 +261,7 @@ class MessagePayload {
         final dataStr = decoded['data'];
         if (dataStr is! String || dataStr.isEmpty) {
           return MessagePayload.text(
-            '[图片消息无效]',
+            appL10n.mediaInvalidImage,
             groupId: groupId,
             groupName: groupName,
             sender: sender,
@@ -259,7 +271,7 @@ class MessagePayload {
         const maxImageBase64Len = ((maxImageBytes + 2) ~/ 3) * 4 + 4;
         if (dataStr.length > maxImageBase64Len) {
           return MessagePayload.text(
-            '[图片消息损坏或过大]',
+            appL10n.mediaCorruptOrLargeImage,
             groupId: groupId,
             groupName: groupName,
             sender: sender,
@@ -268,7 +280,7 @@ class MessagePayload {
         final bytes = base64Decode(dataStr);
         if (bytes.isEmpty || bytes.length > maxImageBytes) {
           return MessagePayload.text(
-            '[图片消息损坏或过大]',
+            appL10n.mediaCorruptOrLargeImage,
             groupId: groupId,
             groupName: groupName,
             sender: sender,
@@ -301,7 +313,7 @@ class MessagePayload {
             name is! String ||
             name.isEmpty) {
           return MessagePayload.text(
-            type == 'video' ? '[视频消息无效]' : '[文件消息无效]',
+            type == 'video' ? appL10n.mediaInvalidVideo : appL10n.mediaInvalidFile,
             groupId: groupId,
             groupName: groupName,
             sender: sender,

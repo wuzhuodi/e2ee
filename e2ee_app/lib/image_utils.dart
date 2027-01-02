@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 
+import 'l10n/app_locale.dart';
+
 /// 预处理后准备加密发送的图片数据。
 class PreparedImage {
   const PreparedImage({
@@ -27,8 +29,24 @@ Future<PreparedImage> prepareImageForSending(
   Uint8List rawBytes, {
   String filename = 'image.jpg',
 }) {
-  return Isolate.run(() => _prepareSync(rawBytes, filename));
+  final l10n = appL10n;
+  final errs = (
+    unsupported: l10n.errImageUnsupportedOrCorrupt,
+    highResOrCorrupt: l10n.errImageTooHighResOrCorrupt,
+    highRes: l10n.errImageTooHighRes,
+    empty: l10n.errImageEmpty,
+    tooLarge: l10n.errImageTooLargeAfterCompress,
+  );
+  return Isolate.run(() => _prepareSync(rawBytes, filename, errs));
 }
+
+typedef _ImageErrs = ({
+  String unsupported,
+  String highResOrCorrupt,
+  String highRes,
+  String empty,
+  String tooLarge,
+});
 
 const int _cleanPngMaxBytes = 400 * 1024;
 const int _targetMaxBytes = 750 * 1024;
@@ -38,31 +56,38 @@ const int _maxDecodedPixels = 40 * 1000 * 1000; // 40 MP 像素预算，防止�
 const int _maxSingleDimension = 16384;
 
 /// 完整像素解码前先仅解析图片头尺寸，防止极小压缩包展开为超高分辨率位图耗尽内存。
-img.Decoder _validateImageHeaderBeforeDecode(Uint8List rawBytes) {
+img.Decoder _validateImageHeaderBeforeDecode(
+  Uint8List rawBytes,
+  _ImageErrs errs,
+) {
   final decoder = img.findDecoderForData(rawBytes);
   if (decoder == null) {
-    throw const FormatException('不支持的图片格式或文件已损坏');
+    throw FormatException(errs.unsupported);
   }
   final img.DecodeInfo? info;
   try {
     info = decoder.startDecode(rawBytes);
   } on img.ImageException {
-    throw const FormatException('图片分辨率过高（超过 4000 万像素安全上限）或格式已损坏');
+    throw FormatException(errs.highResOrCorrupt);
   }
   if (info == null || info.width <= 0 || info.height <= 0) {
-    throw const FormatException('不支持的图片格式或文件已损坏');
+    throw FormatException(errs.unsupported);
   }
   if (info.width > _maxSingleDimension ||
       info.height > _maxSingleDimension ||
       info.width * info.height > _maxDecodedPixels) {
-    throw const FormatException('图片分辨率过高（超过 4000 万像素安全上限），请先压缩后再发送');
+    throw FormatException(errs.highRes);
   }
   return decoder;
 }
 
-PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
+PreparedImage _prepareSync(
+  Uint8List rawBytes,
+  String filename,
+  _ImageErrs errs,
+) {
   if (rawBytes.isEmpty) {
-    throw const FormatException('图片文件为空');
+    throw FormatException(errs.empty);
   }
 
   final detectedMime = _detectMime(rawBytes);
@@ -78,10 +103,10 @@ PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
     // GIF 块解析失败时绝不原样透传可能含 Comment/XMP 的字节，转入全量重编码路径（不可解码则抛 FormatException）
   }
 
-  final decoder = _validateImageHeaderBeforeDecode(rawBytes);
+  final decoder = _validateImageHeaderBeforeDecode(rawBytes, errs);
   final decoded = decoder.decodeFrame(0) ?? img.decodeImage(rawBytes);
   if (decoded == null) {
-    throw const FormatException('不支持的图片格式或文件已损坏');
+    throw FormatException(errs.unsupported);
   }
 
   // 烘焙方向后立即清空内存图像对象携带的一切 EXIF 元数据段
@@ -112,7 +137,7 @@ PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
     encoded = Uint8List.fromList(img.encodeJpg(current, quality: 65));
   }
   if (encoded.length > _hardMaxBytes) {
-    throw const FormatException('图片压缩后仍超过限制，请选择更小的图片');
+    throw FormatException(errs.tooLarge);
   }
 
   return PreparedImage(

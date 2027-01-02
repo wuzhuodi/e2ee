@@ -5,6 +5,8 @@ import 'package:cryptography/dart.dart' as crypto_dart;
 import 'package:flutter/foundation.dart';
 import 'package:libsignal/libsignal.dart';
 
+import 'l10n/app_locale.dart';
+
 /// 一条持久化的聊天消息。
 class StoredMessage {
   StoredMessage({
@@ -108,11 +110,11 @@ String decryptWith(
   required Uint8List aad,
 }) {
   if (!encoded.startsWith(dbCipherV3Prefix)) {
-    throw const FormatException('不支持的消息存储格式');
+    throw FormatException(appL10n.errDbUnsupportedFormat);
   }
   final raw = base64Decode(encoded.substring(dbCipherV3Prefix.length));
   if (raw.length < 28) {
-    throw const FormatException('数据库密文长度无效或已损坏');
+    throw FormatException(appL10n.errDbCorruptedCiphertext);
   }
   final nonce = Uint8List.fromList(raw.sublist(0, 12));
   final ct = Uint8List.fromList(raw.sublist(12));

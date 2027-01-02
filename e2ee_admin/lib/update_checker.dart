@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'app_info.dart';
 import 'error_utils.dart';
+import 'l10n/app_locale.dart';
 
 /// 检查更新专用友好异常。
 class UpdateCheckException implements Exception {
@@ -220,15 +221,15 @@ class UpdateChecker {
         );
       }
       if (resp.statusCode >= 500) {
-        throw const UpdateCheckException('GitHub 服务暂时不可用，请稍后再试');
+        throw UpdateCheckException(appL10n.updateGitHubUnavailable);
       }
       if (resp.statusCode != 200) {
-        throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
+        throw UpdateCheckException(appL10n.updateFetchFailed);
       }
 
       final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
       if (decoded is! Map<String, dynamic>) {
-        throw const UpdateCheckException('版本信息格式异常，请稍后重试');
+        throw UpdateCheckException(appL10n.updateFormatError);
       }
 
       if (decoded['draft'] == true || decoded['prerelease'] == true) {
@@ -273,19 +274,19 @@ class UpdateChecker {
     } on UpdateCheckException {
       rethrow;
     } on TimeoutException {
-      throw const UpdateCheckException('连接 GitHub 检查更新超时，请稍后重试');
+      throw UpdateCheckException(appL10n.updateTimeout);
     } on HandshakeException {
-      throw const UpdateCheckException('连接 GitHub 安全校验失败，请检查网络环境');
+      throw UpdateCheckException(appL10n.updateTlsFailed);
     } on TlsException {
-      throw const UpdateCheckException('连接 GitHub 安全校验失败，请检查网络环境');
+      throw UpdateCheckException(appL10n.updateTlsFailed);
     } on SocketException {
-      throw const UpdateCheckException('无法连接 GitHub 检查更新，请检查网络连接');
+      throw UpdateCheckException(appL10n.updateNetworkFailed);
     } on http.ClientException {
-      throw const UpdateCheckException('无法连接 GitHub 检查更新，请检查网络连接');
+      throw UpdateCheckException(appL10n.updateNetworkFailed);
     } on FormatException {
-      throw const UpdateCheckException('解析版本更新信息失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateParseFailed);
     } catch (_) {
-      throw const UpdateCheckException('检查更新失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateCheckFailed);
     } finally {
       if (ownsClient) {
         client.close();
@@ -315,7 +316,7 @@ class UpdateChecker {
       );
     }
     if (webResp.statusCode == 429) {
-      throw const UpdateCheckException('检查更新过于频繁，请稍后再试');
+      throw UpdateCheckException(appL10n.updateRateLimited);
     }
 
     String tagName = '';
@@ -368,7 +369,7 @@ class UpdateChecker {
         }
       }
     } else {
-      throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
+      throw UpdateCheckException(appL10n.updateFetchFailed);
     }
 
     final parts = parseVersionParts(tagName);
@@ -504,79 +505,91 @@ class UpdateChecker {
     final dateLabel = info.publishedDateLabel;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            Icon(Icons.system_update_alt, color: cs.primary),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text('发现新版本 v${info.normalizedVersion}'),
-            ),
-          ],
-        ),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480, maxHeight: 380),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        final compareText = dateLabel != null
+            ? l10n.updateVersionCompareWithDate(
+                currentVersion,
+                info.normalizedVersion,
+                dateLabel,
+              )
+            : l10n.updateVersionCompare(
+                currentVersion,
+                info.normalizedVersion,
+              );
+        return AlertDialog(
+          title: Row(
             children: [
-              Text(
-                '当前版本：v$currentVersion  ->  最新正式版：v${info.normalizedVersion}'
-                '${dateLabel != null ? "（$dateLabel）" : ""}',
-                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 12),
-              Flexible(
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: SingleChildScrollView(
-                    child: SelectableText(
-                      info.body.isNotEmpty
-                          ? info.body
-                          : '请前往 GitHub Release 页面查看详情并下载 qivern-admin-windows.zip。',
-                      style: const TextStyle(fontSize: 13, height: 1.45),
-                    ),
-                  ),
-                ),
+              Icon(Icons.system_update_alt, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(l10n.updateNewVersionTitle(info.normalizedVersion)),
               ),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('稍后'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480, maxHeight: 380),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  compareText,
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                ),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        info.body.isNotEmpty
+                            ? info.body
+                            : l10n.updateDefaultReleaseNotes,
+                        style: const TextStyle(fontSize: 13, height: 1.45),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
-          TextButton(
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: info.htmlUrl));
-              if (!ctx.mounted) return;
-              Navigator.pop(ctx);
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('已复制下载页面链接到剪贴板')),
-                );
-              }
-            },
-            child: const Text('复制链接'),
-          ),
-          FilledButton.icon(
-            onPressed: () async {
-              Navigator.pop(ctx);
-              await openReleaseUrl(context, info.htmlUrl);
-            },
-            icon: const Icon(Icons.open_in_new, size: 18),
-            label: const Text('前往下载'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(l10n.commonLater),
+            ),
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: info.htmlUrl));
+                if (!ctx.mounted) return;
+                Navigator.pop(ctx);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(context.l10n.updateLinkCopied)),
+                  );
+                }
+              },
+              child: Text(l10n.updateCopyLink),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                Navigator.pop(ctx);
+                await openReleaseUrl(context, info.htmlUrl);
+              },
+              icon: const Icon(Icons.open_in_new, size: 18),
+              label: Text(l10n.updateGoDownload),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -588,7 +601,7 @@ class UpdateChecker {
     if (!_isTrustedGitHubReleaseUrl(url, repo)) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已拦截不受信任的更新下载链接')),
+        SnackBar(content: Text(context.l10n.updateUntrustedUrlBlocked)),
       );
       return;
     }
@@ -607,10 +620,12 @@ class UpdateChecker {
     await Clipboard.setData(ClipboardData(text: url));
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('无法直接打开浏览器，已将下载链接复制到剪贴板')),
+      SnackBar(content: Text(context.l10n.updateBrowserFallbackCopied)),
     );
   }
 }
+
+enum _UpdatePanelStatus { idle, checking, found, upToDate, error }
 
 /// 可复用的「关于与版本更新」面板（既可在连接页弹窗展示，也可在控制台关于标签页内展示）。
 class AdminAboutPanel extends StatefulWidget {
@@ -623,7 +638,9 @@ class AdminAboutPanel extends StatefulWidget {
 class _AdminAboutPanelState extends State<AdminAboutPanel> {
   bool _autoCheck = false;
   bool _checking = false;
-  String _statusSubtitle = '仅检查 GitHub 最新正式版（Latest），排除草稿版本';
+  _UpdatePanelStatus _status = _UpdatePanelStatus.idle;
+  String? _foundVersion;
+  String? _errorMsg;
 
   @override
   void initState() {
@@ -644,14 +661,16 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
     await UpdateChecker.setAutoCheckEnabled(enabled);
     if (!mounted) return;
     setState(() => _autoCheck = enabled);
-    _snack(enabled ? '已开启每次启动自动检查更新' : '已关闭启动自动检查更新');
+    final l10n = context.l10n;
+    _snack(enabled ? l10n.updateAutoCheckEnabled : l10n.updateAutoCheckDisabled);
   }
 
   Future<void> _manualCheck() async {
     if (_checking) return;
     setState(() {
       _checking = true;
-      _statusSubtitle = '正在连接 GitHub 检查最新正式版…';
+      _status = _UpdatePanelStatus.checking;
+      _errorMsg = null;
     });
     try {
       final result = await UpdateChecker.checkLatestRelease();
@@ -660,24 +679,26 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
         final latest = result.latestRelease!;
         setState(() {
           _checking = false;
-          _statusSubtitle = '发现新版本 v${latest.normalizedVersion}，点击查看详情';
+          _status = _UpdatePanelStatus.found;
+          _foundVersion = latest.normalizedVersion;
         });
         await UpdateChecker.showUpdateDialog(context, latest);
       } else {
         setState(() {
           _checking = false;
-          _statusSubtitle = '当前已是最新版本（v$kAdminAppVersion）';
+          _status = _UpdatePanelStatus.upToDate;
         });
-        _snack('当前已是最新版本（v$kAdminAppVersion）');
+        _snack(context.l10n.updateUpToDate(kAdminAppVersion));
       }
     } catch (e) {
       if (!mounted) return;
       final msg = e is UpdateCheckException
           ? e.message
-          : friendlyAdminError(e, fallback: '检查更新失败，请稍后重试');
+          : friendlyAdminError(e, fallback: context.l10n.updateCheckFailed);
       setState(() {
         _checking = false;
-        _statusSubtitle = msg;
+        _status = _UpdatePanelStatus.error;
+        _errorMsg = msg;
       });
       _snack(msg);
     }
@@ -686,6 +707,15 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
+    final statusSubtitle = switch (_status) {
+      _UpdatePanelStatus.idle => l10n.updateOnlyLatestHint,
+      _UpdatePanelStatus.checking => l10n.updateCheckingStatus,
+      _UpdatePanelStatus.found => l10n.updateFoundSubtitle(_foundVersion ?? ''),
+      _UpdatePanelStatus.upToDate => l10n.updateUpToDate(kAdminAppVersion),
+      _UpdatePanelStatus.error => _errorMsg ?? l10n.updateCheckFailed,
+    };
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -693,7 +723,7 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
           child: Text(
-            '应用信息',
+            l10n.updateSectionAppInfo,
             style: Theme.of(context).textTheme.labelLarge?.copyWith(
                   color: cs.primary,
                 ),
@@ -705,24 +735,24 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
             borderRadius: BorderRadius.circular(12),
             side: BorderSide(color: cs.outlineVariant),
           ),
-          child: const Column(
+          child: Column(
             children: [
               ListTile(
-                leading: Icon(Icons.apps_outlined),
-                title: Text('应用名称'),
-                trailing: Text(kAdminAppName),
+                leading: const Icon(Icons.apps_outlined),
+                title: Text(l10n.updateAppNameLabel),
+                trailing: const Text(kAdminAppName),
               ),
-              Divider(height: 1),
+              const Divider(height: 1),
               ListTile(
-                leading: Icon(Icons.tag),
-                title: Text('版本号'),
-                trailing: Text('v$kAdminAppVersion'),
+                leading: const Icon(Icons.tag),
+                title: Text(l10n.updateVersionLabel),
+                trailing: const Text('v$kAdminAppVersion'),
               ),
-              Divider(height: 1),
+              const Divider(height: 1),
               ListTile(
-                leading: Icon(Icons.copyright_outlined),
-                title: Text('版权所有'),
-                trailing: Text(kCopyrightOwner),
+                leading: const Icon(Icons.copyright_outlined),
+                title: Text(l10n.updateCopyrightLabel),
+                trailing: const Text(kCopyrightOwner),
               ),
             ],
           ),
@@ -731,7 +761,7 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
           child: Text(
-            '版本更新',
+            l10n.updateSectionUpdates,
             style: Theme.of(context).textTheme.labelLarge?.copyWith(
                   color: cs.primary,
                 ),
@@ -747,8 +777,8 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
             children: [
               SwitchListTile(
                 secondary: const Icon(Icons.autorenew_outlined),
-                title: const Text('每次启动应用自动检查更新'),
-                subtitle: const Text('每次打开应用时自动检查 GitHub 最新正式版，有新版本时弹窗提醒'),
+                title: Text(l10n.updateAutoCheckTitle),
+                subtitle: Text(l10n.updateAutoCheckSubtitle),
                 value: _autoCheck,
                 onChanged: _toggleAutoCheck,
               ),
@@ -756,8 +786,8 @@ class _AdminAboutPanelState extends State<AdminAboutPanel> {
               ListTile(
                 enabled: !_checking,
                 leading: const Icon(Icons.system_update_outlined),
-                title: const Text('检查更新'),
-                subtitle: Text(_statusSubtitle),
+                title: Text(l10n.updateCheckAction),
+                subtitle: Text(statusSubtitle),
                 trailing: _checking
                     ? const SizedBox(
                         width: 18,
@@ -798,7 +828,7 @@ Future<void> showAdminAboutDialog(BuildContext context) async {
   await showDialog<void>(
     context: context,
     builder: (ctx) => AlertDialog(
-      title: const Text('关于'),
+      title: Text(ctx.l10n.commonAbout),
       content: const SizedBox(
         width: 520,
         child: SingleChildScrollView(
@@ -808,7 +838,7 @@ Future<void> showAdminAboutDialog(BuildContext context) async {
       actions: [
         FilledButton(
           onPressed: () => Navigator.pop(ctx),
-          child: const Text('关闭'),
+          child: Text(ctx.l10n.commonClose),
         ),
       ],
     ),

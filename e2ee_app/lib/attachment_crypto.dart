@@ -6,6 +6,8 @@ import 'dart:typed_data';
 
 import 'package:libsignal/libsignal.dart';
 
+import 'l10n/app_locale.dart';
+
 /// 分块流式附件加密（v2）魔数头："E2EECHK1"。
 final Uint8List kChunkedAttachmentMagic =
     Uint8List.fromList(utf8.encode('E2EECHK1'));
@@ -145,7 +147,7 @@ Uint8List decryptAttachmentBytes({
   int maxPlaintextBytes = kMaxV1InMemoryDecryptBytes,
 }) {
   if (ciphertext.length > maxPlaintextBytes + 16) {
-    throw const FormatException('附件体积超出内存解密安全上限，请使用流式文件下载解密');
+    throw FormatException(appL10n.errAttachmentExceedsMemoryDecrypt);
   }
   final key = Uint8List.fromList(base64Decode(keyBase64));
   final nonce = Uint8List.fromList(base64Decode(nonceBase64));
@@ -235,7 +237,7 @@ Uint8List decryptAttachmentBytesAuto({
   ).getUint32(0, Endian.big);
   if (chunkSize < kMinAttachmentChunkSize ||
       chunkSize > kMaxAttachmentChunkSize) {
-    throw const FormatException('分块附件块大小头字段非法');
+    throw FormatException(appL10n.errAttachmentInvalidChunkHeader);
   }
 
   final key = Uint8List.fromList(base64Decode(keyBase64));
@@ -251,7 +253,7 @@ Uint8List decryptAttachmentBytesAuto({
 
     while (offset < ciphertext.length) {
       if (offset + 4 > ciphertext.length) {
-        throw const FormatException('分块附件长度字段截断');
+        throw FormatException(appL10n.errAttachmentTruncatedLength);
       }
       final ctLen = ByteData.sublistView(ciphertext, offset, offset + 4)
           .getUint32(0, Endian.big);
@@ -259,11 +261,11 @@ Uint8List decryptAttachmentBytesAuto({
       if (ctLen < 16 ||
           ctLen > chunkSize + 16 ||
           offset + ctLen > ciphertext.length) {
-        throw const FormatException('分块附件密文长度非法或截断');
+        throw FormatException(appL10n.errAttachmentInvalidChunkCiphertext);
       }
       final expectedPlainLen = ctLen - 16;
       if (expectedPlainLen > maxOutputBytes - totalPlainBytes) {
-        throw const FormatException('附件体积超出内存解密安全上限，请使用流式文件下载解密');
+        throw FormatException(appL10n.errAttachmentExceedsMemoryDecrypt);
       }
       final ctSlice = Uint8List.sublistView(ciphertext, offset, offset + ctLen);
       offset += ctLen;
@@ -282,7 +284,7 @@ Uint8List decryptAttachmentBytesAuto({
       chunkIndex++;
     }
     if (!sawFinal) {
-      throw const FormatException('分块附件缺少结束块');
+      throw FormatException(appL10n.errAttachmentMissingFinalChunk);
     }
     return out.takeBytes();
   } finally {
@@ -297,7 +299,9 @@ Future<Uint8List> decryptAttachmentBytesAutoAsync({
   required String keyBase64,
   required String nonceBase64,
 }) {
+  final lang = AppLocaleController.instance.language;
   return Isolate.run(() async {
+    AppLocaleController.instance.previewLanguage(lang);
     await LibSignal.init();
     return decryptAttachmentBytesAuto(
       ciphertext: ciphertext,
@@ -394,6 +398,13 @@ Future<void> decryptAttachmentFileToFile({
   required String keyBase64,
   required String nonceBase64,
 }) async {
+  final l10n = appL10n;
+  final errLegacyTooLarge = l10n.errLegacyAttachmentExceedsMemory;
+  final errBadChunkHeader = l10n.errAttachmentInvalidChunkHeader;
+  final errTruncatedLen = l10n.errAttachmentTruncatedLength;
+  final errBadChunkCt = l10n.errAttachmentInvalidChunkCiphertext;
+  final errMissingFinal = l10n.errAttachmentMissingFinalChunk;
+  final errExceedsMem = l10n.errAttachmentExceedsMemoryDecrypt;
   await Isolate.run(() async {
     await LibSignal.init();
     RandomAccessFile? inFile;
@@ -407,10 +418,13 @@ Future<void> decryptAttachmentFileToFile({
       if (!isChunkedAttachmentHeader(headerProbe)) {
         // v1 整块兼容：严格限制单次整文件入内存体积（含 16 字节 GCM-SIV 认证标签），避免 OOM
         if (totalLen > kMaxV1InMemoryDecryptBytes + 16) {
-          throw const FormatException('旧版非分块附件体积超出安全内存上限，无法解密');
+          throw FormatException(errLegacyTooLarge);
         }
         inFile.setPositionSync(0);
         final allCt = inFile.readSync(totalLen);
+        if (allCt.length > kMaxV1InMemoryDecryptBytes + 16) {
+          throw FormatException(errExceedsMem);
+        }
         final pt = decryptAttachmentBytes(
           ciphertext: allCt,
           keyBase64: keyBase64,
@@ -429,7 +443,7 @@ Future<void> decryptAttachmentFileToFile({
       ).getUint32(0, Endian.big);
       if (chunkSize < kMinAttachmentChunkSize ||
           chunkSize > kMaxAttachmentChunkSize) {
-        throw const FormatException('分块附件块大小头字段非法');
+        throw FormatException(errBadChunkHeader);
       }
 
       final key = Uint8List.fromList(base64Decode(keyBase64));
@@ -444,16 +458,16 @@ Future<void> decryptAttachmentFileToFile({
         while (offset < totalLen) {
           final lenBuf = inFile.readSync(4);
           if (lenBuf.length < 4) {
-            throw const FormatException('分块附件长度字段截断');
+            throw FormatException(errTruncatedLen);
           }
           offset += 4;
           final ctLen = ByteData.sublistView(lenBuf).getUint32(0, Endian.big);
           if (ctLen < 16 || ctLen > chunkSize + 16 || offset + ctLen > totalLen) {
-            throw const FormatException('分块附件密文长度非法或截断');
+            throw FormatException(errBadChunkCt);
           }
           final ct = inFile.readSync(ctLen);
           if (ct.length != ctLen) {
-            throw const FormatException('分块附件密文截断');
+            throw FormatException(errBadChunkCt);
           }
           offset += ct.length;
           final isFinal = offset >= totalLen;
@@ -470,7 +484,7 @@ Future<void> decryptAttachmentFileToFile({
           chunkIndex++;
         }
         if (!sawFinal) {
-          throw const FormatException('分块附件缺少结束块');
+          throw FormatException(errMissingFinal);
         }
         outFile.flushSync();
         succeeded = true;

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../app_info.dart';
 import '../db.dart';
 import '../error_utils.dart';
+import '../l10n/app_locale.dart';
 import '../update_checker.dart';
 import '../vault.dart';
 import '../window_prefs.dart';
@@ -155,23 +156,25 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
   }
 
   bool _validateLogicalStep0() {
+    final l10n = context.l10n;
     final pwd = _masterPwdCtrl.text;
     final confirm = _masterConfirmCtrl.text;
     if (pwd.length < VaultManager.minMasterPasswordLength) {
       setState(
         () => _error =
-            '本地主密码长度至少 ${VaultManager.minMasterPasswordLength} 位',
+            l10n.welcomeErrMasterMinLength(VaultManager.minMasterPasswordLength),
       );
       return false;
     }
     if (pwd != confirm) {
-      setState(() => _error = '两次输入的本地主密码不一致');
+      setState(() => _error = l10n.welcomeErrMasterMismatch);
       return false;
     }
     return true;
   }
 
   bool _validateLogicalStep1() {
+    final l10n = context.l10n;
     if (_unlockMethod == UnlockMethod.pin) {
       final pin = _pinCtrl.text.trim();
       final confirmPin = _pinConfirmCtrl.text.trim();
@@ -180,29 +183,31 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
       if (mustInputPin) {
         if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
           setState(
-            () => _error =
-                'PIN 码需为 ${VaultManager.minPinLength}~${VaultManager.maxPinLength} 位纯数字',
+            () => _error = l10n.welcomeErrPinDigits(
+              VaultManager.minPinLength,
+              VaultManager.maxPinLength,
+            ),
           );
           return false;
         }
         if (pin != confirmPin) {
-          setState(() => _error = '两次输入的 PIN 码不一致');
+          setState(() => _error = l10n.welcomeErrPinMismatch);
           return false;
         }
       }
       if (_needsMasterPasswordToBindPin &&
           _verifyMasterForSlotCtrl.text.isEmpty) {
-        setState(() => _error = '请输入本地主密码以启用新的 PIN 码');
+        setState(() => _error = l10n.welcomeErrMasterForPin);
         return false;
       }
     } else if (_unlockMethod == UnlockMethod.biometric) {
       if (!widget.bioAvailable && !widget.hasExistingBiometric) {
-        setState(() => _error = '当前设备不支持硬件生物验证，请选择主密码或 PIN 码');
+        setState(() => _error = l10n.welcomeErrBioUnsupported);
         return false;
       }
       if (_needsMasterPasswordToBindBio &&
           _verifyMasterForSlotCtrl.text.isEmpty) {
-        setState(() => _error = '请输入本地主密码以绑定生物验证密钥');
+        setState(() => _error = l10n.welcomeErrMasterForBio);
         return false;
       }
     }
@@ -353,7 +358,10 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
       debugPrint('完成欢迎向导设置失败: $e');
       if (!mounted) return;
       setState(
-        () => _error = friendlyErrorMessage(e, fallback: '保存设置失败，请重试'),
+        () => _error = friendlyErrorMessage(
+          e,
+          fallback: context.l10n.welcomeErrSaveFallback,
+        ),
       );
     } finally {
       if (mounted) setState(() => _submitting = false);
@@ -363,9 +371,17 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final stepLabels = widget.needsVaultCreation
-        ? const ['1. 本地主密码', '2. 解锁与应用锁', '3. 通知与更新']
-        : const ['1. 解锁与应用锁', '2. 通知与更新'];
+        ? [
+            l10n.welcomeStep1Master,
+            l10n.welcomeStep2Unlock,
+            l10n.welcomeStep3Notif,
+          ]
+        : [
+            l10n.welcomeStep1UnlockShort,
+            l10n.welcomeStep2NotifShort,
+          ];
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 460),
@@ -377,7 +393,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           Icon(Icons.waving_hand_outlined, size: 42, color: cs.primary),
           const SizedBox(height: 10),
           Text(
-            '欢迎使用 $kAppName',
+            l10n.welcomeGreeting(kAppName),
             textAlign: TextAlign.center,
             style: Theme.of(context)
                 .textTheme
@@ -387,8 +403,11 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           const SizedBox(height: 6),
           Text(
             widget.serverBase != null && widget.serverBase!.isNotEmpty
-                ? '已登录账号：${widget.username}（${widget.serverBase}）'
-                : '已登录账号：${widget.username}',
+                ? l10n.welcomeLoggedInWithServer(
+                    widget.username,
+                    widget.serverBase!,
+                  )
+                : l10n.welcomeLoggedInUserOnly(widget.username),
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: cs.primary,
@@ -397,7 +416,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           ),
           const SizedBox(height: 4),
           Text(
-            '首次在此客户端使用该账号，请根据你的习惯完成以下设置（之后随时可在「设置」中调整）。',
+            l10n.welcomeIntro,
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -477,7 +496,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                     style: OutlinedButton.styleFrom(
                       minimumSize: const Size.fromHeight(46),
                     ),
-                    child: const Text('上一步'),
+                    child: Text(l10n.welcomePrevStep),
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -498,7 +517,9 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : Text(
-                          _step < _totalSteps - 1 ? '下一步' : '完成设置并进入聊天',
+                          _step < _totalSteps - 1
+                              ? l10n.welcomeNextStep
+                              : l10n.welcomeFinishButton,
                         ),
                 ),
               ),
@@ -527,6 +548,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
 
   Widget _buildMasterPasswordStep(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -538,8 +560,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           ),
           child: Text(
             widget.isLegacyMigration
-                ? '检测到旧版未受密码保护的本地数据，请设置本地主密码以使用 Argon2id 信封加密无缝升级迁移。'
-                : '服务端仅做零明文密文转发。请设置一个本地主密码用于加密本机聊天记录与 Signal 私钥（建议使用 12 位以上密码；忘记主密码将无法解密本机历史）。',
+                ? l10n.welcomeLegacyMigrationBanner
+                : l10n.welcomeMasterPasswordBanner,
             style: const TextStyle(fontSize: 12.5, height: 1.45),
           ),
         ),
@@ -550,11 +572,13 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           enabled: !_submitting,
           textInputAction: TextInputAction.next,
           decoration: InputDecoration(
-            labelText: '设置本地主密码（至少 8 位）',
+            labelText: l10n.welcomeMasterPwdLabel,
             border: const OutlineInputBorder(),
             prefixIcon: const Icon(Icons.vpn_key_outlined),
             suffixIcon: IconButton(
-              tooltip: _obscureMaster ? '显示密码' : '隐藏密码',
+              tooltip: _obscureMaster
+                  ? l10n.commonShowPassword
+                  : l10n.commonHidePassword,
               icon: Icon(
                 _obscureMaster ? Icons.visibility_off : Icons.visibility,
               ),
@@ -571,11 +595,13 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           textInputAction: TextInputAction.done,
           onSubmitted: (_) => _nextStep(),
           decoration: InputDecoration(
-            labelText: '确认本地主密码',
+            labelText: l10n.welcomeMasterConfirmLabel,
             border: const OutlineInputBorder(),
             prefixIcon: const Icon(Icons.lock_outline),
             suffixIcon: IconButton(
-              tooltip: _obscureMaster ? '显示密码' : '隐藏密码',
+              tooltip: _obscureMaster
+                  ? l10n.commonShowPassword
+                  : l10n.commonHidePassword,
               icon: Icon(
                 _obscureMaster ? Icons.visibility_off : Icons.visibility,
               ),
@@ -590,20 +616,21 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
 
   Widget _buildUnlockAndLockStep(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final canSelectBio = widget.bioAvailable || widget.hasExistingBiometric;
-    const timeoutOptions = <(int, String)>[
-      (0, '立即锁定'),
-      (60, '1 分钟'),
-      (300, '5 分钟'),
-      (900, '15 分钟'),
-      (-1, '从不自动锁定'),
+    final timeoutOptions = <(int, String)>[
+      (0, l10n.welcomeTimeoutImmediate),
+      (60, l10n.welcomeTimeout1Min),
+      (300, l10n.welcomeTimeout5Min),
+      (900, l10n.welcomeTimeout15Min),
+      (-1, l10n.welcomeTimeoutNever),
     ];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          '日常解锁方式',
+          l10n.welcomeUnlockMethodHeader,
           style: Theme.of(context)
               .textTheme
               .labelLarge
@@ -615,8 +642,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           children: [
             ListTile(
               leading: const Icon(Icons.vpn_key_outlined),
-              title: const Text('本地主密码（推荐，最高安全）'),
-              subtitle: const Text('每次解锁均输入完整主密码'),
+              title: Text(l10n.welcomeUnlockMasterTitle),
+              subtitle: Text(l10n.welcomeUnlockMasterSubtitle),
               trailing: Icon(
                 _unlockMethod == UnlockMethod.password
                     ? Icons.radio_button_checked
@@ -635,8 +662,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
             const Divider(height: 1),
             ListTile(
               leading: const Icon(Icons.pin_outlined),
-              title: const Text('PIN 码快捷解锁'),
-              subtitle: const Text('6~8 位纯数字，连续输错 5 次自动回退主密码'),
+              title: Text(l10n.welcomeUnlockPinTitle),
+              subtitle: Text(l10n.welcomeUnlockPinSubtitle),
               trailing: Icon(
                 _unlockMethod == UnlockMethod.pin
                     ? Icons.radio_button_checked
@@ -666,8 +693,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                       decoration: InputDecoration(
                         labelText: widget.hasExistingPin &&
                                 !widget.needsVaultCreation
-                            ? '新 PIN 码（留空保留原 PIN，或输入 6~8 位重设）'
-                            : '设置 PIN 码（6~8 位数字）',
+                            ? l10n.welcomePinKeepOrResetLabel
+                            : l10n.welcomePinSetLabel,
                         isDense: true,
                         border: const OutlineInputBorder(),
                       ),
@@ -681,10 +708,10 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                       keyboardType: TextInputType.number,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                       maxLength: VaultManager.maxPinLength,
-                      decoration: const InputDecoration(
-                        labelText: '确认 PIN 码',
+                      decoration: InputDecoration(
+                        labelText: l10n.welcomePinConfirmLabel,
                         isDense: true,
-                        border: OutlineInputBorder(),
+                        border: const OutlineInputBorder(),
                       ),
                     ),
                     if (_needsMasterPasswordToBindPin) ...[
@@ -694,7 +721,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                         obscureText: _obscureVerifyMaster,
                         enabled: !_submitting,
                         decoration: InputDecoration(
-                          labelText: '验证本地主密码（用于加密绑定 PIN）',
+                          labelText: l10n.welcomeMasterVerifyForPinLabel,
                           isDense: true,
                           border: const OutlineInputBorder(),
                           suffixIcon: IconButton(
@@ -719,11 +746,11 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
             ListTile(
               enabled: canSelectBio && !_submitting,
               leading: const Icon(Icons.fingerprint),
-              title: const Text('生物验证（指纹 / 面容）'),
+              title: Text(l10n.welcomeUnlockBioTitle),
               subtitle: Text(
                 canSelectBio
-                    ? '使用系统硬件密钥库绑定生物识别快捷解锁'
-                    : '当前设备不支持硬件绑定生物验证（仅支持 Android / iOS）',
+                    ? l10n.welcomeUnlockBioSupportedSubtitle
+                    : l10n.welcomeUnlockBioUnsupportedSubtitle,
               ),
               trailing: Icon(
                 _unlockMethod == UnlockMethod.biometric
@@ -748,7 +775,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                   obscureText: _obscureVerifyMaster,
                   enabled: !_submitting,
                   decoration: InputDecoration(
-                    labelText: '验证本地主密码（用于绑定硬件生物密钥）',
+                    labelText: l10n.welcomeMasterVerifyForBioLabel,
                     isDense: true,
                     border: const OutlineInputBorder(),
                     suffixIcon: IconButton(
@@ -768,7 +795,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         ),
         const SizedBox(height: 16),
         Text(
-          '应用锁策略',
+          l10n.welcomeAppLockHeader,
           style: Theme.of(context)
               .textTheme
               .labelLarge
@@ -780,11 +807,11 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           children: [
             SwitchListTile(
               secondary: const Icon(Icons.lock_clock_outlined),
-              title: const Text('热启动免验证'),
+              title: Text(l10n.welcomeSkipWarmStartTitle),
               subtitle: Text(
                 _skipWarmStart
-                    ? '从后台切回前台无需重复验证（冷启动仍需验证）'
-                    : '切入后台即自动锁定，每次回到前台均需验证',
+                    ? l10n.welcomeSkipWarmStartOnSubtitle
+                    : l10n.welcomeSkipWarmStartOffSubtitle,
               ),
               value: _skipWarmStart,
               onChanged: _submitting
@@ -799,7 +826,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '后台自动锁定超时时间',
+                      l10n.welcomeBgAutoLockTimeoutTitle,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                             fontWeight: FontWeight.w500,
                           ),
@@ -832,11 +859,12 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
 
   Widget _buildNotificationAndUpdateStep(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          '消息通知',
+          l10n.welcomeNotifHeader,
           style: Theme.of(context)
               .textTheme
               .labelLarge
@@ -848,8 +876,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           children: [
             SwitchListTile(
               secondary: const Icon(Icons.notifications_outlined),
-              title: const Text('新消息本地通知'),
-              subtitle: const Text('在后台或非当前会话收到消息时弹出隐私通知（不显示发送者与内容）'),
+              title: Text(l10n.welcomeNotifTitle),
+              subtitle: Text(l10n.welcomeNotifSubtitle),
               value: _notificationsEnabled,
               onChanged: _submitting
                   ? null
@@ -860,7 +888,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         if (_showWindowsCloseOption) ...[
           const SizedBox(height: 16),
           Text(
-            '关闭窗口时（Windows）',
+            l10n.welcomeWinCloseHeader,
             style: Theme.of(context)
                 .textTheme
                 .labelLarge
@@ -872,8 +900,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
             children: [
               ListTile(
                 leading: const Icon(Icons.minimize),
-                title: const Text('最小化到系统托盘（推荐）'),
-                subtitle: const Text('后台保持服务器连接，可继续接收新消息通知'),
+                title: Text(l10n.welcomeWinCloseTrayTitle),
+                subtitle: Text(l10n.welcomeWinCloseTraySubtitle),
                 trailing: Icon(
                   _closeToTray
                       ? Icons.radio_button_checked
@@ -890,8 +918,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
               const Divider(height: 1),
               ListTile(
                 leading: const Icon(Icons.power_settings_new),
-                title: const Text('直接退出应用'),
-                subtitle: const Text('完全退出进程并断开与服务器的连接'),
+                title: Text(l10n.welcomeWinCloseExitTitle),
+                subtitle: Text(l10n.welcomeWinCloseExitSubtitle),
                 trailing: Icon(
                   !_closeToTray
                       ? Icons.radio_button_checked
@@ -923,7 +951,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '注意：直接退出应用将断开服务器连接，退出期间无法收到任何新消息通知。',
+                          l10n.welcomeWinCloseExitWarning,
                           style: TextStyle(
                             fontSize: 12,
                             color: cs.onErrorContainer,
@@ -938,7 +966,7 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
         ],
         const SizedBox(height: 16),
         Text(
-          '版本更新',
+          l10n.welcomeUpdateHeader,
           style: Theme.of(context)
               .textTheme
               .labelLarge
@@ -950,8 +978,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
           children: [
             SwitchListTile(
               secondary: const Icon(Icons.autorenew_outlined),
-              title: const Text('每次启动应用自动检查更新'),
-              subtitle: const Text('启动后自动检查 GitHub 最新正式版（排除草稿版本），有新版本时提醒'),
+              title: Text(l10n.welcomeAutoUpdateTitle),
+              subtitle: Text(l10n.welcomeAutoUpdateSubtitle),
               value: _autoCheckUpdate,
               onChanged: _submitting
                   ? null

@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:web/web.dart' as web;
 
+import 'l10n/app_locale.dart';
+
 final Map<String, Timer> _activeDownloadUrls = <String, Timer>{};
 final Set<String> _activeVideoUrls = <String>{};
 
@@ -83,7 +85,10 @@ void notify() {
   if (!_supportsNotifications()) return;
   try {
     if (web.Notification.permission == 'granted') {
-      web.Notification('Qivern', web.NotificationOptions(body: '收到新的加密消息'));
+      web.Notification(
+        'Qivern',
+        web.NotificationOptions(body: appL10n.notifNewEncryptedMessage),
+      );
     }
   } catch (_) {
     // Browser may block notifications in restricted contexts.

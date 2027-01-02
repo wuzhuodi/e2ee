@@ -5,9 +5,12 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../error_utils.dart';
+import '../l10n/app_locale.dart';
+import '../l10n/remote_messages.dart';
 import '../models.dart';
 import '../ssh_admin_controller.dart';
 import '../update_checker.dart';
+import 'language_selection_page.dart';
 
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key, required this.controller});
@@ -49,16 +52,19 @@ class _DashboardPageState extends State<DashboardPage> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           Future<void> submit() async {
             if (submitting) return;
             final u = userCtrl.text.trim();
             final p = pwdCtrl.text;
             if (u.isEmpty) {
-              setDialogState(() => inlineError = '请输入用户名');
+              setDialogState(() => inlineError = l10n.usersErrUsernameEmpty);
               return;
             }
             if (p.length < 8) {
-              setDialogState(() => inlineError = '密码长度至少需要 8 位');
+              setDialogState(
+                () => inlineError = l10n.usersErrPasswordTooShort,
+              );
               return;
             }
             setDialogState(() {
@@ -72,14 +78,17 @@ class _DashboardPageState extends State<DashboardPage> {
               if (ctx.mounted) {
                 setDialogState(() {
                   submitting = false;
-                  inlineError = friendlyAdminError(e, fallback: '创建账号失败');
+                  inlineError = friendlyAdminError(
+                    e,
+                    fallback: l10n.usersCreateFailed,
+                  );
                 });
               }
             }
           }
 
           return AlertDialog(
-            title: const Text('创建服务器新账号'),
+            title: Text(l10n.usersCreateTitle),
             content: ConstrainedBox(
               constraints: const BoxConstraints(minWidth: 400, maxWidth: 440),
               child: Column(
@@ -90,10 +99,10 @@ class _DashboardPageState extends State<DashboardPage> {
                     controller: userCtrl,
                     autofocus: true,
                     enabled: !submitting,
-                    decoration: const InputDecoration(
-                      labelText: '用户名',
-                      hintText: '例如：alice',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: l10n.usersUsernameLabel,
+                      hintText: l10n.usersUsernameHint,
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                   const SizedBox(height: 14),
@@ -103,13 +112,13 @@ class _DashboardPageState extends State<DashboardPage> {
                     enabled: !submitting,
                     onSubmitted: (_) => submit(),
                     decoration: InputDecoration(
-                      labelText: '登录密码（至少 8 位）',
+                      labelText: l10n.usersPasswordLabel,
                       border: const OutlineInputBorder(),
                       suffixIcon: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           IconButton(
-                            tooltip: '随机生成 14 位强密码',
+                            tooltip: l10n.usersGenPasswordTooltip,
                             icon: const Icon(Icons.casino_outlined),
                             onPressed: submitting
                                 ? null
@@ -119,7 +128,9 @@ class _DashboardPageState extends State<DashboardPage> {
                                     ),
                           ),
                           IconButton(
-                            tooltip: obscure ? '显示密码' : '隐藏密码',
+                            tooltip: obscure
+                                ? l10n.commonShowPassword
+                                : l10n.commonHidePassword,
                             icon: Icon(
                               obscure ? Icons.visibility_off : Icons.visibility,
                             ),
@@ -143,7 +154,7 @@ class _DashboardPageState extends State<DashboardPage> {
             actions: [
               TextButton(
                 onPressed: submitting ? null : () => Navigator.pop(ctx),
-                child: const Text('取消'),
+                child: Text(l10n.commonCancel),
               ),
               FilledButton(
                 onPressed: submitting ? null : submit,
@@ -153,7 +164,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         height: 16,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Text('创建账号'),
+                    : Text(l10n.usersCreateConfirm),
               ),
             ],
           );
@@ -168,32 +179,35 @@ class _DashboardPageState extends State<DashboardPage> {
     if (createdInfo == null || !mounted) return;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('账号创建成功'),
-        content: SelectableText(
-          '用户名：${createdInfo.user}\n密码：${createdInfo.pwd}',
-          style: const TextStyle(fontFamily: 'Consolas', fontSize: 14),
-        ),
-        actions: [
-          TextButton.icon(
-            onPressed: () async {
-              await Clipboard.setData(
-                ClipboardData(
-                  text: '用户名：${createdInfo.user}\n密码：${createdInfo.pwd}',
-                ),
-              );
-              if (ctx.mounted) Navigator.pop(ctx);
-              _snack('已复制新账号凭据到剪贴板');
-            },
-            icon: const Icon(Icons.copy, size: 18),
-            label: const Text('复制账号密码'),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        final credText = l10n.usersCredentialsText(
+          createdInfo.user,
+          createdInfo.pwd,
+        );
+        return AlertDialog(
+          title: Text(l10n.usersCreateSuccessTitle),
+          content: SelectableText(
+            credText,
+            style: const TextStyle(fontFamily: 'Consolas', fontSize: 14),
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('完成'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton.icon(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: credText));
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (mounted) _snack(context.l10n.usersCredentialsCopied);
+              },
+              icon: const Icon(Icons.copy, size: 18),
+              label: Text(l10n.usersCopyCredentials),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(l10n.commonDone),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -210,11 +224,14 @@ class _DashboardPageState extends State<DashboardPage> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           Future<void> submit() async {
             if (submitting) return;
             final p = pwdCtrl.text;
             if (p.length < 8) {
-              setDialogState(() => inlineError = '新密码长度至少需要 8 位');
+              setDialogState(
+                () => inlineError = l10n.usersErrNewPasswordTooShort,
+              );
               return;
             }
             setDialogState(() {
@@ -232,14 +249,17 @@ class _DashboardPageState extends State<DashboardPage> {
               if (ctx.mounted) {
                 setDialogState(() {
                   submitting = false;
-                  inlineError = friendlyAdminError(e, fallback: '重置密码失败');
+                  inlineError = friendlyAdminError(
+                    e,
+                    fallback: l10n.usersResetPasswordFailed,
+                  );
                 });
               }
             }
           }
 
           return AlertDialog(
-            title: Text('重置密码：${user.username}'),
+            title: Text(l10n.usersResetPasswordTitle(user.username)),
             content: ConstrainedBox(
               constraints: const BoxConstraints(minWidth: 400, maxWidth: 440),
               child: Column(
@@ -252,13 +272,13 @@ class _DashboardPageState extends State<DashboardPage> {
                     enabled: !submitting,
                     onSubmitted: (_) => submit(),
                     decoration: InputDecoration(
-                      labelText: '新登录密码（至少 8 位）',
+                      labelText: l10n.usersNewPasswordLabel,
                       border: const OutlineInputBorder(),
                       suffixIcon: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           IconButton(
-                            tooltip: '随机生成 14 位强密码',
+                            tooltip: l10n.usersGenPasswordTooltip,
                             icon: const Icon(Icons.casino_outlined),
                             onPressed: submitting
                                 ? null
@@ -268,7 +288,9 @@ class _DashboardPageState extends State<DashboardPage> {
                                     ),
                           ),
                           IconButton(
-                            tooltip: obscure ? '显示密码' : '隐藏密码',
+                            tooltip: obscure
+                                ? l10n.commonShowPassword
+                                : l10n.commonHidePassword,
                             icon: Icon(
                               obscure ? Icons.visibility_off : Icons.visibility,
                             ),
@@ -290,7 +312,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         : (v) => setDialogState(
                               () => revokeSessions = v ?? true,
                             ),
-                    title: const Text('同时吊销该账号现有登录令牌并强制踢下线'),
+                    title: Text(l10n.usersRevokeOnReset),
                   ),
                   if (inlineError != null) ...[
                     const SizedBox(height: 8),
@@ -305,7 +327,7 @@ class _DashboardPageState extends State<DashboardPage> {
             actions: [
               TextButton(
                 onPressed: submitting ? null : () => Navigator.pop(ctx),
-                child: const Text('取消'),
+                child: Text(l10n.commonCancel),
               ),
               FilledButton(
                 onPressed: submitting ? null : submit,
@@ -315,7 +337,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         height: 16,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Text('确认重置'),
+                    : Text(l10n.usersResetConfirm),
               ),
             ],
           );
@@ -327,12 +349,13 @@ class _DashboardPageState extends State<DashboardPage> {
     });
 
     if (updatedPwd == null || !mounted) return;
+    final l10n = context.l10n;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('已重置 ${user.username} 的密码'),
+        content: Text(l10n.usersResetSuccess(user.username)),
         duration: const Duration(seconds: 8),
         action: SnackBarAction(
-          label: '复制新密码',
+          label: l10n.usersCopyNewPassword,
           onPressed: () {
             Clipboard.setData(ClipboardData(text: updatedPwd));
           },
@@ -346,46 +369,49 @@ class _DashboardPageState extends State<DashboardPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: Text('强制下线：${user.username}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('将立即向服务端投递断开连接指令，终止「${user.username}」当前的在线连接。'),
-              const SizedBox(height: 10),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                dense: true,
-                value: revokeTokens,
-                onChanged: (v) =>
-                    setDialogState(() => revokeTokens = v ?? true),
-                title: Text(
-                  '同时吊销全部有效登录令牌（共 ${user.activeSessions} 个，需重新输入密码登录）',
+        builder: (ctx, setDialogState) {
+          final l10n = ctx.l10n;
+          return AlertDialog(
+            title: Text(l10n.usersKickTitle(user.username)),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(l10n.usersKickBody(user.username)),
+                const SizedBox(height: 10),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  dense: true,
+                  value: revokeTokens,
+                  onChanged: (v) =>
+                      setDialogState(() => revokeTokens = v ?? true),
+                  title: Text(l10n.usersKickRevokeTokens(user.activeSessions)),
                 ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(l10n.commonCancel),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(l10n.usersKickConfirm),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('确认踢下线'),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
     if (confirmed != true || !mounted) return;
     try {
       await widget.controller.kickUser(user.username, revokeTokens: revokeTokens);
-      _snack('已向 ${user.username} 发送强制下线指令');
+      if (mounted) _snack(context.l10n.usersKickSuccess(user.username));
     } catch (e) {
-      _snack(friendlyAdminError(e, fallback: '强制下线失败'));
+      if (mounted) {
+        _snack(friendlyAdminError(e, fallback: context.l10n.usersKickFailed));
+      }
     }
   }
 
@@ -393,43 +419,42 @@ class _DashboardPageState extends State<DashboardPage> {
     final cs = Theme.of(context).colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            Icon(Icons.person_remove_outlined, color: cs.error),
-            const SizedBox(width: 8),
-            Expanded(child: Text('删除账号：${user.username}')),
-          ],
-        ),
-        content: Text(
-          '确认彻底删除用户「${user.username}」吗？\n\n'
-          '此操作不可撤销，服务端将自动：\n'
-          '• 吊销该账号全部会话并断开在线连接\n'
-          '• 清理该账号的公钥包、未投递离线密文与上传的加密附件\n'
-          '• 将其从所有已加入的群聊中移除',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(Icons.person_remove_outlined, color: cs.error),
+              const SizedBox(width: 8),
+              Expanded(child: Text(l10n.usersDeleteTitle(user.username))),
+            ],
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: cs.error,
-              foregroundColor: cs.onError,
+          content: Text(l10n.usersDeleteBody(user.username)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(l10n.commonCancel),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认彻底删除'),
-          ),
-        ],
-      ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: cs.error,
+                foregroundColor: cs.onError,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(l10n.usersDeleteConfirm),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
     try {
       await widget.controller.deleteUser(user.username);
-      _snack('账号 ${user.username} 已删除');
+      if (mounted) _snack(context.l10n.usersDeleteSuccess(user.username));
     } catch (e) {
-      _snack(friendlyAdminError(e, fallback: '删除账号失败'));
+      if (mounted) {
+        _snack(friendlyAdminError(e, fallback: context.l10n.usersDeleteFailed));
+      }
     }
   }
 
@@ -448,6 +473,7 @@ class _DashboardPageState extends State<DashboardPage> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
+          final l10n = ctx.l10n;
           Future<void> submit() async {
             if (submitting) return;
             setDialogState(() {
@@ -465,14 +491,17 @@ class _DashboardPageState extends State<DashboardPage> {
               if (ctx.mounted) {
                 setDialogState(() {
                   submitting = false;
-                  inlineError = friendlyAdminError(e, fallback: '更新用户屏幕保护策略失败');
+                  inlineError = friendlyAdminError(
+                    e,
+                    fallback: l10n.usersScreenSecFailed,
+                  );
                 });
               }
             }
           }
 
           return AlertDialog(
-            title: Text('单用户屏幕保护：${user.username}'),
+            title: Text(l10n.usersScreenSecTitle(user.username)),
             content: ConstrainedBox(
               constraints: const BoxConstraints(minWidth: 420, maxWidth: 460),
               child: Column(
@@ -480,8 +509,9 @@ class _DashboardPageState extends State<DashboardPage> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
-                    '仅对该账号生效，与服务器全局强制开关按逻辑或叠加（任一开启即生效）；保存后约 2 秒内自动推送至该用户在线客户端。',
-                    style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                    l10n.usersScreenSecDesc,
+                    style:
+                        TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
                   ),
                   const SizedBox(height: 12),
                   SwitchListTile(
@@ -490,11 +520,11 @@ class _DashboardPageState extends State<DashboardPage> {
                     onChanged: submitting
                         ? null
                         : (v) => setDialogState(() => forceSs = v),
-                    title: const Text('单独强制禁止截屏'),
+                    title: Text(l10n.usersForceScreenshotTitle),
                     subtitle: Text(
                       globalFeatures.forcePreventScreenshot
-                          ? '当前服务器已全局强制禁止截屏（此项关闭后仍受全局策略约束）'
-                          : '开启后该用户无法在客户端设置中自行关闭禁止截屏',
+                          ? l10n.usersForceScreenshotGlobalHint
+                          : l10n.usersForceScreenshotUserHint,
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),
@@ -504,11 +534,11 @@ class _DashboardPageState extends State<DashboardPage> {
                     onChanged: submitting
                         ? null
                         : (v) => setDialogState(() => forceSr = v),
-                    title: const Text('单独强制禁止录屏'),
+                    title: Text(l10n.usersForceRecordingTitle),
                     subtitle: Text(
                       globalFeatures.forcePreventScreenRecording
-                          ? '当前服务器已全局强制禁止录屏（此项关闭后仍受全局策略约束）'
-                          : '开启后该用户无法在客户端设置中自行关闭禁止录屏',
+                          ? l10n.usersForceRecordingGlobalHint
+                          : l10n.usersForceRecordingUserHint,
                       style: const TextStyle(fontSize: 12),
                     ),
                   ),
@@ -525,7 +555,7 @@ class _DashboardPageState extends State<DashboardPage> {
             actions: [
               TextButton(
                 onPressed: submitting ? null : () => Navigator.pop(ctx, false),
-                child: const Text('取消'),
+                child: Text(l10n.commonCancel),
               ),
               FilledButton(
                 onPressed: submitting ? null : submit,
@@ -535,7 +565,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         height: 16,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Text('保存并推送'),
+                    : Text(l10n.usersSaveAndPush),
               ),
             ],
           );
@@ -543,7 +573,7 @@ class _DashboardPageState extends State<DashboardPage> {
       ),
     );
     if (saved == true && mounted) {
-      _snack('已更新 ${user.username} 的单独屏幕保护策略，在线客户端将在约 2 秒内同步生效');
+      _snack(context.l10n.usersScreenSecUpdated(user.username));
     }
   }
 
@@ -560,9 +590,11 @@ class _DashboardPageState extends State<DashboardPage> {
         forcePreventScreenshot: forcePreventScreenshot,
         forcePreventScreenRecording: forcePreventScreenRecording,
       );
-      _snack('服务器功能开关已更新，在线客户端将在约 2 秒内自动同步生效');
+      if (mounted) _snack(context.l10n.policyUpdated);
     } catch (e) {
-      _snack(friendlyAdminError(e, fallback: '更新功能开关失败'));
+      if (mounted) {
+        _snack(friendlyAdminError(e, fallback: context.l10n.policyUpdateFailed));
+      }
     }
   }
 
@@ -570,40 +602,46 @@ class _DashboardPageState extends State<DashboardPage> {
     final cs = Theme.of(context).colorScheme;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            Icon(Icons.group_off_outlined, color: cs.error),
-            const SizedBox(width: 8),
-            Expanded(child: Text('解散群聊：${group.name}')),
-          ],
-        ),
-        content: Text(
-          '确认强制解散群聊「${group.name}」（共 ${group.members.length} 位成员）吗？\n'
-          '解散后将清空该群尚未投递的离线密文，并通知在线成员移除该群聊。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
+      builder: (ctx) {
+        final l10n = ctx.l10n;
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(Icons.group_off_outlined, color: cs.error),
+              const SizedBox(width: 8),
+              Expanded(child: Text(l10n.groupsDissolveTitle(group.name))),
+            ],
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: cs.error,
-              foregroundColor: cs.onError,
+          content: Text(
+            l10n.groupsDissolveBody(group.name, group.members.length),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(l10n.commonCancel),
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('确认解散'),
-          ),
-        ],
-      ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: cs.error,
+                foregroundColor: cs.onError,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(l10n.groupsDissolveConfirm),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
     try {
       await widget.controller.dissolveGroup(group.id);
-      _snack('已解散群聊「${group.name}」');
+      if (mounted) _snack(context.l10n.groupsDissolveSuccess(group.name));
     } catch (e) {
-      _snack(friendlyAdminError(e, fallback: '解散群聊失败'));
+      if (mounted) {
+        _snack(
+          friendlyAdminError(e, fallback: context.l10n.groupsDissolveFailed),
+        );
+      }
     }
   }
 
@@ -615,49 +653,52 @@ class _DashboardPageState extends State<DashboardPage> {
       final ok = await showDialog<bool>(
         context: context,
         builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setDialogState) => AlertDialog(
-            title: const Text('高级暂存队列清理'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('除了清理超过 7 天的过期记录外，你还可以强制清空尚未送达的暂存数据：'),
-                const SizedBox(height: 10),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  value: clearAllPending,
-                  onChanged: (v) =>
-                      setDialogState(() => clearAllPending = v ?? false),
-                  title: const Text('清空全部未送达的离线消息密文'),
+          builder: (ctx, setDialogState) {
+            final l10n = ctx.l10n;
+            return AlertDialog(
+              title: Text(l10n.groupsCleanupTitle),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(l10n.groupsCleanupDesc),
+                  const SizedBox(height: 10),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: clearAllPending,
+                    onChanged: (v) =>
+                        setDialogState(() => clearAllPending = v ?? false),
+                    title: Text(l10n.groupsCleanupAllPending),
+                  ),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: clearAllAttachments,
+                    onChanged: (v) =>
+                        setDialogState(() => clearAllAttachments = v ?? false),
+                    title: Text(l10n.groupsCleanupAllAttachments),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: Text(l10n.commonCancel),
                 ),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  value: clearAllAttachments,
-                  onChanged: (v) =>
-                      setDialogState(() => clearAllAttachments = v ?? false),
-                  title: const Text('清空全部暂存的加密视频与文件附件'),
+                FilledButton(
+                  style: (clearAllPending || clearAllAttachments)
+                      ? FilledButton.styleFrom(
+                          backgroundColor: cs.error,
+                          foregroundColor: cs.onError,
+                        )
+                      : null,
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: Text(l10n.groupsCleanupExecute),
                 ),
               ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                style: (clearAllPending || clearAllAttachments)
-                    ? FilledButton.styleFrom(
-                        backgroundColor: cs.error,
-                        foregroundColor: cs.onError,
-                      )
-                    : null,
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('执行清理'),
-              ),
-            ],
-          ),
+            );
+          },
         ),
       );
       if (ok != true || !mounted) return;
@@ -668,56 +709,75 @@ class _DashboardPageState extends State<DashboardPage> {
         clearAllPending: clearAllPending,
         clearAllAttachments: clearAllAttachments,
       );
+      if (!mounted) return;
       final removedOrphans =
           summary['removed_orphan_files'] ?? summary['removed_orphans'] ?? 0;
       _snack(
-        '清理完成：过期会话 ${summary['removed_sessions'] ?? 0} 条，'
-        '离线密文 ${summary['removed_pending'] ?? 0} 条，'
-        '加密附件 ${summary['removed_attachments'] ?? 0} 个，'
-        '残留附件文件 $removedOrphans 个',
+        context.l10n.groupsCleanupSummary(
+          '${summary['removed_sessions'] ?? 0}',
+          '${summary['removed_pending'] ?? 0}',
+          '${summary['removed_attachments'] ?? 0}',
+          '$removedOrphans',
+        ),
       );
     } catch (e) {
-      _snack(friendlyAdminError(e, fallback: '清理失败'));
+      if (mounted) {
+        _snack(
+          friendlyAdminError(e, fallback: context.l10n.groupsCleanupFailed),
+        );
+      }
     }
   }
 
   Future<void> _handleServiceAction(String action, {String? unit}) async {
+    final l10n = context.l10n;
     final label = switch (action) {
-      'restart' => '重启',
-      'start' => '启动',
-      'stop' => '停止',
+      'restart' => l10n.dashServiceActionRestart,
+      'start' => l10n.dashServiceActionStart,
+      'stop' => l10n.dashServiceActionStop,
       _ => action,
     };
-    final targetName = unit ?? widget.controller.activeProfile?.serviceName ?? 'chat';
+    final targetName =
+        unit ?? widget.controller.activeProfile?.serviceName ?? 'chat';
     if (action == 'stop' || action == 'restart') {
       final ok = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text('确认$label服务 ($targetName)？'),
-          content: Text(
-            action == 'stop'
-                ? '停止服务后所有聊天客户端将断开连接且无法收发消息，直到再次启动服务。'
-                : '重启服务将短暂断开当前在线的 WebSocket 连接（客户端会在数秒内自动重连）。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
+        builder: (ctx) {
+          final dl10n = ctx.l10n;
+          return AlertDialog(
+            title: Text(dl10n.dashConfirmServiceTitle(label, targetName)),
+            content: Text(
+              action == 'stop'
+                  ? dl10n.dashConfirmStopBody
+                  : dl10n.dashConfirmRestartBody,
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text('确认$label'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(dl10n.commonCancel),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(dl10n.dashConfirmServiceBtn(label)),
+              ),
+            ],
+          );
+        },
       );
       if (ok != true || !mounted) return;
     }
     try {
       await widget.controller.controlService(action, unitOverride: unit);
-      _snack('已成功$label服务：$targetName');
+      if (mounted) _snack(context.l10n.dashServiceSuccess(label, targetName));
     } catch (e) {
-      _snack(friendlyAdminError(e, fallback: '$label服务失败'));
+      if (mounted) {
+        _snack(
+          friendlyAdminError(
+            e,
+            fallback: context.l10n.dashServiceFailed(label),
+          ),
+        );
+      }
     }
   }
 
@@ -731,17 +791,31 @@ class _DashboardPageState extends State<DashboardPage> {
 
     final location = await getSaveLocation(
       suggestedName: 'chat_${hostTag}_$ts.db',
-      acceptedTypeGroups: const [
-        XTypeGroup(label: 'SQLite 数据库备份', extensions: ['db', 'sqlite']),
+      acceptedTypeGroups: [
+        XTypeGroup(
+          label: context.l10n.backupFileFilterLabel,
+          extensions: const ['db', 'sqlite'],
+        ),
       ],
     );
     if (location == null || !mounted) return;
     try {
       final bytes =
           await widget.controller.downloadDatabaseBackup(location.path);
-      _snack('数据库备份下载成功（${formatBytes(bytes)}）：${location.path}');
+      if (mounted) {
+        _snack(
+          context.l10n.backupDownloadSuccess(
+            formatBytes(bytes),
+            location.path,
+          ),
+        );
+      }
     } catch (e) {
-      _snack(friendlyAdminError(e, fallback: '备份下载数据库失败'));
+      if (mounted) {
+        _snack(
+          friendlyAdminError(e, fallback: context.l10n.backupDownloadFailed),
+        );
+      }
     }
   }
 
@@ -816,6 +890,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Widget _buildUsersTab(BuildContext context, DashboardSnapshot snap) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final busy = widget.controller.isBusy;
     final onlineTotal = snap.users.where((u) => u.online).length;
     final sessTotal =
@@ -846,7 +921,9 @@ class _DashboardPageState extends State<DashboardPage> {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    '提示：检测到远程服务器上的 ${widget.controller.activeProfile?.appDir ?? '/opt/chat'} 仍为旧版服务端代码，账号增删改密仍可正常写入数据库，但实时在线状态与免重启开关推送需将最新 server/ 目录更新至服务器后生效。',
+                    l10n.usersLegacyServerNotice(
+                      widget.controller.activeProfile?.appDir ?? '/opt/chat',
+                    ),
                     style: TextStyle(
                       fontSize: 12,
                       color: cs.onTertiaryContainer,
@@ -861,35 +938,35 @@ class _DashboardPageState extends State<DashboardPage> {
             _statCard(
               context,
               icon: Icons.people_outline,
-              label: '总注册账号',
+              label: l10n.usersStatTotal,
               value: '${snap.users.length}',
             ),
             const SizedBox(width: 12),
             _statCard(
               context,
               icon: Icons.circle,
-              label: '当前实时在线',
+              label: l10n.usersStatOnline,
               value: '$onlineTotal',
               subValue: snap.overview.liveFeaturesSupported
-                  ? 'WebSocket 活跃连接'
-                  : '需升级服务端以精确统计',
+                  ? l10n.usersStatOnlineLiveSub
+                  : l10n.usersStatOnlineLegacySub,
               accent: Colors.green,
             ),
             const SizedBox(width: 12),
             _statCard(
               context,
               icon: Icons.devices_outlined,
-              label: '有效登录会话',
+              label: l10n.usersStatSessions,
               value: '$sessTotal',
-              subValue: '30 天有效期内令牌',
+              subValue: l10n.usersStatSessionsSub,
             ),
             const SizedBox(width: 12),
             _statCard(
               context,
               icon: Icons.vpn_key_outlined,
-              label: '已上传公钥账号',
+              label: l10n.usersStatKeys,
               value: '$keysReady / ${snap.users.length}',
-              subValue: '首次登录客户端后自动上传',
+              subValue: l10n.usersStatKeysSub,
             ),
           ],
         ),
@@ -899,11 +976,11 @@ class _DashboardPageState extends State<DashboardPage> {
             SizedBox(
               width: 280,
               child: TextField(
-                decoration: const InputDecoration(
-                  hintText: '搜索用户名…',
-                  prefixIcon: Icon(Icons.search, size: 20),
+                decoration: InputDecoration(
+                  hintText: l10n.usersSearchHint,
+                  prefixIcon: const Icon(Icons.search, size: 20),
                   isDense: true,
-                  border: OutlineInputBorder(),
+                  border: const OutlineInputBorder(),
                 ),
                 onChanged: (v) => setState(() => _userSearch = v),
               ),
@@ -912,7 +989,7 @@ class _DashboardPageState extends State<DashboardPage> {
             FilledButton.icon(
               onPressed: busy ? null : _showCreateUserDialog,
               icon: const Icon(Icons.person_add_alt_1, size: 18),
-              label: const Text('创建新账号'),
+              label: Text(l10n.usersCreateBtn),
             ),
           ],
         ),
@@ -928,7 +1005,9 @@ class _DashboardPageState extends State<DashboardPage> {
                   padding: const EdgeInsets.all(36),
                   child: Center(
                     child: Text(
-                      snap.users.isEmpty ? '服务器暂无账号，请点击右上角创建' : '无匹配的用户名',
+                      snap.users.isEmpty
+                          ? l10n.usersEmptyList
+                          : l10n.usersNoSearchMatch,
                       style: TextStyle(color: cs.onSurfaceVariant),
                     ),
                   ),
@@ -953,6 +1032,11 @@ class _DashboardPageState extends State<DashboardPage> {
     bool busy,
   ) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
+    final metaLine = (u.online && u.onlineSince != null)
+        ? l10n.usersMetaCreatedOnline(u.id, u.createdAt, u.onlineSince!)
+        : l10n.usersMetaCreated(u.id, u.createdAt);
+
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
       child: Row(
@@ -1010,7 +1094,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
-                        u.online ? '在线' : '离线',
+                        u.online ? l10n.commonOnline : l10n.commonOffline,
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
@@ -1022,8 +1106,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  'ID: ${u.id} · 创建于 ${u.createdAt}'
-                  '${u.online && u.onlineSince != null ? " · 上线于 ${u.onlineSince}" : ""}',
+                  metaLine,
                   style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
               ],
@@ -1038,19 +1121,24 @@ class _DashboardPageState extends State<DashboardPage> {
                 Chip(
                   visualDensity: VisualDensity.compact,
                   avatar: Icon(
-                    u.hasKeyBundle ? Icons.verified_outlined : Icons.hourglass_empty,
+                    u.hasKeyBundle
+                        ? Icons.verified_outlined
+                        : Icons.hourglass_empty,
                     size: 15,
                     color: u.hasKeyBundle ? cs.primary : cs.outline,
                   ),
                   label: Text(
-                    u.hasKeyBundle ? '公钥已就绪' : '未初始化公钥',
+                    u.hasKeyBundle ? l10n.usersKeysReady : l10n.usersKeysNotInit,
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
                 Chip(
                   visualDensity: VisualDensity.compact,
                   label: Text(
-                    '会话 ${u.activeSessions} · 待收离线 ${u.pendingCount}',
+                    l10n.usersSessionPendingChip(
+                      u.activeSessions,
+                      u.pendingCount,
+                    ),
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
@@ -1064,7 +1152,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       color: cs.onErrorContainer,
                     ),
                     label: Text(
-                      '强制禁截屏',
+                      l10n.usersChipForceScreenshot,
                       style: TextStyle(
                         fontSize: 11.5,
                         color: cs.onErrorContainer,
@@ -1081,7 +1169,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       color: cs.onErrorContainer,
                     ),
                     label: Text(
-                      '强制禁录屏',
+                      l10n.usersChipForceRecording,
                       style: TextStyle(
                         fontSize: 11.5,
                         color: cs.onErrorContainer,
@@ -1099,23 +1187,23 @@ class _DashboardPageState extends State<DashboardPage> {
                     ? null
                     : () => _showUserScreenSecurityDialog(u, globalFeatures),
                 icon: const Icon(Icons.security_outlined, size: 17),
-                label: const Text('屏幕保护'),
+                label: Text(l10n.usersActionScreenSec),
               ),
               const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: busy ? null : () => _showResetPasswordDialog(u),
                 icon: const Icon(Icons.lock_reset, size: 17),
-                label: const Text('重置密码'),
+                label: Text(l10n.usersActionResetPwd),
               ),
               const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: busy ? null : () => _confirmKickUser(u),
                 icon: const Icon(Icons.logout, size: 17),
-                label: const Text('踢下线'),
+                label: Text(l10n.usersActionKick),
               ),
               const SizedBox(width: 8),
               IconButton(
-                tooltip: '删除该账号',
+                tooltip: l10n.usersActionDeleteTooltip,
                 color: cs.error,
                 onPressed: busy ? null : () => _confirmDeleteUser(u),
                 icon: const Icon(Icons.delete_outline),
@@ -1129,6 +1217,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Widget _buildFeaturesTab(BuildContext context, DashboardSnapshot snap) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final busy = widget.controller.isBusy;
     final showUsers = snap.features.showUsers;
     final showOnline = snap.features.showOnline;
@@ -1136,21 +1225,17 @@ class _DashboardPageState extends State<DashboardPage> {
     final forceSr = snap.features.forcePreventScreenRecording;
 
     final matrixSummary = switch ((showUsers, showOnline)) {
-      (true, true) =>
-        '当前策略：客户端可查看服务器完整成员目录并直接发起聊天，同时在成员列表、单聊与群聊中实时展示在线/离线状态。',
-      (true, false) =>
-        '当前策略：客户端可查看服务器成员目录并快捷选人发起单聊/群聊，但隐藏一切在线圆点、在线人数与上下线状态。',
-      (false, true) =>
-        '当前策略：客户端隐藏「服务器成员」入口且禁止拉取全服用户名单（防枚举），但对用户已知的单聊联系人与同群成员仍实时显示在线状态。',
-      (false, false) =>
-        '当前策略：最高隐私模式——既不公开服务器成员列表，也不向任何客户端展示在线/离线状态。',
+      (true, true) => l10n.policyMatrixBothOn,
+      (true, false) => l10n.policyMatrixUsersOnly,
+      (false, true) => l10n.policyMatrixOnlineOnly,
+      (false, false) => l10n.policyMatrixBothOff,
     };
 
     return ListView(
       padding: const EdgeInsets.all(24),
       children: [
         Text(
-          '客户端人员与在线状态策略',
+          l10n.policyTitle,
           style: Theme.of(context)
               .textTheme
               .titleLarge
@@ -1158,7 +1243,7 @@ class _DashboardPageState extends State<DashboardPage> {
         ),
         const SizedBox(height: 6),
         Text(
-          '两项功能完全独立设置，修改后运行中的服务端会在约 2 秒内通过 WebSocket 自动同步给所有在线客户端，无需重启服务。',
+          l10n.policySubtitle,
           style: TextStyle(color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 20),
@@ -1183,23 +1268,24 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
             title: Row(
               children: [
-                const Text(
-                  '显示服务器内人员列表 (show_users)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                Flexible(
+                  child: Text(
+                    l10n.policyShowUsersTitle,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Chip(
                   visualDensity: VisualDensity.compact,
-                  label: Text(showUsers ? '已开启' : '已关闭'),
+                  label: Text(
+                    showUsers ? l10n.commonEnabled : l10n.commonDisabled,
+                  ),
                 ),
               ],
             ),
-            subtitle: const Padding(
-              padding: EdgeInsets.only(top: 6),
-              child: Text(
-                '开启：客户端主页显示「服务器成员」入口，新建单聊、创建群聊及群内邀请时可直接点选成员。\n'
-                '关闭：服务端禁用 /api/users 接口（返回 403），用户只能通过手动输入对方准确用户名发起会话。',
-              ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(l10n.policyShowUsersDesc),
             ),
             value: showUsers,
             onChanged: busy ? null : (v) => _toggleFeature(showUsers: v),
@@ -1227,23 +1313,24 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
             title: Row(
               children: [
-                const Text(
-                  '显示在线状态 (show_online)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                Flexible(
+                  child: Text(
+                    l10n.policyShowOnlineTitle,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Chip(
                   visualDensity: VisualDensity.compact,
-                  label: Text(showOnline ? '已开启' : '已关闭'),
+                  label: Text(
+                    showOnline ? l10n.commonEnabled : l10n.commonDisabled,
+                  ),
                 ),
               ],
             ),
-            subtitle: const Padding(
-              padding: EdgeInsets.only(top: 6),
-              child: Text(
-                '开启：客户端在单聊头像、聊天页顶部、群成员列表中实时展示在线/离线状态（即使关闭上方成员列表，已知联系人与同群成员仍可正常看到在线状态）。\n'
-                '关闭：服务端停止推送一切 presence 上下线帧，所有客户端界面隐藏在线圆点与在线人数统计。',
-              ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(l10n.policyShowOnlineDesc),
             ),
             value: showOnline,
             onChanged: busy ? null : (v) => _toggleFeature(showOnline: v),
@@ -1255,7 +1342,9 @@ class _DashboardPageState extends State<DashboardPage> {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
             side: BorderSide(
-              color: forceSs ? cs.error.withValues(alpha: 0.5) : cs.outlineVariant,
+              color: forceSs
+                  ? cs.error.withValues(alpha: 0.5)
+                  : cs.outlineVariant,
             ),
           ),
           child: SwitchListTile(
@@ -1269,27 +1358,31 @@ class _DashboardPageState extends State<DashboardPage> {
                 color: cs.errorContainer.withValues(alpha: 0.7),
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Icon(Icons.screenshot_monitor_outlined, color: cs.onErrorContainer),
+              child: Icon(
+                Icons.screenshot_monitor_outlined,
+                color: cs.onErrorContainer,
+              ),
             ),
             title: Row(
               children: [
-                const Text(
-                  '强制禁止截屏 (force_prevent_screenshot)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                Flexible(
+                  child: Text(
+                    l10n.policyForceScreenshotTitle,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Chip(
                   visualDensity: VisualDensity.compact,
-                  label: Text(forceSs ? '已强制开启' : '未强制'),
+                  label: Text(
+                    forceSs ? l10n.commonForcedOn : l10n.commonNotForced,
+                  ),
                 ),
               ],
             ),
-            subtitle: const Padding(
-              padding: EdgeInsets.only(top: 6),
-              child: Text(
-                '开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止截屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n'
-                '关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许截屏。',
-              ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(l10n.policyForceScreenshotDesc),
             ),
             value: forceSs,
             onChanged: busy
@@ -1303,7 +1396,9 @@ class _DashboardPageState extends State<DashboardPage> {
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
             side: BorderSide(
-              color: forceSr ? cs.error.withValues(alpha: 0.5) : cs.outlineVariant,
+              color: forceSr
+                  ? cs.error.withValues(alpha: 0.5)
+                  : cs.outlineVariant,
             ),
           ),
           child: SwitchListTile(
@@ -1317,27 +1412,31 @@ class _DashboardPageState extends State<DashboardPage> {
                 color: cs.errorContainer.withValues(alpha: 0.7),
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Icon(Icons.videocam_off_outlined, color: cs.onErrorContainer),
+              child: Icon(
+                Icons.videocam_off_outlined,
+                color: cs.onErrorContainer,
+              ),
             ),
             title: Row(
               children: [
-                const Text(
-                  '强制禁止录屏 (force_prevent_screen_recording)',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                Flexible(
+                  child: Text(
+                    l10n.policyForceRecordingTitle,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Chip(
                   visualDensity: VisualDensity.compact,
-                  label: Text(forceSr ? '已强制开启' : '未强制'),
+                  label: Text(
+                    forceSr ? l10n.commonForcedOn : l10n.commonNotForced,
+                  ),
                 ),
               ],
             ),
-            subtitle: const Padding(
-              padding: EdgeInsets.only(top: 6),
-              child: Text(
-                '开启：强制本服务器下的所有客户端（Android / iOS / Windows）开启禁止录屏保护，用户无法在设置中手动关闭，除非更换其他服务器。\n'
-                '关闭：由各客户端用户在「设置 → 安全 → 屏幕隐私保护」中自行决定是否允许录屏。',
-              ),
+            subtitle: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(l10n.policyForceRecordingDesc),
             ),
             value: forceSr,
             onChanged: busy
@@ -1369,8 +1468,12 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _buildGroupsAndStorageTab(BuildContext context, DashboardSnapshot snap) {
+  Widget _buildGroupsAndStorageTab(
+    BuildContext context,
+    DashboardSnapshot snap,
+  ) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final busy = widget.controller.isBusy;
     final st = snap.storage;
     final onlineNames = {
@@ -1386,7 +1489,7 @@ class _DashboardPageState extends State<DashboardPage> {
             _statCard(
               context,
               icon: Icons.storage_outlined,
-              label: 'SQLite 数据库体积',
+              label: l10n.groupsStatDbSize,
               value: formatBytes(st.dbBytes),
               subValue: st.dbPath,
             ),
@@ -1394,25 +1497,27 @@ class _DashboardPageState extends State<DashboardPage> {
             _statCard(
               context,
               icon: Icons.mark_email_unread_outlined,
-              label: '待投递离线密文',
-              value: '${st.pendingCount} 条',
-              subValue: '占用 ${formatBytes(st.pendingBytes)}（送达 ACK 后自动删除）',
+              label: l10n.groupsStatPending,
+              value: l10n.groupsStatPendingValue(st.pendingCount),
+              subValue: l10n.groupsStatPendingSub(formatBytes(st.pendingBytes)),
             ),
             const SizedBox(width: 12),
             _statCard(
               context,
               icon: Icons.attach_file,
-              label: '加密附件暂存',
-              value: '${st.attachmentDiskFiles} 个文件',
-              subValue: '磁盘占用 ${formatBytes(st.attachmentDiskBytes)}（最长保留 7 天）',
+              label: l10n.groupsStatAttachments,
+              value: l10n.groupsStatAttachmentsValue(st.attachmentDiskFiles),
+              subValue: l10n.groupsStatAttachmentsSub(
+                formatBytes(st.attachmentDiskBytes),
+              ),
             ),
             const SizedBox(width: 12),
             _statCard(
               context,
               icon: Icons.key_outlined,
-              label: '登录令牌表记录',
-              value: '${st.sessionCount} 条',
-              subValue: '其中已过期 ${st.expiredSessionCount} 条',
+              label: l10n.groupsStatSessions,
+              value: l10n.groupsStatSessionsValue(st.sessionCount),
+              subValue: l10n.groupsStatSessionsSub(st.expiredSessionCount),
             ),
           ],
         ),
@@ -1422,19 +1527,19 @@ class _DashboardPageState extends State<DashboardPage> {
             FilledButton.tonalIcon(
               onPressed: busy ? null : () => _handleCleanup(deepPrompt: false),
               icon: const Icon(Icons.cleaning_services_outlined, size: 18),
-              label: const Text('一键清理过期缓存与孤立文件'),
+              label: Text(l10n.groupsBtnQuickCleanup),
             ),
             const SizedBox(width: 12),
             OutlinedButton.icon(
               onPressed: busy ? null : () => _handleCleanup(deepPrompt: true),
               icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-              label: const Text('高级暂存队列清理…'),
+              label: Text(l10n.groupsBtnDeepCleanup),
             ),
           ],
         ),
         const SizedBox(height: 26),
         Text(
-          '服务器群聊列表（共 ${snap.groups.length} 个）',
+          l10n.groupsListHeader(snap.groups.length),
           style: Theme.of(context)
               .textTheme
               .titleMedium
@@ -1452,7 +1557,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   padding: const EdgeInsets.all(32),
                   child: Center(
                     child: Text(
-                      '当前服务器暂无任何群组',
+                      l10n.groupsEmpty,
                       style: TextStyle(color: cs.onSurfaceVariant),
                     ),
                   ),
@@ -1483,7 +1588,9 @@ class _DashboardPageState extends State<DashboardPage> {
                                       ),
                                       const SizedBox(width: 8),
                                       Text(
-                                        '(${snap.groups[i].members.length} 人)',
+                                        l10n.groupsMemberCount(
+                                          snap.groups[i].members.length,
+                                        ),
                                         style: TextStyle(
                                           color: cs.onSurfaceVariant,
                                           fontSize: 13,
@@ -1493,8 +1600,12 @@ class _DashboardPageState extends State<DashboardPage> {
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    '群 ID: ${snap.groups[i].id} · 创建者: ${snap.groups[i].createdBy} · '
-                                    '创建于 ${snap.groups[i].createdAt} · 待投递群密文: ${snap.groups[i].pendingCount} 条',
+                                    l10n.groupsMetaLine(
+                                      snap.groups[i].id,
+                                      snap.groups[i].createdBy,
+                                      snap.groups[i].createdAt,
+                                      snap.groups[i].pendingCount,
+                                    ),
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: cs.onSurfaceVariant,
@@ -1538,7 +1649,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                 Icons.group_off_outlined,
                                 size: 17,
                               ),
-                              label: const Text('解散群聊'),
+                              label: Text(l10n.groupsDissolveBtn),
                             ),
                           ],
                         ),
@@ -1553,9 +1664,12 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Widget _buildOperationsTab(BuildContext context, DashboardSnapshot snap) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     final busy = widget.controller.isBusy;
     final ov = snap.overview;
     final serviceName = widget.controller.activeProfile?.serviceName ?? 'chat';
+    final serviceUnit =
+        serviceName.endsWith('.service') ? serviceName : '$serviceName.service';
 
     final memRatio = ov.memoryTotalBytes > 0
         ? (ov.memoryUsedBytes / ov.memoryTotalBytes).clamp(0.0, 1.0)
@@ -1572,7 +1686,7 @@ class _DashboardPageState extends State<DashboardPage> {
             _statCard(
               context,
               icon: Icons.computer,
-              label: '主机与系统',
+              label: l10n.dashStatHostOs,
               value: ov.hostname,
               subValue: ov.osPrettyName,
             ),
@@ -1580,25 +1694,27 @@ class _DashboardPageState extends State<DashboardPage> {
             _statCard(
               context,
               icon: Icons.schedule,
-              label: '系统运行时长与负载',
-              value: ov.uptimeText,
-              subValue: 'Load Average: ${ov.loadAvg}',
+              label: l10n.dashStatUptimeLoad,
+              value: translateRemoteUptime(ov.uptimeText),
+              subValue: l10n.dashStatLoadAvg(ov.loadAvg),
             ),
             const SizedBox(width: 12),
             _statCard(
               context,
               icon: Icons.memory,
-              label: '内存占用 (${(memRatio * 100).toStringAsFixed(0)}%)',
+              label: l10n.dashStatMemory((memRatio * 100).toStringAsFixed(0)),
               value: formatBytes(ov.memoryUsedBytes),
-              subValue: '总内存 ${formatBytes(ov.memoryTotalBytes)}',
+              subValue: l10n.dashStatMemorySub(
+                formatBytes(ov.memoryTotalBytes),
+              ),
             ),
             const SizedBox(width: 12),
             _statCard(
               context,
               icon: Icons.pie_chart_outline,
-              label: '磁盘占用 (${(diskRatio * 100).toStringAsFixed(0)}%)',
+              label: l10n.dashStatDisk((diskRatio * 100).toStringAsFixed(0)),
               value: formatBytes(ov.diskUsedBytes),
-              subValue: '总空间 ${formatBytes(ov.diskTotalBytes)}',
+              subValue: l10n.dashStatDiskSub(formatBytes(ov.diskTotalBytes)),
             ),
           ],
         ),
@@ -1620,9 +1736,9 @@ class _DashboardPageState extends State<DashboardPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        'systemd 服务状态与控制',
-                        style: TextStyle(
+                      Text(
+                        l10n.dashSystemdTitle,
+                        style: const TextStyle(
                           fontWeight: FontWeight.w700,
                           fontSize: 15,
                         ),
@@ -1642,14 +1758,17 @@ class _DashboardPageState extends State<DashboardPage> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '聊天后端服务 (${serviceName.endsWith('.service') ? serviceName : '$serviceName.service'})：${ov.chatServiceStatus}',
+                                  l10n.dashChatServiceLine(
+                                    serviceUnit,
+                                    ov.chatServiceStatus,
+                                  ),
                                   style: const TextStyle(
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 if (ov.chatServiceSince.isNotEmpty)
                                   Text(
-                                    '启动时间：${ov.chatServiceSince}',
+                                    l10n.dashServiceSince(ov.chatServiceSince),
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: cs.onSurfaceVariant,
@@ -1663,7 +1782,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                 ? null
                                 : () => _handleServiceAction('restart'),
                             icon: const Icon(Icons.restart_alt, size: 18),
-                            label: const Text('重启'),
+                            label: Text(l10n.dashServiceActionRestart),
                           ),
                           const SizedBox(width: 8),
                           if (!ov.chatServiceActive)
@@ -1672,7 +1791,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                   ? null
                                   : () => _handleServiceAction('start'),
                               icon: const Icon(Icons.play_arrow, size: 18),
-                              label: const Text('启动'),
+                              label: Text(l10n.dashServiceActionStart),
                             )
                           else
                             OutlinedButton.icon(
@@ -1680,7 +1799,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                   ? null
                                   : () => _handleServiceAction('stop'),
                               icon: const Icon(Icons.stop, size: 18),
-                              label: const Text('停止'),
+                              label: Text(l10n.dashServiceActionStop),
                             ),
                         ],
                       ),
@@ -1698,7 +1817,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              '反向代理服务 (nginx.service)：${ov.nginxServiceStatus}',
+                              l10n.dashNginxServiceLine(ov.nginxServiceStatus),
                               style:
                                   const TextStyle(fontWeight: FontWeight.w500),
                             ),
@@ -1711,7 +1830,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                       unit: 'nginx',
                                     ),
                             icon: const Icon(Icons.refresh, size: 18),
-                            label: const Text('重启 Nginx'),
+                            label: Text(l10n.dashRestartNginx),
                           ),
                         ],
                       ),
@@ -1735,16 +1854,16 @@ class _DashboardPageState extends State<DashboardPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        '数据库在线备份下载',
-                        style: TextStyle(
+                      Text(
+                        l10n.backupCardTitle,
+                        style: const TextStyle(
                           fontWeight: FontWeight.w700,
                           fontSize: 15,
                         ),
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        '通过 SQLite Online Backup API 在不中断聊天服务的情况下生成一致性快照，并经 SFTP 加密下载到本机（服务端不存储明文聊天记录，仅包含账号、公钥包、群关系与未投递密文）。',
+                        l10n.backupCardDesc,
                         style: TextStyle(
                           fontSize: 12,
                           color: cs.onSurfaceVariant,
@@ -1756,7 +1875,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         child: FilledButton.icon(
                           onPressed: busy ? null : _handleDownloadBackup,
                           icon: const Icon(Icons.download_outlined, size: 18),
-                          label: const Text('一键备份并下载 chat.db'),
+                          label: Text(l10n.backupDownloadBtn),
                         ),
                       ),
                     ],
@@ -1770,7 +1889,7 @@ class _DashboardPageState extends State<DashboardPage> {
         Row(
           children: [
             Text(
-              '服务运行日志 (journalctl -u $serviceName)',
+              l10n.logsHeader(serviceName),
               style: Theme.of(context)
                   .textTheme
                   .titleMedium
@@ -1778,10 +1897,10 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
             const Spacer(),
             SegmentedButton<int>(
-              segments: const [
-                ButtonSegment(value: 120, label: Text('120 行')),
-                ButtonSegment(value: 300, label: Text('300 行')),
-                ButtonSegment(value: 600, label: Text('600 行')),
+              segments: [
+                ButtonSegment(value: 120, label: Text(l10n.logsLinesLabel(120))),
+                ButtonSegment(value: 300, label: Text(l10n.logsLinesLabel(300))),
+                ButtonSegment(value: 600, label: Text(l10n.logsLinesLabel(600))),
               ],
               selected: {_logLines},
               onSelectionChanged: widget.controller.isLoadingLogs
@@ -1810,7 +1929,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       }
                     },
               icon: const Icon(Icons.refresh, size: 18),
-              label: const Text('刷新日志'),
+              label: Text(l10n.logsRefreshBtn),
             ),
             const SizedBox(width: 8),
             OutlinedButton.icon(
@@ -1820,10 +1939,10 @@ class _DashboardPageState extends State<DashboardPage> {
                       await Clipboard.setData(
                         ClipboardData(text: widget.controller.serviceLogs),
                       );
-                      _snack('已复制全部日志到剪贴板');
+                      if (context.mounted) _snack(context.l10n.logsCopied);
                     },
               icon: const Icon(Icons.copy, size: 18),
-              label: const Text('复制'),
+              label: Text(l10n.commonCopy),
             ),
           ],
         ),
@@ -1858,6 +1977,7 @@ class _DashboardPageState extends State<DashboardPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = context.l10n;
     return ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) {
@@ -1907,8 +2027,8 @@ class _DashboardPageState extends State<DashboardPage> {
                         const SizedBox(width: 5),
                         Text(
                           snap.overview.chatServiceActive
-                              ? '聊天服务运行中'
-                              : '聊天服务未运行',
+                              ? l10n.dashChatRunning
+                              : l10n.dashChatStopped,
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
@@ -1927,7 +2047,7 @@ class _DashboardPageState extends State<DashboardPage> {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Text('自动刷新', style: TextStyle(fontSize: 13)),
+                  Text(l10n.dashAutoRefresh, style: const TextStyle(fontSize: 13)),
                   Switch(
                     value: widget.controller.autoRefreshEnabled,
                     onChanged: widget.controller.setAutoRefresh,
@@ -1936,14 +2056,21 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
               const SizedBox(width: 4),
               IconButton(
-                tooltip: '立即刷新全部数据',
+                tooltip: l10n.dashRefreshAllTooltip,
                 onPressed: busy
                     ? null
                     : () async {
                         try {
                           await widget.controller.refreshSnapshot();
                         } catch (e) {
-                          _snack(friendlyAdminError(e, fallback: '刷新失败'));
+                          if (context.mounted) {
+                            _snack(
+                              friendlyAdminError(
+                                e,
+                                fallback: context.l10n.dashRefreshFailed,
+                              ),
+                            );
+                          }
                         }
                       },
                 icon: busy
@@ -1954,11 +2081,13 @@ class _DashboardPageState extends State<DashboardPage> {
                       )
                     : const Icon(Icons.refresh),
               ),
-              const SizedBox(width: 4),
+              const SizedBox(width: 6),
+              const Center(child: LanguageSwitcherButton()),
+              const SizedBox(width: 6),
               TextButton.icon(
                 onPressed: () => widget.controller.disconnect(),
                 icon: const Icon(Icons.link_off, size: 18),
-                label: const Text('断开连接'),
+                label: Text(l10n.dashDisconnect),
               ),
               const SizedBox(width: 10),
             ],
@@ -1969,35 +2098,35 @@ class _DashboardPageState extends State<DashboardPage> {
                   children: [
                     NavigationRail(
                       extended: true,
-                      minExtendedWidth: 190,
+                      minExtendedWidth: 200,
                       selectedIndex: _selectedTab,
                       onDestinationSelected: (idx) =>
                           setState(() => _selectedTab = idx),
-                      destinations: const [
+                      destinations: [
                         NavigationRailDestination(
-                          icon: Icon(Icons.people_alt_outlined),
-                          selectedIcon: Icon(Icons.people_alt),
-                          label: Text('账号管理'),
+                          icon: const Icon(Icons.people_alt_outlined),
+                          selectedIcon: const Icon(Icons.people_alt),
+                          label: Text(l10n.dashNavUsers),
                         ),
                         NavigationRailDestination(
-                          icon: Icon(Icons.tune_outlined),
-                          selectedIcon: Icon(Icons.tune),
-                          label: Text('功能开关设置'),
+                          icon: const Icon(Icons.tune_outlined),
+                          selectedIcon: const Icon(Icons.tune),
+                          label: Text(l10n.dashNavFeatures),
                         ),
                         NavigationRailDestination(
-                          icon: Icon(Icons.storage_outlined),
-                          selectedIcon: Icon(Icons.storage),
-                          label: Text('群聊与存储'),
+                          icon: const Icon(Icons.storage_outlined),
+                          selectedIcon: const Icon(Icons.storage),
+                          label: Text(l10n.dashNavGroupsStorage),
                         ),
                         NavigationRailDestination(
-                          icon: Icon(Icons.terminal_outlined),
-                          selectedIcon: Icon(Icons.terminal),
-                          label: Text('服务运维与日志'),
+                          icon: const Icon(Icons.terminal_outlined),
+                          selectedIcon: const Icon(Icons.terminal),
+                          label: Text(l10n.dashNavOpsLogs),
                         ),
                         NavigationRailDestination(
-                          icon: Icon(Icons.info_outline),
-                          selectedIcon: Icon(Icons.info),
-                          label: Text('关于'),
+                          icon: const Icon(Icons.info_outline),
+                          selectedIcon: const Icon(Icons.info),
+                          label: Text(l10n.commonAbout),
                         ),
                       ],
                     ),

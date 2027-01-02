@@ -7,6 +7,8 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 
 import 'error_utils.dart';
+import 'l10n/app_locale.dart';
+import 'l10n/remote_messages.dart';
 import 'models.dart';
 import 'profile_store.dart';
 import 'remote_agent_script.dart';
@@ -210,17 +212,13 @@ class SshAdminController extends ChangeNotifier {
   @visibleForTesting
   static void validateSafeAppDir(String value) {
     if (!value.startsWith('/') || value.length < 2 || value.endsWith('/')) {
-      throw const AdminOperationException(
-        '服务端部署目录必须为规范绝对路径（不可含 . / ..、// 或末尾斜杠）',
-      );
+      throw AdminOperationException(appL10n.sshInvalidAppDir);
     }
     final segments = value.substring(1).split('/');
     final segRe = RegExp(r'^[A-Za-z0-9_.-]+$');
     for (final seg in segments) {
       if (seg.isEmpty || seg == '.' || seg == '..' || !segRe.hasMatch(seg)) {
-        throw const AdminOperationException(
-          '服务端部署目录必须为规范绝对路径（不可含 . / ..、// 或末尾斜杠）',
-        );
+        throw AdminOperationException(appL10n.sshInvalidAppDir);
       }
     }
   }
@@ -230,7 +228,7 @@ class SshAdminController extends ChangeNotifier {
     if (value.isEmpty ||
         value.contains('..') ||
         !RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$').hasMatch(value)) {
-      throw const AdminOperationException('systemd 服务名格式不合法或包含不支持的字符');
+      throw AdminOperationException(appL10n.sshInvalidServiceName);
     }
   }
 
@@ -273,11 +271,11 @@ class SshAdminController extends ChangeNotifier {
       List<SSHKeyPair>? identities;
       if (normalizedProfile.authMode == SshAuthMode.privateKey) {
         if (normalizedProfile.privateKeyPath.isEmpty) {
-          throw const AdminOperationException('请选择本地 SSH 私钥文件');
+          throw AdminOperationException(appL10n.sshSelectPrivateKey);
         }
         final keyFile = File(normalizedProfile.privateKeyPath);
         if (!await keyFile.exists()) {
-          throw const AdminOperationException('指定的 SSH 私钥文件不存在');
+          throw AdminOperationException(appL10n.sshPrivateKeyNotFound);
         }
         final pem = await keyFile.readAsString();
         identities = SSHKeyPair.fromPem(
@@ -285,7 +283,7 @@ class SshAdminController extends ChangeNotifier {
           secret.isEmpty ? null : secret,
         );
       } else if (secret.isEmpty) {
-        throw const AdminOperationException('请输入 SSH 登录密码');
+        throw AdminOperationException(appL10n.sshEnterPassword);
       }
 
       final knownHosts = await _profileStore.loadKnownHosts();
@@ -296,9 +294,7 @@ class SshAdminController extends ChangeNotifier {
       if (savedEntry != null) {
         final sep = savedEntry.indexOf('|');
         if (sep <= 0 || sep >= savedEntry.length - 1) {
-          throw const AdminOperationException(
-            '本地已知主机指纹记录已损坏，为防止中间人攻击已拒绝连接，请核实后重置主机指纹',
-          );
+          throw AdminOperationException(appL10n.sshKnownHostEntryCorrupted);
         }
         savedKeyType = savedEntry.substring(0, sep);
         savedFingerprint = savedEntry.substring(sep + 1);
@@ -384,7 +380,7 @@ class SshAdminController extends ChangeNotifier {
             _snapshotSeq++;
             _logsSeq++;
             _autoRefreshTimer?.cancel();
-            _statusMessage = 'SSH 连接已断开';
+            _statusMessage = appL10n.sshDisconnected;
             notifyListeners();
           }
         }).catchError((_) {}),
@@ -407,7 +403,7 @@ class SshAdminController extends ChangeNotifier {
         await fetchServiceLogs(lines: _preferredLogLines);
       } catch (logErr) {
         if (!_disposed && identical(_ssh, client)) {
-          _serviceLogs = '初始读取服务日志失败：$logErr';
+          _serviceLogs = appL10n.sshInitialLogsFailed('$logErr');
         }
       }
       if (_disposed || !identical(_ssh, client)) {
@@ -459,7 +455,7 @@ class SshAdminController extends ChangeNotifier {
   }) async {
     final client = _ssh;
     if (client == null || client.isClosed) {
-      throw const AdminOperationException('当前未连接到服务器，请先建立 SSH 连接');
+      throw AdminOperationException(appL10n.sshNotConnected);
     }
     final session = await client.execute(command).timeout(timeout);
     final stdoutFuture = utf8.decoder.bind(session.stdout).join();
@@ -495,7 +491,7 @@ class SshAdminController extends ChangeNotifier {
   }) async {
     final profile = _activeProfile;
     if (profile == null) {
-      throw const AdminOperationException('尚未选择服务器配置');
+      throw AdminOperationException(appL10n.sshNoProfileSelected);
     }
     final appDir = profile.appDir;
     validateSafeAppDir(appDir);
@@ -513,7 +509,7 @@ class SshAdminController extends ChangeNotifier {
 
     final shellCmd = asServiceOwner
         ? "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
-            "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"未找到服务端 Python 虚拟环境，请确认部署路径是否正确\"}'; exit 0; fi; "
+            "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"__E2EE_VENV_NOT_FOUND__\"}'; exit 0; fi; "
             "OWNER=''; "
             "if [ \"\$(id -u)\" = '0' ]; then "
             "  if [ -d \"\$APP_DIR/data\" ]; then OWNER=\"\$(stat -c '%U' \"\$APP_DIR/data\" 2>/dev/null || true)\"; fi; "
@@ -525,7 +521,7 @@ class SshAdminController extends ChangeNotifier {
             "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" -' -- \"\$PY\"; fi; "
             "else exec \"\$PY\" -; fi"
         : "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
-            "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"未找到服务端 Python 虚拟环境，请确认部署路径是否正确\"}'; exit 0; fi; "
+            "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"__E2EE_VENV_NOT_FOUND__\"}'; exit 0; fi; "
             "exec \"\$PY\" -";
 
     final res = await _execRaw(
@@ -538,8 +534,8 @@ class SshAdminController extends ChangeNotifier {
       final errDetail = res.stderr.trim();
       throw AdminOperationException(
         errDetail.isNotEmpty
-            ? '远程执行失败：$errDetail'
-            : '远程服务器未返回结果（退出码 ${res.exitCode}）',
+            ? appL10n.sshRemoteExecFailed(errDetail)
+            : appL10n.sshRemoteNoOutput('${res.exitCode}'),
       );
     }
 
@@ -547,11 +543,14 @@ class SshAdminController extends ChangeNotifier {
     try {
       parsed = jsonDecode(trimmed) as Map<String, dynamic>;
     } catch (_) {
-      throw const AdminOperationException('远程管理脚本返回格式异常');
+      throw AdminOperationException(appL10n.sshRemoteInvalidResponse);
     }
     if (parsed['ok'] != true) {
+      final rawErr = parsed['error']?.toString();
       throw AdminOperationException(
-        parsed['error']?.toString() ?? '服务端拒绝了该管理请求',
+        rawErr != null && rawErr.isNotEmpty
+            ? translateRemoteMessage(rawErr)
+            : appL10n.sshServerRejectedRequest,
       );
     }
     return (parsed['data'] as Map<String, dynamic>?) ?? const {};
@@ -596,7 +595,7 @@ class SshAdminController extends ChangeNotifier {
       try {
         final client = _ssh;
         if (_disposed || client == null || client.isClosed) {
-          throw const AdminOperationException('当前未连接到服务器，请先建立 SSH 连接');
+          throw AdminOperationException(appL10n.sshNotConnected);
         }
         final seq = ++_snapshotSeq;
         _busyCount++;
@@ -751,7 +750,7 @@ class SshAdminController extends ChangeNotifier {
     final profile = _activeProfile;
     if (profile == null) return;
     if (!const {'restart', 'start', 'stop'}.contains(action)) {
-      throw const AdminOperationException('不支持的服务控制动作');
+      throw AdminOperationException(appL10n.sshUnsupportedServiceAction);
     }
     final unit = unitOverride ?? profile.serviceName;
     validateSafeServiceName(unit);
@@ -764,12 +763,12 @@ class SshAdminController extends ChangeNotifier {
       if ((res.exitCode ?? 0) != 0) {
         final detail = res.stderr.trim();
         if (detail.contains('a password is required')) {
-          throw const AdminOperationException(
-            '当前 SSH 账号无免密 sudo 权限，请使用 root 账号或配置免密 systemctl 权限',
-          );
+          throw AdminOperationException(appL10n.sshSudoPasswordRequired);
         }
         throw AdminOperationException(
-          '服务操作失败${detail.isNotEmpty ? "：$detail" : ""}',
+          detail.isNotEmpty
+              ? appL10n.sshServiceOpFailedDetail(detail)
+              : appL10n.sshServiceOpFailed,
         );
       }
       await Future<void>.delayed(const Duration(milliseconds: 800));
@@ -810,8 +809,8 @@ class SshAdminController extends ChangeNotifier {
       _serviceLogs = out.isNotEmpty
           ? out
           : (res.stderr.trim().isNotEmpty
-              ? '无法读取日志：${res.stderr.trim()}'
-              : '（暂无服务日志输出）');
+              ? appL10n.sshReadLogsFailed(res.stderr.trim())
+              : appL10n.sshNoLogsOutput);
     } finally {
       if (reqSeq == _logsSeq) {
         _loadingLogs = false;
@@ -825,7 +824,7 @@ class SshAdminController extends ChangeNotifier {
     return _runMutation((client, seq) async {
       final profile = _activeProfile;
       if (profile == null) {
-        throw const AdminOperationException('尚未选择服务器配置');
+        throw AdminOperationException(appL10n.sshNoProfileSelected);
       }
       final normAppDir = normalizeAppDir(profile.appDir);
       validateSafeAppDir(normAppDir);
@@ -838,9 +837,7 @@ class SshAdminController extends ChangeNotifier {
       } on AdminOperationException catch (e) {
         if (profile.username != 'root' &&
             e.toString().toLowerCase().contains('permission')) {
-          throw const AdminOperationException(
-            '当前非 root SSH 账号无权向服务端 data/.backups 目录写入备份，请使用 root 或赋予该账号 chat 组写权限',
-          );
+          throw AdminOperationException(appL10n.sshBackupPermissionDenied);
         }
         rethrow;
       }
@@ -850,7 +847,7 @@ class SshAdminController extends ChangeNotifier {
       );
       if (remotePath == null || !expectedPattern.hasMatch(remotePath)) {
         // 严禁对未通过严格路径校验的远端路径调用 sftp.remove，防止异常响应或软链引发越权/误删
-        throw const AdminOperationException('生成远程数据库快照失败（路径校验未通过）');
+        throw AdminOperationException(appL10n.sshBackupInvalidPath);
       }
       final partFile = File('$localSavePath.part');
       var downloadedBytes = 0;

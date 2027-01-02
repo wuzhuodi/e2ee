@@ -7,6 +7,8 @@ import 'package:cryptography/dart.dart' as crypto_dart;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
 
+import 'l10n/app_locale.dart';
+
 /// Signal 密钥存储层应用级加密钥匙环：仅在 Vault 解锁期间驻留内存，锁定时清零。
 class SignalStoreKeyRing {
   SignalStoreKeyRing._();
@@ -35,7 +37,7 @@ class SignalStoreKeyRing {
   static Aes256GcmSiv _requireCipher() {
     final c = _cipher;
     if (c == null) {
-      throw StateError('本地保险库未解锁，拒绝访问 Signal 密钥材料');
+      throw StateError(appL10n.errSignalVaultLocked);
     }
     return c;
   }
@@ -65,7 +67,7 @@ class SignalStoreKeyRing {
     if (stored.startsWith(_prefixV2)) {
       final raw = base64Decode(stored.substring(_prefixV2.length));
       if (raw.length < 28) {
-        throw const FormatException('Signal 密文长度无效或已损坏');
+        throw FormatException(appL10n.errSignalCiphertextInvalid);
       }
       final nonce = Uint8List.fromList(raw.sublist(0, 12));
       final ct = Uint8List.fromList(raw.sublist(12));
@@ -76,7 +78,7 @@ class SignalStoreKeyRing {
       );
       return utf8.decode(pt);
     }
-    throw const FormatException('未知的 Signal 存储格式');
+    throw FormatException(appL10n.errSignalUnknownFormat);
   }
 }
 
@@ -210,7 +212,7 @@ class SecIdentityKeyStore implements IdentityKeyStore {
   @override
   Future<IdentityKeyPair> getIdentityKeyPair() async {
     final id = await tryLoadIdentity();
-    if (id == null) throw StateError('身份密钥未初始化');
+    if (id == null) throw StateError(appL10n.errSignalIdentityNotInit);
     return id;
   }
 

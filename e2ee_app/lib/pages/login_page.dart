@@ -9,6 +9,7 @@ import '../api.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../l10n/app_locale.dart';
 import '../screen_security.dart';
 import '../update_checker.dart';
 import 'home_page.dart';
@@ -200,7 +201,7 @@ class _LoginPageState extends State<LoginPage> {
     final user = _username.text.trim();
     final pwd = _password.text;
     if (server.isEmpty) {
-      setState(() => _error = '请输入服务器地址');
+      setState(() => _error = context.l10n.loginErrEmptyServer);
       return;
     }
     final String normalizedServer;
@@ -211,11 +212,11 @@ class _LoginPageState extends State<LoginPage> {
       return;
     }
     if (user.isEmpty) {
-      setState(() => _error = '请输入用户名');
+      setState(() => _error = context.l10n.loginErrEmptyUsername);
       return;
     }
     if (pwd.isEmpty) {
-      setState(() => _error = '请输入密码');
+      setState(() => _error = context.l10n.loginErrEmptyPassword);
       return;
     }
 
@@ -237,7 +238,12 @@ class _LoginPageState extends State<LoginPage> {
     } catch (e) {
       debugPrint('登录失败: $e');
       if (!mounted) return;
-      setState(() => _error = friendlyErrorMessage(e, fallback: '登录失败，请稍后重试'));
+      setState(
+        () => _error = friendlyErrorMessage(
+          e,
+          fallback: context.l10n.loginErrFallback,
+        ),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -252,6 +258,8 @@ class _LoginPageState extends State<LoginPage> {
     }
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final l10n = context.l10n;
+    final currentLang = AppLocaleController.instance.language;
     InputDecoration field(
       String label,
       IconData icon, {
@@ -335,18 +343,76 @@ class _LoginPageState extends State<LoginPage> {
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
+                            const Spacer(),
+                            PopupMenuButton<AppLanguage>(
+                              tooltip: l10n.langSwitcherTooltip,
+                              initialValue: currentLang,
+                              onSelected: (lang) {
+                                unawaited(
+                                  AppLocaleController.instance
+                                      .setLanguage(lang),
+                                );
+                              },
+                              itemBuilder: (_) => [
+                                for (final lang in AppLanguage.values)
+                                  PopupMenuItem<AppLanguage>(
+                                    value: lang,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          lang == currentLang
+                                              ? Icons.check
+                                              : Icons.circle_outlined,
+                                          size: 16,
+                                          color: lang == currentLang
+                                              ? cs.primary
+                                              : Colors.transparent,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Text(lang.nativeName),
+                                      ],
+                                    ),
+                                  ),
+                              ],
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 6,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.language,
+                                      size: 18,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      currentLang == AppLanguage.zh
+                                          ? l10n.langShortZh
+                                          : l10n.langShortEn,
+                                      style: tt.labelMedium?.copyWith(
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                         const SizedBox(height: 22),
                         Text(
-                          '连接到你的聊天服务器',
+                          l10n.loginHeading,
                           style: tt.titleLarge?.copyWith(
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          '请使用管理员提供的服务器地址和账号。',
+                          l10n.loginSubheading,
                           style: tt.bodyMedium?.copyWith(
                             color: cs.onSurfaceVariant,
                           ),
@@ -359,13 +425,13 @@ class _LoginPageState extends State<LoginPage> {
                           keyboardType: TextInputType.url,
                           textInputAction: TextInputAction.next,
                           decoration: field(
-                            '服务器地址',
+                            l10n.loginServerLabel,
                             Icons.dns_outlined,
-                            hint: 'chat.example.com',
+                            hint: l10n.loginServerHint,
                             suffix: _recent.isEmpty
                                 ? null
                                 : PopupMenuButton<String>(
-                                    tooltip: '最近登录的服务器',
+                                    tooltip: l10n.loginRecentServersTooltip,
                                     icon: const Icon(Icons.history),
                                     onSelected: (base) {
                                       _server.text = base;
@@ -404,7 +470,7 @@ class _LoginPageState extends State<LoginPage> {
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
-                                    '当前使用明文 HTTP 连接非本机服务器，登录凭据可能被网络嗅探；公网部署请务必使用 HTTPS。',
+                                    l10n.loginInsecureHttpWarning,
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: cs.onTertiaryContainer,
@@ -421,7 +487,10 @@ class _LoginPageState extends State<LoginPage> {
                           enabled: !_loading,
                           autocorrect: false,
                           textInputAction: TextInputAction.next,
-                          decoration: field('用户名', Icons.person_outline),
+                          decoration: field(
+                            l10n.loginUsernameLabel,
+                            Icons.person_outline,
+                          ),
                         ),
                         const SizedBox(height: 16),
                         TextField(
@@ -432,10 +501,12 @@ class _LoginPageState extends State<LoginPage> {
                           enableSuggestions: false,
                           textInputAction: TextInputAction.done,
                           decoration: field(
-                            '密码',
+                            l10n.loginPasswordLabel,
                             Icons.lock_outline,
                             suffix: IconButton(
-                              tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
+                              tooltip: _obscurePassword
+                                  ? l10n.commonShowPassword
+                                  : l10n.commonHidePassword,
                               icon: Icon(
                                 _obscurePassword
                                     ? Icons.visibility_off_outlined
@@ -454,11 +525,11 @@ class _LoginPageState extends State<LoginPage> {
                         CheckboxListTile(
                           contentPadding: EdgeInsets.zero,
                           controlAffinity: ListTileControlAffinity.leading,
-                          title: const Text('自动登录'),
+                          title: Text(l10n.loginAutoLoginTitle),
                           subtitle: Text(
                             _autoLogin
-                                ? '清后台重启后自动恢复会话并进入解锁页'
-                                : '令牌不落盘，清后台或退出后立即退出登录（保留本地加密记录）',
+                                ? l10n.loginAutoLoginEnabledSubtitle
+                                : l10n.loginAutoLoginDisabledSubtitle,
                             style: tt.bodySmall,
                           ),
                           value: _autoLogin,
@@ -495,7 +566,7 @@ class _LoginPageState extends State<LoginPage> {
                                     color: cs.onPrimary,
                                   ),
                                 )
-                              : const Text('登录'),
+                              : Text(l10n.loginButton),
                         ),
                       ],
                     ),

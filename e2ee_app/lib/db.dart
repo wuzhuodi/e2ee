@@ -9,6 +9,8 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqflite_sqlcipher/sqflite.dart' as sqlcipher;
 
+import 'l10n/app_locale.dart';
+
 /// 一条持久化的聊天消息。
 class StoredMessage {
   StoredMessage({
@@ -246,7 +248,7 @@ class ChatDatabase {
           }
           if (failedIds.isNotEmpty) {
             throw StateError(
-              '旧版聊天记录重加密中断（${failedIds.length} 条记录解密失败），已回滚并保留原密钥',
+              appL10n.errDbMigrationFailed(failedIds.length),
             );
           }
         });
@@ -429,7 +431,7 @@ class _SqlCipherImpl implements _ChatDbImpl {
     required bool outgoing,
     required String text,
   }) async {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     return _db.insert('messages', {
       'peer_id': peer,
       'direction': outgoing ? 0 : 1,
@@ -444,7 +446,7 @@ class _SqlCipherImpl implements _ChatDbImpl {
     int limit = 50,
     int? beforeId,
   }) async {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     final rows = await _db.query(
       'messages',
       where: beforeId == null ? 'peer_id = ?' : 'peer_id = ? AND id < ?',
@@ -471,7 +473,7 @@ class _SqlCipherImpl implements _ChatDbImpl {
 
   @override
   Future<List<String>> getPeers() async {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     final rows = await _db.rawQuery(
       'SELECT peer_id FROM messages GROUP BY peer_id ORDER BY MAX(timestamp) DESC',
     );
@@ -480,13 +482,13 @@ class _SqlCipherImpl implements _ChatDbImpl {
 
   @override
   Future<void> deletePeerMessages(String peer) async {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     await _db.delete('messages', where: 'peer_id = ?', whereArgs: [peer]);
   }
 
   @override
   Future<void> clearAllMessages() async {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     await _db.delete('messages');
   }
 
@@ -513,12 +515,12 @@ class _FfiImpl implements _ChatDbImpl {
   bool _closed = false;
 
   Aes256GcmSiv get _activeCipher {
-    if (_closed || _cipher == null) throw StateError('数据库已锁定');
+    if (_closed || _cipher == null) throw StateError(appL10n.errDbLocked);
     return _cipher!;
   }
 
   String _tagFor(String peer) {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     return _hmacPeerTag(_peerIndexKey, peer);
   }
 
@@ -660,7 +662,7 @@ class _FfiImpl implements _ChatDbImpl {
           text = _decryptWith(cipher, ct, aad: _dbRowAadLegacy(peer, dir, ts));
         }
       } catch (e) {
-        text = '[解密失败]';
+        text = appL10n.errDbDecryptFailed;
         debugPrint('消息解密失败: $e');
       }
       return StoredMessage(
@@ -722,7 +724,7 @@ class _FfiImpl implements _ChatDbImpl {
 
   @override
   Future<void> deletePeerMessages(String peer) async {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     final tag = _tagFor(peer);
     await _db.delete(
       'messages',
@@ -733,7 +735,7 @@ class _FfiImpl implements _ChatDbImpl {
 
   @override
   Future<void> clearAllMessages() async {
-    if (_closed) throw StateError('数据库已锁定');
+    if (_closed) throw StateError(appL10n.errDbLocked);
     await _db.delete('messages');
     await _db.execute('VACUUM');
   }
@@ -859,7 +861,7 @@ String _decryptWith(
   }
   final raw = base64Decode(payloadB64);
   if (raw.length < 28) {
-    throw const FormatException('数据库密文长度无效或已损坏');
+    throw FormatException(appL10n.errDbCiphertextInvalid);
   }
   final nonce = Uint8List.fromList(raw.sublist(0, 12));
   final ct = Uint8List.fromList(raw.sublist(12));

@@ -1,0 +1,986 @@
+{
+  "@@locale": "zh",
+
+  "commonCancel": "取消",
+  "commonConfirm": "确认",
+  "commonOk": "确定",
+  "commonClose": "关闭",
+  "commonSave": "保存",
+  "commonEdit": "修改",
+  "commonCreate": "创建",
+  "commonInvite": "邀请",
+  "commonOnline": "在线",
+  "commonOffline": "离线",
+  "commonReconnecting": "重连中",
+  "commonShowPassword": "显示密码",
+  "commonHidePassword": "隐藏密码",
+  "commonMeSuffix": "{name}（我）",
+  "@commonMeSuffix": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "commonDeleteConfirm": "确认删除",
+  "commonLater": "稍后",
+  "commonCopyLink": "复制链接",
+
+  "langTitle": "选择语言",
+  "langSubtitle": "您可以随时在「设置」中更改语言",
+  "langContinue": "继续",
+  "langNameZh": "简体中文",
+  "langNameEn": "English",
+  "langSubtitleZh": "Simplified Chinese",
+  "langSubtitleEn": "英语",
+  "langShortZh": "中文",
+  "langShortEn": "EN",
+  "langSwitcherTooltip": "切换语言",
+
+  "loginHeading": "连接到你的聊天服务器",
+  "loginSubheading": "请使用管理员提供的服务器地址和账号。",
+  "loginServerLabel": "服务器地址",
+  "loginServerHint": "chat.example.com",
+  "loginRecentServersTooltip": "最近登录的服务器",
+  "loginInsecureHttpWarning": "当前使用明文 HTTP 连接非本机服务器，登录凭据可能被网络嗅探；公网部署请务必使用 HTTPS。",
+  "loginUsernameLabel": "用户名",
+  "loginPasswordLabel": "密码",
+  "loginAutoLoginTitle": "自动登录",
+  "loginAutoLoginEnabledSubtitle": "清后台重启后自动恢复会话并进入解锁页",
+  "loginAutoLoginDisabledSubtitle": "令牌不落盘，清后台或退出后立即退出登录（保留本地加密记录）",
+  "loginButton": "登录",
+  "loginErrEmptyServer": "请输入服务器地址",
+  "loginErrEmptyUsername": "请输入用户名",
+  "loginErrEmptyPassword": "请输入密码",
+  "loginErrFallback": "登录失败，请稍后重试",
+
+  "unlockTitle": "解锁本地加密数据",
+  "unlockWelcomeTitle": "欢迎与初始化设置",
+  "unlockSwitchAccount": "切换账号",
+  "unlockSubtitle": "本地聊天记录与 Signal 密钥已锁定",
+  "unlockWithBiometric": "使用生物验证解锁",
+  "unlockPinLabel": "输入 PIN 码（6~8 位数字）",
+  "unlockPinButton": "PIN 码解锁",
+  "unlockPasswordLabel": "输入本地主密码",
+  "unlockPasswordButton": "主密码解锁",
+  "unlockWaitSeconds": "请等待 {seconds} 秒后再试",
+  "@unlockWaitSeconds": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "unlockUsePassword": "改用主密码解锁",
+  "unlockUsePin": "改用 PIN 码",
+  "unlockUseBiometric": "改用生物验证",
+  "unlockForgotReset": "忘记主密码 / 重置本地数据",
+  "unlockErrEmptyPassword": "请输入本地主密码",
+  "unlockErrPinLength": "请输入 {min}~{max} 位数字 PIN 码",
+  "@unlockErrPinLength": {
+    "placeholders": {
+      "min": {
+        "type": "int"
+      },
+      "max": {
+        "type": "int"
+      }
+    }
+  },
+  "unlockErrFailedFallback": "解锁失败，请确认主密码是否正确",
+  "unlockErrPinFailedFallback": "PIN 码验证失败，请重试",
+  "unlockErrBioFailedFallback": "生物验证未通过，请改用密码解锁",
+  "unlockErrSwitchFailedFallback": "切换账号失败，请重试",
+  "unlockErrReopenFailed": "打开会话失败，本地保险库已重新锁定，请再次解锁",
+  "unlockErrResetFailedFallback": "重置本地数据失败，请重试",
+  "unlockResetTitle": "重置本地加密数据",
+  "unlockResetBody": "此操作将永久删除账号“{username}”在本机上的：\n• 本地聊天历史数据库（不保留先前群聊与私人聊天名称）\n• 自动退出已加入的所有群聊并清空未送达离线消息\n• 本地保险库主密钥与快捷解锁槽\n• 本机 Signal 身份钥与会话密钥\n\n清除后可重新设置本地主密码并正常使用（对方需重新核对你的安全码）。",
+  "@unlockResetBody": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "unlockResetConfirmLabel": "请输入“{username}”或“RESET”以确认",
+  "@unlockResetConfirmLabel": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "unlockResetConfirmButton": "确认重置",
+
+  "welcomeGreeting": "欢迎使用 {appName}",
+  "@welcomeGreeting": {
+    "placeholders": {
+      "appName": {
+        "type": "String"
+      }
+    }
+  },
+  "welcomeLoggedInWithServer": "已登录账号：{username}（{server}）",
+  "@welcomeLoggedInWithServer": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      },
+      "server": {
+        "type": "String"
+      }
+    }
+  },
+  "welcomeLoggedInUserOnly": "已登录账号：{username}",
+  "@welcomeLoggedInUserOnly": {
+    "placeholders": {
+      "username": {
+        "type": "String"
+      }
+    }
+  },
+  "welcomeIntro": "首次在此客户端使用该账号，请根据你的习惯完成以下设置（之后随时可在「设置」中调整）。",
+  "welcomeStep1Master": "1. 本地主密码",
+  "welcomeStep2Unlock": "2. 解锁与应用锁",
+  "welcomeStep3Notif": "3. 通知与更新",
+  "welcomeStep1UnlockShort": "1. 解锁与应用锁",
+  "welcomeStep2NotifShort": "2. 通知与更新",
+  "welcomePrevStep": "上一步",
+  "welcomeNextStep": "下一步",
+  "welcomeFinishButton": "完成设置并进入聊天",
+  "welcomeErrMasterMinLength": "本地主密码长度至少 {min} 位",
+  "@welcomeErrMasterMinLength": {
+    "placeholders": {
+      "min": {
+        "type": "int"
+      }
+    }
+  },
+  "welcomeErrMasterMismatch": "两次输入的本地主密码不一致",
+  "welcomeErrPinDigits": "PIN 码需为 {min}~{max} 位纯数字",
+  "@welcomeErrPinDigits": {
+    "placeholders": {
+      "min": {
+        "type": "int"
+      },
+      "max": {
+        "type": "int"
+      }
+    }
+  },
+  "welcomeErrPinMismatch": "两次输入的 PIN 码不一致",
+  "welcomeErrMasterForPin": "请输入本地主密码以启用新的 PIN 码",
+  "welcomeErrBioUnsupported": "当前设备不支持硬件生物验证，请选择主密码或 PIN 码",
+  "welcomeErrMasterForBio": "请输入本地主密码以绑定生物验证密钥",
+  "welcomeErrSaveFallback": "保存设置失败，请重试",
+  "welcomeLegacyMigrationBanner": "检测到旧版未受密码保护的本地数据，请设置本地主密码以使用 Argon2id 信封加密无缝升级迁移。",
+  "welcomeMasterPasswordBanner": "服务端仅做零明文密文转发。请设置一个本地主密码用于加密本机聊天记录与 Signal 私钥（建议使用 12 位以上密码；忘记主密码将无法解密本机历史）。",
+  "welcomeMasterPwdLabel": "设置本地主密码（至少 8 位）",
+  "welcomeMasterConfirmLabel": "确认本地主密码",
+  "welcomeUnlockMethodHeader": "日常解锁方式",
+  "welcomeUnlockMasterTitle": "本地主密码（推荐，最高安全）",
+  "welcomeUnlockMasterSubtitle": "每次解锁均输入完整主密码",
+  "welcomeUnlockPinTitle": "PIN 码快捷解锁",
+  "welcomeUnlockPinSubtitle": "6~8 位纯数字，连续输错 5 次自动回退主密码",
+  "welcomePinKeepOrResetLabel": "新 PIN 码（留空保留原 PIN，或输入 6~8 位重设）",
+  "welcomePinSetLabel": "设置 PIN 码（6~8 位数字）",
+  "welcomePinConfirmLabel": "确认 PIN 码",
+  "welcomeMasterVerifyForPinLabel": "验证本地主密码（用于加密绑定 PIN）",
+  "welcomeUnlockBioTitle": "生物验证（指纹 / 面容）",
+  "welcomeUnlockBioSupportedSubtitle": "使用系统硬件密钥库绑定生物识别快捷解锁",
+  "welcomeUnlockBioUnsupportedSubtitle": "当前设备不支持硬件绑定生物验证（仅支持 Android / iOS）",
+  "welcomeMasterVerifyForBioLabel": "验证本地主密码（用于绑定硬件生物密钥）",
+  "welcomeAppLockHeader": "应用锁策略",
+  "welcomeSkipWarmStartTitle": "热启动免验证",
+  "welcomeSkipWarmStartOnSubtitle": "从后台切回前台无需重复验证（冷启动仍需验证）",
+  "welcomeSkipWarmStartOffSubtitle": "切入后台即自动锁定，每次回到前台均需验证",
+  "welcomeBgAutoLockTimeoutTitle": "后台自动锁定超时时间",
+  "welcomeTimeoutImmediate": "立即锁定",
+  "welcomeTimeout1Min": "1 分钟",
+  "welcomeTimeout5Min": "5 分钟",
+  "welcomeTimeout15Min": "15 分钟",
+  "welcomeTimeoutNever": "从不自动锁定",
+  "welcomeNotifHeader": "消息通知",
+  "welcomeNotifTitle": "新消息本地通知",
+  "welcomeNotifSubtitle": "在后台或非当前会话收到消息时弹出隐私通知（不显示发送者与内容）",
+  "welcomeWinCloseHeader": "关闭窗口时（Windows）",
+  "welcomeWinCloseTrayTitle": "最小化到系统托盘（推荐）",
+  "welcomeWinCloseTraySubtitle": "后台保持服务器连接，可继续接收新消息通知",
+  "welcomeWinCloseExitTitle": "直接退出应用",
+  "welcomeWinCloseExitSubtitle": "完全退出进程并断开与服务器的连接",
+  "welcomeWinCloseExitWarning": "注意：直接退出应用将断开服务器连接，退出期间无法收到任何新消息通知。",
+  "welcomeUpdateHeader": "版本更新",
+  "welcomeAutoUpdateTitle": "每次启动应用自动检查更新",
+  "welcomeAutoUpdateSubtitle": "启动后自动检查 GitHub 最新正式版（排除草稿版本），有新版本时提醒",
+
+  "homeNewDm": "发起单聊",
+  "homeCreateGroup": "创建群聊",
+  "homeViewServerMembers": "查看服务器成员",
+  "homeServerMembersDisabled": "服务器管理员已关闭成员列表显示",
+  "homeServerMembersOnlineHeader": "服务器成员（{online}/{total} 在线）",
+  "@homeServerMembersOnlineHeader": {
+    "placeholders": {
+      "online": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "homeServerMembersCountHeader": "服务器成员（共 {total} 人）",
+  "@homeServerMembersCountHeader": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "homeRefreshMembersTooltip": "刷新成员列表",
+  "homeRefreshMembersFailed": "刷新成员列表失败",
+  "homeLoadingMembers": "正在加载成员列表…",
+  "homeOfflineMembersHint": "当前未连接服务器，连接后可查看成员列表",
+  "homeNewChatTitle": "新聊天",
+  "homePeerUsernameLabel": "对方用户名",
+  "homeSelectFromMembers": "从服务器成员选择：",
+  "homeErrEmptyPeer": "请输入对方用户名",
+  "homeCreateGroupTitle": "创建加密群聊",
+  "homeGroupNameLabel": "群名称",
+  "homeGroupNameHint": "例如：测试群",
+  "homeGroupMembersLabel": "成员用户名（逗号或空格分隔）",
+  "homeGroupMembersHint": "例如：2, 3（自动包含自己）",
+  "homePickServerMembers": "点选服务器成员：",
+  "homeErrEmptyGroupName": "请填写群名称",
+  "homeErrEmptyGroupMembers": "请至少填写一位其他成员用户名",
+  "homeErrCreateGroupFallback": "创建群聊失败，请检查网络或成员用户名",
+  "homeYesterdayTime": "昨天 {time}",
+  "@homeYesterdayTime": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "homeConnectedSemantic": "已连接服务器",
+  "homeDisconnectedSemantic": "未连接服务器",
+  "homeConnectedTooltip": "服务器已连接",
+  "homeDisconnectedTooltip": "服务器未连接",
+  "homeServerMembersTooltip": "服务器成员",
+  "homeLockNowTooltip": "立即锁定",
+  "homeRefreshGroupsAndMembersTooltip": "刷新群组与成员",
+  "homeRefreshGroupsTooltip": "刷新群组",
+  "homeReconnectTooltip": "重新连接",
+  "homeRefreshFailedFallback": "刷新失败，请检查网络后重试",
+  "homeSettingsTooltip": "设置",
+  "homeSearchHint": "搜索会话",
+  "homeClearSearchTooltip": "清空搜索",
+  "homeUpgradeRequiredFallback": "当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用",
+  "homeCheckUpdateButton": "检查更新",
+  "homeAuthExpiredFallback": "登录已过期，请重新登录",
+  "homeReloginButton": "重新登录",
+  "homeBannerKicked": "该账号已在其他设备登录（点此重新接管）",
+  "homeBannerReconnecting": "连接已断开，正在重连（点此重试）",
+  "homeBannerOffline": "未连接到服务器（点此重试）",
+  "homeNoMatchingChats": "没有匹配的会话",
+  "homeNoChatsWithMembers": "暂无会话，可点击右上角成员图标或右下角 + 开始聊天",
+  "homeNoChatsDefault": "暂无会话，点右下角 + 开始单聊或群聊",
+  "homeKeyChangedTooltip": "对方安全码已变更，待核对",
+  "homeUnreadSemantic": "{count} 条未读消息",
+  "@homeUnreadSemantic": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "homeNewChatFabTooltip": "新建单聊或群聊",
+  "homeSelectChatPlaceholder": "选择会话或发起聊天",
+
+  "chatSendFailedFallback": "消息发送失败，请稍后重试",
+  "chatAttachImageTitle": "发送图片",
+  "chatAttachImageSubtitle": "相册 / 拍照 / 本地图片",
+  "chatAttachVideoTitle": "发送视频",
+  "chatAttachVideoSubtitle": "端到端加密传输，上限 50 MB",
+  "chatAttachFileTitle": "发送文件",
+  "chatAttachFileSubtitle": "任意文档/压缩包等，端到端加密，上限 50 MB",
+  "chatPickVideoGallery": "从相册选择视频",
+  "chatPickImageGallery": "从相册选择图片",
+  "chatRecordVideo": "拍摄视频",
+  "chatTakePhoto": "拍照",
+  "chatPickImageFailedFallback": "选择图片失败，请检查相册或相机权限",
+  "chatProcessImageFailedFallback": "图片处理失败，请换一张图片重试",
+  "chatVideoTypeLabel": "视频",
+  "chatPickVideoFailedFallback": "选择视频失败，请检查相册或相机权限",
+  "chatErrEmptyVideo": "视频文件为空",
+  "chatErrVideoTooLarge": "视频超过 50 MB 上限，请选择更小的视频",
+  "chatReadVideoFailedFallback": "读取视频失败，请重新选择",
+  "chatPickFileFailedFallback": "选择文件失败，请重试",
+  "chatErrEmptyFile": "文件为空",
+  "chatErrFileTooLarge": "文件超过 50 MB 上限",
+  "chatReadFileFailedFallback": "读取文件失败，请检查文件是否完整",
+  "chatSafetyNumberChangedTitle": "安全码已变更",
+  "chatSafetyNumberChangedBody": "用户 \"{peer}\" 的安全码发生了变更。这可能是对方更换了设备，也可能是有人试图冒充（中间人攻击）。",
+  "@chatSafetyNumberChangedBody": {
+    "placeholders": {
+      "peer": {
+        "type": "String"
+      }
+    }
+  },
+  "chatSafetyNumberVerifyHint": "请通过当面、电话等可信渠道，与对方核对下面的 60 位安全码：",
+  "chatTrustNewKeyButton": "已核对，信任新钥",
+  "chatTrustedNewKeySnack": "已信任新安全码",
+  "chatKeyChangedAgainSnack": "对方安全码再次发生变更，请重新核对",
+  "chatConfirmNewKeyFailedFallback": "确认新安全码失败，请稍后重试",
+  "chatCancelledNotSentSnack": "已取消，未发送消息",
+  "chatSafetyNumberTitle": "与 {peer} 的安全码",
+  "@chatSafetyNumberTitle": {
+    "placeholders": {
+      "peer": {
+        "type": "String"
+      }
+    }
+  },
+  "chatSafetyNumberFailedFallback": "暂时无法查看安全码，请先发送一条消息建立连接",
+  "chatGroupInfoHeaderOnline": "{name}（{total} 人，{online} 人在线）",
+  "@chatGroupInfoHeaderOnline": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "total": {
+        "type": "int"
+      },
+      "online": {
+        "type": "int"
+      }
+    }
+  },
+  "chatGroupInfoHeaderCount": "{name}（{total} 人）",
+  "@chatGroupInfoHeaderCount": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "chatViewSafetyNumberTooltip": "查看安全码",
+  "chatLeaveGroupButton": "退出群聊",
+  "chatLeaveGroupFailedFallback": "退出群聊失败，请检查网络后重试",
+  "chatInviteMemberTitle": "邀请新成员",
+  "chatInvitedMemberSnack": "已邀请 {name} 加入群聊",
+  "@chatInvitedMemberSnack": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "chatInviteMemberFailedFallback": "邀请成员失败，请确认用户名是否正确",
+  "chatPreviewOpenedSnack": "已打开预览: {fileName}",
+  "@chatPreviewOpenedSnack": {
+    "placeholders": {
+      "fileName": {
+        "type": "String"
+      }
+    }
+  },
+  "chatPreviewFailedUseSaveAsSnack": "无法预览，请使用「另存为」保存文件",
+  "chatSecurityNoticeTitle": "安全提示",
+  "chatDangerousFileBody": "文件「{fileName}」属于可执行程序或脚本类型，可能包含恶意代码。\n为保障设备安全，应用不会直接运行该文件。确认要将其保存到本地吗？",
+  "@chatDangerousFileBody": {
+    "placeholders": {
+      "fileName": {
+        "type": "String"
+      }
+    }
+  },
+  "chatSaveAnywayButton": "仍然另存为",
+  "chatFileTypeLabel": "文件",
+  "chatSavedToPathSnack": "已保存到: {path}",
+  "@chatSavedToPathSnack": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "chatOpenFolderAction": "打开所在目录",
+  "chatErrLargeFileExportUnsupported": "当前设备不支持大文件流式导出，请升级应用版本",
+  "chatChooseSaveLocationTitle": "选择文件保存位置",
+  "chatSavedFileSnack": "已保存文件: {fileName}",
+  "@chatSavedFileSnack": {
+    "placeholders": {
+      "fileName": {
+        "type": "String"
+      }
+    }
+  },
+  "chatDownloadDecryptFailedFallback": "文件下载或解密失败，请稍后重试",
+  "chatGalleryNoPermissionVideo": "未获得相册权限，无法保存视频",
+  "chatVideoSavedToGallery": "视频已保存到系统相册",
+  "chatSaveVideoFailedFallback": "保存视频到相册失败，请检查相册权限和存储空间",
+  "chatEncryptedVideoLabel": "加密视频",
+  "chatEncryptedFileLabel": "加密文件",
+  "chatEncryptedMediaSubtitle": "{type} · {size}",
+  "@chatEncryptedMediaSubtitle": {
+    "placeholders": {
+      "type": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "chatPlayButton": "播放",
+  "chatOpenButton": "打开",
+  "chatSaveAsButton": "另存为",
+  "chatSaveToGalleryButton": "保存到相册",
+  "chatDecryptSaveAsButton": "解密另存为",
+  "chatGroupSubtitleOnline": "{total} 位成员（{online} 人在线） · 端到端加密",
+  "@chatGroupSubtitleOnline": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "online": {
+        "type": "int"
+      }
+    }
+  },
+  "chatGroupSubtitleCount": "{total} 位成员 · 端到端加密",
+  "@chatGroupSubtitleCount": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "chatPeerSubtitle": "{status} · 端到端加密",
+  "@chatPeerSubtitle": {
+    "placeholders": {
+      "status": {
+        "type": "String"
+      }
+    }
+  },
+  "chatGroupMembersTooltip": "群成员与安全码",
+  "chatSafetyNumberTooltip": "安全码",
+  "chatCloseChatTooltip": "关闭会话",
+  "chatBannerDisconnected": "当前已断线，重连后才能发送消息（点此重试）",
+  "chatGroupKeyChangedBanner": "群成员 {member} 安全码已变更，需核对后信任",
+  "@chatGroupKeyChangedBanner": {
+    "placeholders": {
+      "member": {
+        "type": "String"
+      }
+    }
+  },
+  "chatPeerKeyChangedBanner": "对方安全码已变更，需核对后信任",
+  "chatVerifyButton": "核对",
+  "chatLoadEarlierMessages": "加载更早消息",
+  "chatPendingImageReady": "{size} · 点击发送按钮发送",
+  "@chatPendingImageReady": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "chatCancelImageTooltip": "取消图片",
+  "chatPendingAttachmentReady": "{kind} · {size} · 点击发送按钮加密发送",
+  "@chatPendingAttachmentReady": {
+    "placeholders": {
+      "kind": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "chatCancelAttachmentTooltip": "取消附件",
+  "chatAttachTooltip": "发送图片/视频/文件",
+  "chatInputHint": "输入消息",
+  "chatSendTooltip": "发送",
+  "chatSaveImageTooltip": "保存图片",
+  "chatGalleryNoWritePermissionImage": "未获得相册写入权限，无法保存图片",
+  "chatImageSavedToGallery": "已保存到系统相册",
+  "chatImageTypeLabel": "图片",
+  "chatSaveImageUnsupportedPlatform": "当前平台暂不支持保存图片",
+  "chatSaveImageFailedFallback": "保存图片失败，请检查相册权限和存储空间",
+  "chatVideoPlayError": "无法播放该视频，可能是格式暂不支持或文件已损坏",
+  "chatRecordingPrivacyOverlay": "检测到正在录屏或投屏，已自动隐藏聊天内容",
+  "chatDefaultGroupTitle": "群聊",
+
+  "settingsTitle": "设置",
+  "settingsAccountSection": "用户名与服务器",
+  "settingsSecuritySection": "安全",
+  "settingsNotificationsSection": "通知",
+  "settingsAboutSection": "关于",
+  "settingsLanguage": "语言",
+  "settingsLanguageDialogTitle": "选择语言",
+  "settingsForceScreenshotBlocked": "当前服务器管理员已强制开启禁止截屏，无法手动关闭",
+  "settingsForceRecordingBlocked": "当前服务器管理员已强制开启禁止录屏，无法手动关闭",
+  "settingsScreenSecurityFailed": "当前系统未能应用屏幕保护策略，请检查系统权限或版本",
+  "settingsRecordingSecurityFailed": "当前系统未能应用录屏保护策略，请检查系统权限或版本",
+  "settingsPreventScreenshotEnabled": "已开启禁止截屏保护",
+  "settingsPreventScreenshotDisabled": "已关闭禁止截屏保护",
+  "settingsPreventRecordingEnabled": "已开启禁止录屏保护",
+  "settingsPreventRecordingDisabled": "已关闭禁止录屏保护",
+  "settingsVerifyMasterPwdTitle": "验证本地主密码",
+  "settingsMasterPwdLabel": "本地主密码",
+  "settingsSwitchedToMaster": "已切换为本地主密码解锁",
+  "settingsSwitchedToPin": "已切换为 PIN 码解锁（连续输错 5 次自动回退主密码）",
+  "settingsBioUnsupportedDevice": "当前设备不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码",
+  "settingsSwitchedToBio": "已切换为硬件绑定生物验证解锁",
+  "settingsErrCurrentMasterEmpty": "请输入当前本地主密码",
+  "settingsErrSetPinFallback": "设置 PIN 码失败，请重试",
+  "settingsEditPinTitle": "修改 PIN 码",
+  "settingsEnablePinTitle": "启用 PIN 码快捷解锁",
+  "settingsPinDialogInfo": "需先验证本地主密码。PIN 码要求 6~8 位数字，连续输错 5 次将自动失效并回退主密码。",
+  "settingsNewPinLabel": "新 PIN 码（6~8 位数字）",
+  "settingsConfirmPinLabel": "确认 PIN 码",
+  "settingsPinSavedSnack": "PIN 码已设置",
+  "settingsDisablePinTitle": "停用并删除 PIN 码",
+  "settingsDisablePinBody": "确定停用并永久删除已配置的 PIN 快捷解锁槽位吗？之后将改用主密码或生物验证解锁。",
+  "settingsPinDisabledSnack": "已停用并删除 PIN 码解锁",
+  "settingsDisablePinFailedFallback": "删除 PIN 码失败，请重试",
+  "settingsVerifyMasterForBioTitle": "验证主密码以启用生物验证",
+  "settingsEnableBioFailedFallback": "启用生物验证失败，请重试",
+  "settingsDisableBioTitle": "停用并删除生物验证",
+  "settingsDisableBioBody": "确定停用生物验证并清除硬件密钥槽位吗？之后将改用本地主密码或 PIN 码解锁。",
+  "settingsBioDisabledSnack": "已停用并删除硬件生物解锁",
+  "settingsDisableBioFailedFallback": "停用生物验证失败，请重试",
+  "settingsErrNewMasterMinLength": "新密码长度至少 {min} 位",
+  "@settingsErrNewMasterMinLength": {
+    "placeholders": {
+      "min": {
+        "type": "int"
+      }
+    }
+  },
+  "settingsErrNewMasterMismatch": "两次输入的新密码不一致",
+  "settingsErrChangeMasterFallback": "修改主密码失败，请检查当前密码",
+  "settingsChangeMasterTitle": "修改本地主密码",
+  "settingsChangeMasterInfo": "修改主密码仅重新加密本地主密钥信封，无需重写聊天记录与 Signal 会话。",
+  "settingsCurrentMasterLabel": "当前本地主密码",
+  "settingsNewMasterLabel": "新本地主密码（至少 8 位）",
+  "settingsConfirmNewMasterLabel": "确认新本地主密码",
+  "settingsMasterChangedSnack": "本地主密码已修改，原 PIN/生物快捷解锁已自动重置",
+  "settingsAutoLockDialogTitle": "自动锁定超时时间",
+  "settingsAutoLockImmediate": "切后台立即锁定",
+  "settingsAutoLock5MinDefault": "5 分钟（默认）",
+  "settingsAutoLockNeverPureWarm": "从不自动锁定（纯热启动免验）",
+  "settingsAutoLockSeconds": "{seconds} 秒",
+  "@settingsAutoLockSeconds": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "settingsWipeTitle": "清除本地聊天记录与密钥",
+  "settingsWipeBody": "此操作将永久物理删除本机上的：\n• 全部聊天历史数据库（不保留先前群聊与私人聊天名称）\n• 自动退出已加入的所有群聊并清空服务端未送达消息\n• 本地保险库主密钥与快捷解锁槽\n• 全部 Signal 身份钥与会话密钥\n\n操作不可恢复，删除后对方需重新核对你的 60 位安全码。确定继续吗？",
+  "settingsWipeConfirmButton": "确认彻底清除",
+  "settingsVerifyMasterForWipeTitle": "请输入本地主密码以确认清除",
+  "settingsWipeVerifyFailedFallback": "主密码验证失败，已取消清除",
+  "settingsWinExitConfirmTitle": "确认关闭窗口时直接退出？",
+  "settingsWinExitConfirmBody": "开启后，点击窗口关闭按钮将完全退出应用并断开与服务器的连接，退出期间将无法收到任何新消息通知。\n\n如需在后台继续接收通知，请选择「最小化到系统托盘」。",
+  "settingsWinExitConfirmButton": "确认，我知道无法收到通知",
+  "settingsWinCloseToTraySnack": "关闭窗口时将最小化到系统托盘",
+  "settingsWinCloseExitSnack": "关闭窗口时将直接退出应用",
+  "settingsAutoUpdateEnabledSnack": "已开启每次启动自动检查更新",
+  "settingsAutoUpdateDisabledSnack": "已关闭启动自动检查更新",
+  "settingsUpdateDefaultSubtitle": "仅检查 GitHub 最新正式版（Latest），排除草稿版本",
+  "settingsUpdateCheckingSubtitle": "正在连接 GitHub 检查最新正式版…",
+  "settingsUpdateFoundSubtitle": "发现新版本 v{version}，点击查看详情",
+  "@settingsUpdateFoundSubtitle": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsUpdateLatestSubtitle": "当前已是最新版本（v{version}）",
+  "@settingsUpdateLatestSubtitle": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsUnlockMethodMasterShort": "本地主密码",
+  "settingsUnlockMethodPinShort": "PIN 码",
+  "settingsUnlockMethodBioShort": "生物验证",
+  "settingsSecuritySummary": "解锁方式：{method} · 应用锁 · 本地数据",
+  "@settingsSecuritySummary": {
+    "placeholders": {
+      "method": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsNotifEnabledShort": "新消息通知已开启",
+  "settingsNotifDisabledShort": "新消息通知已关闭",
+  "settingsWinTrayShort": "关闭窗口最小化到托盘",
+  "settingsWinExitShort": "关闭窗口直接退出",
+  "settingsAccountInfoHeader": "账号信息",
+  "settingsUsernameLabel": "用户名",
+  "settingsCurrentServerLabel": "当前服务器",
+  "settingsCopyServerTooltip": "复制服务器地址",
+  "settingsServerCopiedSnack": "已复制服务器地址",
+  "settingsConnectionStatusLabel": "连接状态",
+  "settingsServerPolicyLabel": "服务器功能策略",
+  "settingsServerPolicySyncing": "正在同步服务器功能开关…",
+  "settingsServerPolicyOffline": "连接服务器后自动同步",
+  "settingsServerPolicySummary": "成员列表：{users} · 在线状态：{online} · 强制防截屏：{screenshot} · 强制防录屏：{recording}（由服务器管理员设置）",
+  "@settingsServerPolicySummary": {
+    "placeholders": {
+      "users": {
+        "type": "String"
+      },
+      "online": {
+        "type": "String"
+      },
+      "screenshot": {
+        "type": "String"
+      },
+      "recording": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsPolicyEnabled": "已开启",
+  "settingsPolicyDisabled": "已关闭",
+  "settingsPolicyForced": "已强制",
+  "settingsPolicyNotForced": "未强制",
+  "settingsKeyIsolationTitle": "本地密钥隔离",
+  "settingsKeyIsolationSubtitle": "本机保险库、Signal 身份钥与聊天记录按「服务器 + 用户名」独立存储，不同服务器的同名账号使用不同密钥",
+  "settingsLogoutTitle": "登出",
+  "settingsLogoutSubtitle": "仅退出登录并锁定内存密钥，保留本地加密记录",
+  "settingsAppLockHeader": "应用锁",
+  "settingsSkipWarmStartOnSubtitle": "从后台切回前台无需重新验证（冷启动仍需验证，因密钥绝不明文落盘）",
+  "settingsSkipWarmStartOffSubtitle": "从后台切回前台与冷启动均需重新验证",
+  "settingsAutoLockTimeoutTitle": "自动锁定超时时间",
+  "settingsAutoLockTimeoutOnSubtitle": "长时间停留在后台时的兜底自动锁定时间",
+  "settingsAutoLockTimeoutOffSubtitle": "热启动已强制锁定，无需超时设置",
+  "settingsLockNowSubtitle": "立刻清除内存密钥与敏感缓存并关闭本地数据库",
+  "settingsScreenPrivacyHeader": "屏幕隐私保护",
+  "settingsForceBothBanner": "当前服务器管理员已强制开启禁止截屏与禁止录屏，无法手动关闭；如需恢复自主设置，请登出并更换其他服务器。",
+  "settingsForceScreenshotOnlyBanner": "当前服务器管理员已强制开启禁止截屏，无法手动关闭（禁止录屏仍可自主调节）；如需解除强制锁定，请登出并更换其他服务器。",
+  "settingsForceRecordingOnlyBanner": "当前服务器管理员已强制开启禁止录屏，无法手动关闭（禁止截屏仍可自主调节）；如需解除强制锁定，请登出并更换其他服务器。",
+  "settingsPreventScreenshotTitle": "禁止截屏",
+  "settingsPreventScreenshotForcedSub": "已由当前服务器管理员强制锁定开启（更换服务器前不可关闭）",
+  "settingsPreventScreenshotCoupledSub": "阻止系统截屏与任务切换器缩略图；系统层与防录屏联动，两项均关闭时才允许捕获",
+  "settingsPreventScreenshotIosSub": "启用硬件级防截屏保护（截屏将显示为空白/黑屏）",
+  "settingsPreventRecordingTitle": "禁止录屏",
+  "settingsPreventRecordingForcedSub": "已由当前服务器管理员强制锁定开启（更换服务器前不可关闭）",
+  "settingsPreventRecordingCoupledSub": "阻止系统录屏与屏幕捕获（在支持的系统上同时启用实时录屏遮罩）",
+  "settingsPreventRecordingIosSub": "检测到系统录屏或 AirPlay 投屏时自动全屏遮蔽聊天内容",
+  "settingsUnlockMethodHeader": "解锁方式",
+  "settingsUnlockMasterDefaultTitle": "本地主密码（默认，最高安全）",
+  "settingsPinEnabledSubtitle": "已启用（6~8 位数字，连错 5 次自动回退主密码）",
+  "settingsPinNotSetSubtitle": "未设置，点击启用",
+  "settingsDisableAndDelete": "停用并删除",
+  "settingsBioHardwareTitle": "生物验证（硬件密钥绑定）",
+  "settingsBioUnsupportedSubtitle": "当前设备不支持硬件绑定生物密钥（仅支持 Android Keystore / iOS Keychain）",
+  "settingsBioEnabledSubtitle": "已启用（新增或删除指纹/面容时由系统自动失效）",
+  "settingsBioAvailableSubtitle": "可用，点击验证主密码后绑定系统硬件密钥",
+  "settingsChangeMasterTitleTile": "修改本地解锁主密码",
+  "settingsChangeMasterSubtitle": "仅重包主密钥信封，无需重写聊天记录",
+  "settingsLocalDataHeader": "本地数据",
+  "settingsWipeSubtitle": "危险操作：删除本地数据库与密钥、退出所有群聊且不保留会话列表",
+  "settingsWinCloseHeader": "关闭窗口时",
+  "settingsWinTrayTitle": "最小化到系统托盘",
+  "settingsWinTraySubtitle": "后台保持连接，可继续收到新消息通知（推荐）",
+  "settingsWinExitTitle": "直接退出应用",
+  "settingsWinExitSubtitle": "完全退出并断开连接，退出后无法收到通知",
+  "settingsAppInfoHeader": "应用信息",
+  "settingsAppNameLabel": "应用名称",
+  "settingsVersionLabel": "版本号",
+  "settingsCopyrightLabel": "版权所有",
+  "settingsUpdatesHeader": "版本更新",
+  "settingsAutoUpdateSubtitle": "每次打开应用时自动检查 GitHub 最新正式版，有新版本时弹窗提醒",
+  "settingsCheckUpdateTitle": "检查更新",
+
+  "updateErrGitHubUnavailable": "GitHub 服务暂时不可用，请稍后再试",
+  "updateErrFetchFailed": "获取版本更新信息失败，请稍后重试",
+  "updateErrInvalidFormat": "版本信息格式异常，请稍后重试",
+  "updateErrTimeout": "连接 GitHub 检查更新超时，请稍后重试",
+  "updateErrTls": "连接 GitHub 安全校验失败，请检查网络环境",
+  "updateErrNetwork": "无法连接 GitHub 检查更新，请检查网络连接",
+  "updateErrParseFailed": "解析版本更新信息失败，请稍后重试",
+  "updateErrGeneric": "检查更新失败，请稍后重试",
+  "updateErrRateLimited": "检查更新过于频繁，请稍后再试",
+  "updateDialogTitle": "发现新版本 v{version}",
+  "@updateDialogTitle": {
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "updateDialogVersionLine": "当前版本：v{current}  ->  最新正式版：v{latest}",
+  "@updateDialogVersionLine": {
+    "placeholders": {
+      "current": {
+        "type": "String"
+      },
+      "latest": {
+        "type": "String"
+      }
+    }
+  },
+  "updateDialogVersionLineWithDate": "当前版本：v{current}  ->  最新正式版：v{latest}（{date}）",
+  "@updateDialogVersionLineWithDate": {
+    "placeholders": {
+      "current": {
+        "type": "String"
+      },
+      "latest": {
+        "type": "String"
+      },
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "updateDialogDefaultBody": "请前往 GitHub Release 页面查看详情并下载安装包。",
+  "updateLinkCopiedSnack": "已复制下载页面链接到剪贴板",
+  "updateGoDownloadButton": "前往下载",
+  "updateUntrustedUrlSnack": "已拦截不受信任的更新下载链接",
+  "updateOpenBrowserFailedCopiedSnack": "无法直接打开浏览器，已将下载链接复制到剪贴板",
+  "updateCheckingSnack": "正在检查最新版本...",
+  "updateNoNewerReleaseSnack": "暂未检测到更新的正式版，请前往发布页获取最新版",
+  "updateOpenReleasesAction": "打开发布页",
+  "updateCheckFailedOpenReleasesSnack": "检查更新失败，请前往 GitHub 发布页手动下载最新版",
+
+  "errGenericFallback": "操作失败，请稍后重试",
+  "errHttp400": "输入内容有误，请检查后重试",
+  "errHttp401": "用户名或密码错误，或登录已过期，请重新登录",
+  "errHttp403": "当前没有权限执行此操作",
+  "errHttp404": "未找到目标账号、群聊或文件",
+  "errHttp409": "操作冲突，请刷新后重试",
+  "errHttp413": "文件过大，超出服务器允许的上限",
+  "errHttp426": "当前服务器已开启强制屏幕保护，请升级 Qivern 至最新版本后再使用",
+  "errHttp429": "操作过于频繁，请稍后再试",
+  "errHttp5xx": "服务器暂时不可用，请稍后再试",
+  "errTimeout": "连接服务器超时，请检查网络、服务器地址或本地网络权限",
+  "errTls": "安全连接建立失败，请检查服务器 HTTPS 证书配置",
+  "errNetwork": "无法连接到服务器，请检查网络连接或服务器地址",
+  "errWebSocket": "与服务器的实时连接已断开，请检查网络后重试",
+  "errFileSystem": "读取或保存本地文件失败，请检查存储空间和文件权限",
+  "errGalDenied": "未获得相册权限，请在系统设置中开启后重试",
+  "errGalNoSpace": "设备存储空间不足，无法保存到相册",
+  "errGalUnsupported": "暂不支持将该格式保存到系统相册",
+  "errGalGeneric": "保存到相册失败，请稍后重试",
+  "errFormat": "数据格式异常，无法处理",
+  "errArgument": "输入内容不符合要求，请检查后重试",
+  "errSignalUntrustedIdentity": "对方安全码已变更，请先核对安全码",
+  "errSignalInvalidMessage": "本地密钥或数据校验失败，请确认密码正确或重置本地数据",
+  "errSignalSessionInvalid": "加密会话已失效，请稍后重试或重新建立连接",
+  "errSignalGeneric": "消息加解密失败，请稍后重试",
+  "errCameraDenied": "未获得相机权限，请在系统设置中允许访问相机",
+  "errPhotoDenied": "未获得相册权限，请在系统设置中允许访问相册",
+  "errAuthCanceled": "已取消生物识别验证",
+  "errAuthLockout": "生物识别失败次数过多已暂时锁定，请稍后再试或使用本地主密码",
+  "errAuthFailed": "生物验证未通过或已取消",
+  "errKeyInvalidated": "检测到设备生物特征已变更，请使用本地主密码解锁",
+  "errBiometricUnsupported": "当前设备不支持硬件生物验证，请使用主密码或 PIN 码",
+  "errInvalidAttachmentId": "无效的附件标识",
+  "errInvalidServerUrl": "服务器地址格式无效",
+  "errUnsupportedUrlScheme": "仅支持 https:// 或本地局域网 http:// 地址",
+  "errPublicServerMustHttps": "公网服务器必须使用 https:// 加密连接",
+  "errAttachmentExceedsMemoryDownload": "附件体积超出内存下载安全上限，请使用流式下载",
+  "errAttachmentExceedsMemoryDecrypt": "附件体积超出内存解密安全上限，请使用流式文件下载解密",
+  "errAttachmentInvalidChunkHeader": "分块附件块大小头字段非法",
+  "errAttachmentTruncatedLength": "分块附件长度字段截断",
+  "errAttachmentInvalidChunkCiphertext": "分块附件密文长度非法或截断",
+  "errAttachmentMissingFinalChunk": "分块附件缺少结束块",
+  "errLegacyAttachmentExceedsMemory": "旧版非分块附件体积超出安全内存上限，无法解密",
+  "errImageUnsupportedOrCorrupt": "不支持的图片格式或文件已损坏",
+  "errImageTooHighResOrCorrupt": "图片分辨率过高（超过 4000 万像素安全上限）或格式已损坏",
+  "errImageTooHighRes": "图片分辨率过高（超过 4000 万像素安全上限），请先压缩后再发送",
+  "errImageEmpty": "图片文件为空",
+  "errImageTooLargeAfterCompress": "图片压缩后仍超过限制，请选择更小的图片",
+  "errDbLocked": "数据库已锁定",
+  "errDbDecryptFailed": "[解密失败]",
+  "errDbCiphertextInvalid": "数据库密文长度无效或已损坏",
+  "errDbMigrationFailed": "旧版聊天记录重加密中断（{count} 条记录解密失败），已回滚并保留原密钥",
+  "@errDbMigrationFailed": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "errVaultLocked": "本地保险库已锁定",
+  "errSignalVaultLocked": "本地保险库未解锁，拒绝访问 Signal 密钥材料",
+  "errSignalCiphertextInvalid": "Signal 密文长度无效或已损坏",
+  "errSignalStrictEnc1": "已启用严格加密模式，拒绝旧版 enc1 密文降级",
+  "errSignalStrictPlaintext": "已启用严格加密模式，拒绝未加密明文回退",
+  "errIdentityNotInitialized": "身份密钥未初始化",
+  "errCiphertextTooShort": "密文长度无效",
+  "errSessionLockedOrSwitched": "会话已锁定或已切换",
+  "errSessionLockedOrClosed": "会话已锁定或已关闭",
+  "errUnlockCancelled": "解锁已取消",
+  "errCannotUnlockNow": "当前无法解锁",
+  "errAppLocked": "应用已锁定，请先解锁",
+  "errAuthExpired": "登录已过期，请重新登录",
+  "errKickedByOtherDevice": "该账号已在其他设备登录，请先点击顶部横幅重新接管",
+  "errKickedShort": "账号已在其他设备登录",
+  "errNotConnectedReconnectFailed": "当前未连接到服务器，自动重连未成功，请检查网络后重试",
+  "errConnectionLost": "连接已断开，请重试",
+  "errServerError": "服务端错误",
+  "errAttachmentInfoIncomplete": "文件信息不完整，无法下载",
+  "errFileEmptyCannotSend": "文件为空，无法发送",
+  "errFileExceedsLimit": "文件超过 50 MB 限制",
+  "errNotInGroup": "你已不在该群聊中，无法发送消息",
+  "errGroupNoOtherMembers": "群内没有其他成员",
+  "errGroupSendAllFailed": "发送失败，以下成员尚未完成密钥初始化（请让对方先登录一次）：{members}",
+  "@errGroupSendAllFailed": {
+    "placeholders": {
+      "members": {
+        "type": "String"
+      }
+    }
+  },
+  "errGroupSendPartialFailed": "以下成员暂未完成密钥初始化，本次消息未送达：{members}",
+  "@errGroupSendPartialFailed": {
+    "placeholders": {
+      "members": {
+        "type": "String"
+      }
+    }
+  },
+  "errDisconnectedOrLocked": "连接已断开或应用已锁定，请重试",
+  "errServerNoResponse": "服务器未响应，请检查网络",
+  "errNoSafetyNumberSession": "尚未与该联系人建立加密连接，请先互发一条消息后再查看安全码",
+  "errClientClosed": "客户端已关闭",
+  "errWipeServerGroupsFailed": "同步清理服务端群聊记录失败（若当前离线，重连后可能需要手动退群）",
+  "errWipeLockFailed": "锁定本地会话失败",
+  "errWipeDbFailed": "删除本地聊天数据库失败",
+  "errWipeVaultFailed": "删除本地保险库密钥失败",
+  "errWipeSignalFailed": "删除 Signal 密钥失败",
+  "errWipeSessionFailed": "清理保存的登录状态失败",
+  "errIncomingGroupKeyChanged": "群成员 {member} 的安全码已变更，请先核对安全码确认后再继续聊天。",
+  "@errIncomingGroupKeyChanged": {
+    "placeholders": {
+      "member": {
+        "type": "String"
+      }
+    }
+  },
+  "errIncomingPeerKeyChanged": "对方安全码已变更，请先核对安全码确认后再继续聊天。",
+  "errIncomingGroupKeyUnsynced": "群成员 {member} 的设备密钥尚未同步，请让对方重新登录后再试。",
+  "@errIncomingGroupKeyUnsynced": {
+    "placeholders": {
+      "member": {
+        "type": "String"
+      }
+    }
+  },
+  "errIncomingPeerKeyUnsynced": "对方设备密钥尚未同步，请让对方重新登录后再试。",
+  "errIncomingDecryptResync": "收到一条暂时无法解密的消息，正在重新同步加密会话。",
+  "errIncomingDecryptRetry": "收到一条暂时无法解密的消息，稍后可重试。",
+  "errIncomingDecryptTempError": "消息解密遇到临时异常，稍后可重试。",
+
+  "vaultWrongPassword": "本地主密码错误",
+  "vaultRateLimited": "主密码连续验证失败，请等待 {seconds} 秒后再试",
+  "@vaultRateLimited": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "vaultWrongPin": "PIN 码错误，还可尝试 {remaining} 次",
+  "@vaultWrongPin": {
+    "placeholders": {
+      "remaining": {
+        "type": "int"
+      }
+    }
+  },
+  "vaultPinLocked": "PIN 码连续输错 5 次，已清除 PIN 快捷解锁，请使用本地主密码解锁",
+  "vaultBioFailed": "生物验证未通过，请重试或改用主密码解锁",
+  "vaultBioInvalidated": "检测到设备生物特征变更，生物解锁密钥已自动失效，请使用本地主密码解锁",
+  "vaultBioUnsupportedPlatform": "当前平台不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码",
+  "vaultBioEnableFailed": "启用硬件生物解锁失败",
+  "vaultBioCanceledNotEnabled": "已取消生物验证，未启用",
+  "vaultBioLockoutWait": "生物验证失败次数过多已被系统临时锁定，请稍后再试",
+  "vaultBioFailedNotEnabled": "生物验证未通过，未启用",
+  "vaultBioEnableRetry": "启用生物验证失败，请稍后重试",
+  "vaultBioUnsupportedUnlock": "当前平台不支持硬件绑定生物密钥，请使用本地主密码解锁",
+  "vaultBioCanceledUnlock": "已取消生物验证，请重试或改用主密码解锁",
+  "vaultBioLockoutUnlock": "生物验证尝试次数过多已被系统锁定，请改用主密码解锁",
+  "vaultMasterMinLength": "本地主密码长度至少 {min} 位",
+  "@vaultMasterMinLength": {
+    "placeholders": {
+      "min": {
+        "type": "int"
+      }
+    }
+  },
+  "vaultAlreadyExists": "该账号已存在本地保险库，请直接解锁或重置本地数据",
+  "vaultLegacyKeyNotFound": "未找到旧版明文数据库密钥",
+  "vaultNewMasterMinLength": "新密码长度至少 {min} 位",
+  "@vaultNewMasterMinLength": {
+    "placeholders": {
+      "min": {
+        "type": "int"
+      }
+    }
+  },
+  "vaultPinNotEnabled": "尚未启用 PIN 码解锁，请使用本地主密码",
+  "vaultPinMetaCorrupt": "PIN 元数据格式损坏",
+  "vaultPinDataErrorNoPenalty": "PIN 快捷解锁数据异常（未扣减尝试次数），请改用主密码或重新设置 PIN",
+  "vaultBioEnableReason": "验证生物特征以启用硬件级快捷解锁",
+  "vaultBioUnlockReason": "验证身份以解锁 Qivern",
+  "vaultBioPromptTitleEnable": "生物识别验证",
+  "vaultBioPromptTitleUnlock": "生物识别解锁",
+  "vaultBioPromptCancel": "取消",
+  "vaultBioPromptUsePassword": "改用密码",
+  "vaultBioNotEnabled": "尚未启用生物验证解锁",
+  "vaultBioUnavailableNow": "当前设备硬件生物验证不可用，请使用本地主密码解锁",
+  "vaultBioLegacyNonHardware": "检测到旧版非硬件绑定生物解锁数据，已自动清理，请使用主密码重新启用",
+  "vaultBioMetaCorrupt": "生物解锁元数据损坏，已清除，请使用本地主密码解锁",
+  "vaultNotInitialized": "尚未初始化本地保险库",
+  "vaultMetaCorrupt": "本地保险库元数据格式损坏",
+  "vaultDataCorruptReset": "本地保险库数据损坏，无法解析，请重置本地数据",
+
+  "mediaPreviewImage": "[图片]",
+  "mediaPreviewVideo": "[视频] {name}",
+  "@mediaPreviewVideo": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "mediaPreviewFile": "[文件] {name}",
+  "@mediaPreviewFile": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "mediaInvalidImage": "[图片消息无效]",
+  "mediaCorruptOrLargeImage": "[图片消息损坏或过大]",
+  "mediaInvalidVideo": "[视频消息无效]",
+  "mediaInvalidFile": "[文件消息无效]",
+
+  "notifChannelName": "加密消息通知",
+  "notifChannelDesc": "收到 Qivern 新加密消息时通知",
+  "notifTitle": "新消息通知",
+  "notifBody": "您收到一条新加密消息，请进入应用查看",
+
+  "trayShowWindow": "显示主窗口",
+  "trayExitApp": "退出程序"
+}

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import 'app_info.dart';
+import 'l10n/app_locale.dart';
 import 'message_payload.dart';
 
 /// 服务器管理员配置的功能开关（各项独立控制）。
@@ -165,7 +166,7 @@ class Api {
   static String validateAttachmentId(String attachmentId) {
     final trimmed = attachmentId.trim();
     if (!_safeAttachmentIdRe.hasMatch(trimmed)) {
-      throw const FormatException('无效的附件标识');
+      throw FormatException(appL10n.errInvalidAttachmentId);
     }
     return trimmed;
   }
@@ -185,7 +186,7 @@ class Api {
         trimmed.startsWith('://') ||
         trimmed.startsWith('//') ||
         RegExp(r'[\s\\]').hasMatch(trimmed)) {
-      throw const FormatException('请填写有效的服务器域名或 HTTPS 地址，不含账号、查询参数或片段');
+      throw FormatException(appL10n.errInvalidServerUrl);
     }
     final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
     final candidate = hasScheme ? trimmed : 'https://$trimmed';
@@ -199,7 +200,7 @@ class Api {
         uri.hasFragment ||
         uri.port < 1 ||
         uri.port > 65535) {
-      throw const FormatException('请填写有效的服务器域名或 HTTPS 地址，不含账号、查询参数或片段');
+      throw FormatException(appL10n.errInvalidServerUrl);
     }
     return uri.toString().replaceFirst(RegExp(r'/+$'), '');
   }
@@ -226,8 +227,7 @@ class Api {
     try {
       return await fn(client).timeout(
         timeout,
-        onTimeout: () =>
-            throw TimeoutException('连接服务器超时，请检查网络、服务器地址或本地网络权限', timeout),
+        onTimeout: () => throw TimeoutException(appL10n.errTimeout, timeout),
       );
     } finally {
       client.close();
@@ -241,8 +241,7 @@ class Api {
   ) async {
     return fn(_client).timeout(
       timeout,
-      onTimeout: () =>
-          throw TimeoutException('连接服务器超时，请检查网络、服务器地址或本地网络权限', timeout),
+      onTimeout: () => throw TimeoutException(appL10n.errTimeout, timeout),
     );
   }
 
@@ -268,7 +267,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '登录失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiLoginFailed,
+        resp.body,
+      );
     }
     final token = jsonDecode(resp.body)['token'] as String;
     return Api(base, token);
@@ -306,7 +309,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '上传公钥失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiUploadKeysFailed,
+        resp.body,
+      );
     }
   }
 
@@ -324,7 +331,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '获取对方公钥失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiFetchKeysFailed,
+        resp.body,
+      );
     }
     return jsonDecode(resp.body) as Map<String, dynamic>;
   }
@@ -340,7 +351,11 @@ class Api {
     );
     if (resp.statusCode == 404) return null;
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '检查对方身份密钥失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiCheckIdentityFailed,
+        resp.body,
+      );
     }
     return jsonDecode(resp.body) as Map<String, dynamic>;
   }
@@ -355,7 +370,11 @@ class Api {
     );
     if (resp.statusCode == 404) return null;
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '查询预钥余量失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiPreKeyCountFailed,
+        resp.body,
+      );
     }
     final body = jsonDecode(resp.body) as Map<String, dynamic>;
     final ec =
@@ -393,7 +412,11 @@ class Api {
       _attachmentTimeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '上传文件失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiUploadFileFailed,
+        resp.body,
+      );
     }
     return jsonDecode(resp.body)['id'] as String;
   }
@@ -421,18 +444,18 @@ class Api {
         final errBody = utf8.decode(errBytes.takeBytes(), allowMalformed: true);
         throw ApiException.fromResponse(
           response.statusCode,
-          '下载文件失败',
+          appL10n.errApiDownloadFileFailed,
           errBody,
         );
       }
       const limit = MessagePayload.maxAttachmentBytes;
       if ((response.contentLength ?? 0) > limit) {
-        throw const FormatException('附件超过 50 MB 限制');
+        throw FormatException(appL10n.mediaErrAttachmentTooLarge);
       }
       final bytes = BytesBuilder(copy: false);
       await for (final chunk in response.stream) {
         if (chunk.length > limit - bytes.length) {
-          throw const FormatException('附件超过 50 MB 限制');
+          throw FormatException(appL10n.mediaErrAttachmentTooLarge);
         }
         bytes.add(chunk);
       }
@@ -452,7 +475,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '创建群聊失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiCreateGroupFailed,
+        resp.body,
+      );
     }
     return GroupInfo.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
@@ -465,7 +492,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '获取群聊列表失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiListGroupsFailed,
+        resp.body,
+      );
     }
     final list = jsonDecode(resp.body) as List<dynamic>;
     return list
@@ -481,7 +512,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '获取群聊信息失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiGetGroupFailed,
+        resp.body,
+      );
     }
     return GroupInfo.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
@@ -498,7 +533,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '邀请成员失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiInviteMemberFailed,
+        resp.body,
+      );
     }
     return GroupInfo.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
@@ -511,7 +550,11 @@ class Api {
       _timeout,
     );
     if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '退出群聊失败', resp.body);
+      throw ApiException.fromResponse(
+        resp.statusCode,
+        appL10n.errApiLeaveGroupFailed,
+        resp.body,
+      );
     }
   }
 
@@ -534,7 +577,11 @@ class Api {
       }
       return;
     }
-    throw ApiException.fromResponse(resp.statusCode, '清理服务端会话失败', resp.body);
+    throw ApiException.fromResponse(
+      resp.statusCode,
+      appL10n.errApiClearConversationsFailed,
+      resp.body,
+    );
   }
 
   /// 获取服务器功能开关配置（兼容无此接口的旧版服务端，404 时两项均视为关闭）。
@@ -553,13 +600,17 @@ class Api {
     if (resp.statusCode == 404) {
       return const ServerFeatures();
     }
-    throw ApiException.fromResponse(resp.statusCode, '获取服务器配置失败', resp.body);
+    throw ApiException.fromResponse(
+      resp.statusCode,
+      appL10n.errApiServerConfigFailed,
+      resp.body,
+    );
   }
 
   Future<void> verifyWebScreenPolicy() async {
     final policy = await getServerConfig();
     if (policy.forcePreventScreenshot || policy.forcePreventScreenRecording) {
-      throw ApiException(426, '该账号要求系统级屏幕保护，请使用原生客户端登录');
+      throw ApiException(426, appL10n.errScreenPolicyWebUnsupported);
     }
   }
 
@@ -584,7 +635,11 @@ class Api {
     if (resp.statusCode == 404) {
       return (features: const ServerFeatures(), users: const <ServerUser>[]);
     }
-    throw ApiException.fromResponse(resp.statusCode, '获取成员列表失败', resp.body);
+    throw ApiException.fromResponse(
+      resp.statusCode,
+      appL10n.errApiFetchUsersFailed,
+      resp.body,
+    );
   }
 
   /// 查询已知联系人的在线状态（受 `show_online` 独立控制，即使关闭 `show_users` 也可查询已知联系人）。
@@ -618,7 +673,11 @@ class Api {
     if (resp.statusCode == 404) {
       return (showOnline: false, presence: const <String, bool>{});
     }
-    throw ApiException.fromResponse(resp.statusCode, '查询在线状态失败', resp.body);
+    throw ApiException.fromResponse(
+      resp.statusCode,
+      appL10n.errApiFetchPresenceFailed,
+      resp.body,
+    );
   }
 }
 

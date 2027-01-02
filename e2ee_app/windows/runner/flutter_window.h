@@ -8,6 +8,7 @@
 #include <shellapi.h>
 
 #include <memory>
+#include <string>
 
 #include "win32_window.h"
 
@@ -62,6 +63,8 @@ class FlutterWindow : public Win32Window {
   bool block_screen_capture_ = true;
   UINT taskbar_created_msg_ = 0;
   UINT show_existing_msg_ = 0;
+  std::wstring tray_show_label_ = L"\u663e\u793a\u4e3b\u7a97\u53e3";
+  std::wstring tray_exit_label_ = L"\u9000\u51fa\u7a0b\u5e8f";
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

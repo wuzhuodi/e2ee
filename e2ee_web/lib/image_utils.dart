@@ -2,6 +2,8 @@ import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 
+import 'l10n/app_locale.dart';
+
 /// 预处理后准备加密发送的图片数据。
 class PreparedImage {
   const PreparedImage({
@@ -40,28 +42,28 @@ const int _maxSingleDimension = 16384;
 img.Decoder _validateImageHeaderBeforeDecode(Uint8List rawBytes) {
   final decoder = img.findDecoderForData(rawBytes);
   if (decoder == null) {
-    throw const FormatException('不支持的图片格式或文件已损坏');
+    throw FormatException(appL10n.mediaErrUnsupportedImage);
   }
   final img.DecodeInfo? info;
   try {
     info = decoder.startDecode(rawBytes);
   } on img.ImageException {
-    throw const FormatException('图片分辨率过高（超过 4000 万像素安全上限）或格式已损坏');
+    throw FormatException(appL10n.mediaErrImageResCorrupt);
   }
   if (info == null || info.width <= 0 || info.height <= 0) {
-    throw const FormatException('不支持的图片格式或文件已损坏');
+    throw FormatException(appL10n.mediaErrUnsupportedImage);
   }
   if (info.width > _maxSingleDimension ||
       info.height > _maxSingleDimension ||
       info.width * info.height > _maxDecodedPixels) {
-    throw const FormatException('图片分辨率过高（超过 4000 万像素安全上限），请先压缩后再发送');
+    throw FormatException(appL10n.mediaErrImageResTooHigh);
   }
   return decoder;
 }
 
 PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
   if (rawBytes.isEmpty) {
-    throw const FormatException('图片文件为空');
+    throw FormatException(appL10n.mediaErrImageEmpty);
   }
 
   final detectedMime = _detectMime(rawBytes);
@@ -80,7 +82,7 @@ PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
   final decoder = _validateImageHeaderBeforeDecode(rawBytes);
   final decoded = decoder.decodeFrame(0) ?? img.decodeImage(rawBytes);
   if (decoded == null) {
-    throw const FormatException('不支持的图片格式或文件已损坏');
+    throw FormatException(appL10n.mediaErrUnsupportedImage);
   }
 
   // 烘焙方向后立即清空内存图像对象携带的一切 EXIF 元数据段
@@ -111,7 +113,7 @@ PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
     encoded = Uint8List.fromList(img.encodeJpg(current, quality: 65));
   }
   if (encoded.length > _hardMaxBytes) {
-    throw const FormatException('图片压缩后仍超过限制，请选择更小的图片');
+    throw FormatException(appL10n.mediaErrImageStillTooLarge);
   }
 
   return PreparedImage(

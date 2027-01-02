@@ -4,6 +4,6 @@ const bool kLocalPreview = bool.fromEnvironment('LOCAL_PREVIEW');
 const String kAppName = 'Qivern Web';
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '2.0.0',
+  defaultValue: '2.1.0',
 );
 const String kGitHubRepo = 'wuzhuodi/qivern';

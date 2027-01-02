@@ -447,6 +447,20 @@ class ScreenSecurity {
     });
   }
 
+  /// 同步 iOS 原生录屏遮罩窗口的多语言提示文案。
+  static Future<void> syncRecordingOverlayMessage(String message) async {
+    if (kIsWeb || !Platform.isIOS) return;
+    try {
+      await _channel.invokeMethod<void>('setRecordingOverlayMessage', {
+        'message': message,
+      });
+    } on MissingPluginException {
+      // 测试环境或非 iOS 实现静默跳过
+    } catch (e) {
+      debugPrint('同步录屏遮罩提示文案失败: $e');
+    }
+  }
+
   static Future<bool> _applyNative({
     required bool preventScreenshot,
     required bool preventScreenRecording,

@@ -10,6 +10,7 @@ import '../api.dart';
 import '../app_info.dart';
 import '../chat_client.dart';
 import '../error_utils.dart';
+import '../l10n/app_locale.dart';
 import '../update_checker.dart';
 import 'home_page.dart';
 import 'unlock_page.dart';
@@ -63,7 +64,7 @@ class _LoginPageState extends State<LoginPage> {
       if (!mounted) return;
       setState(() {
         _restoring = false;
-        _error = '读取浏览器数据失败，请允许此站点使用本地存储后重试';
+        _error = context.l10n.loginErrReadStorage;
       });
     }
   }
@@ -193,7 +194,7 @@ class _LoginPageState extends State<LoginPage> {
     final user = _username.text.trim();
     final pwd = _password.text;
     if (server.isEmpty) {
-      setState(() => _error = '请输入服务器地址');
+      setState(() => _error = context.l10n.loginErrEmptyServer);
       return;
     }
     try {
@@ -203,11 +204,11 @@ class _LoginPageState extends State<LoginPage> {
       return;
     }
     if (user.isEmpty) {
-      setState(() => _error = '请输入用户名');
+      setState(() => _error = context.l10n.loginErrEmptyUsername);
       return;
     }
     if (pwd.isEmpty) {
-      setState(() => _error = '请输入密码');
+      setState(() => _error = context.l10n.loginErrEmptyPassword);
       return;
     }
 
@@ -228,7 +229,12 @@ class _LoginPageState extends State<LoginPage> {
     } catch (e) {
       debugPrint('登录失败: $e');
       if (!mounted) return;
-      setState(() => _error = friendlyErrorMessage(e, fallback: '登录失败，请稍后重试'));
+      setState(
+        () => _error = friendlyErrorMessage(
+          e,
+          fallback: context.l10n.loginErrFailed,
+        ),
+      );
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -238,6 +244,8 @@ class _LoginPageState extends State<LoginPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final l10n = context.l10n;
+    final currentLang = AppLocaleController.instance.language;
     if (_restoring) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
@@ -316,24 +324,84 @@ class _LoginPageState extends State<LoginPage> {
                             ),
                           ),
                           const SizedBox(width: 14),
-                          Text(
-                            kAppName,
-                            style: tt.headlineSmall?.copyWith(
-                              fontWeight: FontWeight.bold,
+                          Expanded(
+                            child: Text(
+                              kAppName,
+                              style: tt.headlineSmall?.copyWith(
+                                fontWeight: FontWeight.bold,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          PopupMenuButton<AppLanguage>(
+                            tooltip: l10n.langSwitchTooltip,
+                            initialValue: currentLang,
+                            onSelected: (lang) async {
+                              await AppLocaleController.instance.setLanguage(
+                                lang,
+                              );
+                            },
+                            itemBuilder: (_) => [
+                              for (final lang in AppLanguage.values)
+                                PopupMenuItem<AppLanguage>(
+                                  value: lang,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        currentLang == lang
+                                            ? Icons.check
+                                            : Icons.radio_button_unchecked,
+                                        size: 18,
+                                        color: currentLang == lang
+                                            ? cs.primary
+                                            : cs.outline,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(lang.nativeName),
+                                    ],
+                                  ),
+                                ),
+                            ],
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 6,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.language,
+                                    size: 18,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    currentLang == AppLanguage.zh
+                                        ? l10n.langShortZh
+                                        : l10n.langShortEn,
+                                    style: tt.labelMedium?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 22),
                       Text(
-                        '连接到你的聊天服务器',
+                        l10n.loginHeading,
                         style: tt.titleLarge?.copyWith(
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '请使用管理员提供的服务器地址和账号。',
+                        l10n.loginSubheading,
                         style: tt.bodyMedium?.copyWith(
                           color: cs.onSurfaceVariant,
                         ),
@@ -349,13 +417,13 @@ class _LoginPageState extends State<LoginPage> {
                         keyboardType: TextInputType.url,
                         textInputAction: TextInputAction.next,
                         decoration: field(
-                          '服务器地址',
+                          l10n.loginServerLabel,
                           Icons.dns_outlined,
                           hint: 'chat.example.com',
                           suffix: _recent.isEmpty
                               ? null
                               : PopupMenuButton<String>(
-                                  tooltip: '最近登录的服务器',
+                                  tooltip: l10n.loginRecentServersTooltip,
                                   icon: const Icon(Icons.history),
                                   onSelected: (base) {
                                     _server.text = base;
@@ -378,7 +446,10 @@ class _LoginPageState extends State<LoginPage> {
                         enabled: !_loading,
                         autocorrect: false,
                         textInputAction: TextInputAction.next,
-                        decoration: field('用户名', Icons.person_outline),
+                        decoration: field(
+                          l10n.loginUsernameLabel,
+                          Icons.person_outline,
+                        ),
                       ),
                       const SizedBox(height: 16),
                       TextField(
@@ -389,10 +460,12 @@ class _LoginPageState extends State<LoginPage> {
                         enableSuggestions: false,
                         textInputAction: TextInputAction.done,
                         decoration: field(
-                          '密码',
+                          l10n.loginPasswordLabel,
                           Icons.lock_outline,
                           suffix: IconButton(
-                            tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
+                            tooltip: _obscurePassword
+                                ? l10n.commonShowPassword
+                                : l10n.commonHidePassword,
                             icon: Icon(
                               _obscurePassword
                                   ? Icons.visibility_off_outlined
@@ -409,7 +482,10 @@ class _LoginPageState extends State<LoginPage> {
                       CheckboxListTile(
                         contentPadding: EdgeInsets.zero,
                         controlAffinity: ListTileControlAffinity.leading,
-                        title: Text('在此浏览器自动登录', style: tt.bodyMedium),
+                        title: Text(
+                          l10n.loginAutoLoginLabel,
+                          style: tt.bodyMedium,
+                        ),
                         value: _autoLogin,
                         onChanged: _loading
                             ? null
@@ -439,11 +515,11 @@ class _LoginPageState extends State<LoginPage> {
                                   color: cs.onPrimary,
                                 ),
                               )
-                            : const Text('登录'),
+                            : Text(l10n.loginButton),
                       ),
                       const SizedBox(height: 18),
                       Text(
-                        '聊天记录保存在此浏览器，清除站点数据会删除本地记录。',
+                        l10n.loginBrowserStorageNotice,
                         textAlign: TextAlign.center,
                         style: tt.bodySmall?.copyWith(
                           color: cs.onSurfaceVariant,

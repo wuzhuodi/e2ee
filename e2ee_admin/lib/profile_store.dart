@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'error_utils.dart';
+import 'l10n/app_locale.dart';
 import 'models.dart';
 
 /// 可注入的安全键值存储抽象（生产环境使用 Windows 凭据管理器，单元测试可注入内存桩或故障桩）。
@@ -80,7 +81,7 @@ class ProfileStore {
     try {
       return await _secureStorage.read(_secretKey(profileId));
     } catch (e) {
-      throw AdminOperationException('从系统凭据管理器读取已保存的 SSH 凭据失败：$e');
+      throw AdminOperationException(appL10n.errReadSecretFailed('$e'));
     }
   }
 
@@ -92,7 +93,7 @@ class ProfileStore {
         await _secureStorage.write(_secretKey(profileId), secret);
       }
     } catch (e) {
-      throw AdminOperationException('保存 SSH 凭据到系统凭据管理器失败：$e');
+      throw AdminOperationException(appL10n.errWriteSecretFailed('$e'));
     }
   }
 
@@ -100,7 +101,7 @@ class ProfileStore {
     try {
       await _secureStorage.delete(_secretKey(profileId));
     } catch (e) {
-      throw AdminOperationException('从系统凭据管理器清除 SSH 凭据失败，请手动检查凭据管理器：$e');
+      throw AdminOperationException(appL10n.errDeleteSecretFailed('$e'));
     }
   }
 
@@ -110,7 +111,7 @@ class ProfileStore {
     try {
       raw = await _secureStorage.read(_knownHostsKey);
     } catch (e) {
-      throw AdminOperationException('无法读取系统安全存储中的 SSH 主机指纹列表：$e');
+      throw AdminOperationException(appL10n.errLoadKnownHostsFailed('$e'));
     }
 
     if (raw == null || raw.isEmpty) {
@@ -123,20 +124,22 @@ class ProfileStore {
         await _secureStorage.write(_knownHostsKey, legacy);
         await prefs.remove(_knownHostsKey);
       } catch (e) {
-        throw AdminOperationException('迁移 SSH 主机指纹至系统安全存储失败：$e');
+        throw AdminOperationException(
+          appL10n.errMigrateKnownHostsFailed('$e'),
+        );
       }
     }
 
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) {
-        throw const FormatException('known_hosts 根节点不是 JSON 对象');
+        throw FormatException(appL10n.errKnownHostsNotObject);
       }
       return decoded.map((k, v) => MapEntry(k, v.toString()));
     } catch (e) {
       // 严禁在指纹列表损坏时静默降级返回空表（避免回退首次 TOFU 信任），明确提示管理员排查
       throw AdminOperationException(
-        '系统安全存储中的 SSH 主机指纹数据已损坏，已拒绝自动降级信任，请排查凭据管理器：$e',
+        appL10n.errKnownHostsCorrupted('$e'),
       );
     }
   }
@@ -154,7 +157,7 @@ class ProfileStore {
     } catch (e) {
       // 严禁静默降级写入明文 SharedPreferences，避免 SSH 主机指纹锚点被低权限进程篡改
       throw AdminOperationException(
-        '无法将 SSH 主机指纹安全保存到系统凭据管理器，已拒绝明文回退，请检查系统凭据管理器服务状态：$e',
+        appL10n.errSaveKnownHostsFailed('$e'),
       );
     }
     final prefs = await SharedPreferences.getInstance();

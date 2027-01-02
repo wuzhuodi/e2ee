@@ -227,23 +227,27 @@ class MainActivity : FlutterFragmentActivity() {
                     "wrapWithBiometric" -> {
                         val alias = call.argument<String>("alias")
                         val plaintextB64 = call.argument<String>("plaintext")
+                        val title = call.argument<String>("title")?.takeIf { it.isNotBlank() } ?: "生物识别验证"
+                        val cancelText = call.argument<String>("cancelText")?.takeIf { it.isNotBlank() } ?: "取消"
                         val reason = call.argument<String>("reason") ?: "验证身份以启用生物解锁"
                         if (alias.isNullOrEmpty() || plaintextB64.isNullOrEmpty()) {
                             result.error("INVALID_ARGS", "参数缺失", null)
                             return@setMethodCallHandler
                         }
-                        wrapWithBiometric(alias, plaintextB64, reason, result)
+                        wrapWithBiometric(alias, plaintextB64, title, reason, cancelText, result)
                     }
                     "unwrapWithBiometric" -> {
                         val alias = call.argument<String>("alias")
                         val ivB64 = call.argument<String>("iv")
                         val ciphertextB64 = call.argument<String>("ciphertext")
+                        val title = call.argument<String>("title")?.takeIf { it.isNotBlank() } ?: "生物识别解锁"
+                        val cancelText = call.argument<String>("cancelText")?.takeIf { it.isNotBlank() } ?: "改用密码"
                         val reason = call.argument<String>("reason") ?: "验证身份以解锁本地加密数据"
                         if (alias.isNullOrEmpty() || ivB64.isNullOrEmpty() || ciphertextB64.isNullOrEmpty()) {
                             result.error("INVALID_ARGS", "参数缺失", null)
                             return@setMethodCallHandler
                         }
-                        unwrapWithBiometric(alias, ivB64, ciphertextB64, reason, result)
+                        unwrapWithBiometric(alias, ivB64, ciphertextB64, title, reason, cancelText, result)
                     }
                     "deleteKey" -> {
                         val alias = call.argument<String>("alias")
@@ -303,7 +307,9 @@ class MainActivity : FlutterFragmentActivity() {
     private fun wrapWithBiometric(
         alias: String,
         plaintextB64: String,
+        title: String,
         reason: String,
+        cancelText: String,
         result: MethodChannel.Result
     ) {
         if (!isStrongBiometricSupported()) {
@@ -331,9 +337,9 @@ class MainActivity : FlutterFragmentActivity() {
 
         val replied = AtomicBoolean(false)
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("生物识别验证")
+            .setTitle(title)
             .setSubtitle(reason)
-            .setNegativeButtonText("取消")
+            .setNegativeButtonText(cancelText)
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
 
@@ -385,7 +391,9 @@ class MainActivity : FlutterFragmentActivity() {
         alias: String,
         ivB64: String,
         ciphertextB64: String,
+        title: String,
         reason: String,
+        cancelText: String,
         result: MethodChannel.Result
     ) {
         if (!isStrongBiometricSupported()) {
@@ -424,9 +432,9 @@ class MainActivity : FlutterFragmentActivity() {
 
         val replied = AtomicBoolean(false)
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("生物识别解锁")
+            .setTitle(title)
             .setSubtitle(reason)
-            .setNegativeButtonText("改用密码")
+            .setNegativeButtonText(cancelText)
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
 

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
 import '../chat_client.dart';
+import '../l10n/app_locale.dart';
 import '../temp_cleanup.dart';
 
 /// 移动端内置全屏视频播放页（支持播放/暂停、进度拖动、保存到相册及锁屏自动停播退出）。
@@ -64,7 +65,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
     } catch (e) {
       debugPrint('视频播放失败: $e');
       if (!mounted) return;
-      setState(() => _error = '无法播放该视频，可能是格式暂不支持或文件已损坏');
+      setState(() => _error = context.l10n.chatVideoPlayError);
     }
   }
 
@@ -142,7 +143,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
                         ),
                       )
                     : const Icon(Icons.download_outlined),
-                tooltip: '保存到相册',
+                tooltip: context.l10n.chatSaveToGalleryButton,
                 onPressed: _saving ? null : () => _handleSave(scaffoldCtx),
               ),
             ),

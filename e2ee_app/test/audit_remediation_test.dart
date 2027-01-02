@@ -7,17 +7,20 @@ import 'package:e2ee_app/account_storage.dart';
 import 'package:e2ee_app/app_info.dart';
 import 'package:e2ee_app/attachment_crypto.dart';
 import 'package:e2ee_app/client/lru_attachment_cache.dart';
+import 'package:e2ee_app/crypto.dart';
 import 'package:e2ee_app/db.dart';
 import 'package:e2ee_app/error_utils.dart';
 import 'package:e2ee_app/file_safety.dart';
 import 'package:e2ee_app/image_utils.dart';
 import 'package:e2ee_app/screen_security.dart';
+import 'package:e2ee_app/stores.dart';
 import 'package:e2ee_app/temp_cleanup.dart';
 import 'package:e2ee_app/update_checker.dart';
 import 'package:e2ee_app/vault.dart';
 import 'package:e2ee_app/widgets/implicit_watermark.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:libsignal/libsignal.dart';
@@ -464,9 +467,9 @@ void main() {
       );
     });
 
-    test('Round 5 M-3: default kAppVersion matches pubspec 2.0.0 without RC drift', () {
-      expect(kAppVersion, '2.0.0');
-      expect(UpdateChecker.compareVersions('v2.0.0', kAppVersion), 0);
+    test('Round 5 M-3: default kAppVersion matches pubspec 2.1.0 without RC drift', () {
+      expect(kAppVersion, '2.1.0');
+      expect(UpdateChecker.compareVersions('v2.1.0', kAppVersion), 0);
     });
   });
 
@@ -674,6 +677,57 @@ void main() {
       expect(store.data.containsKey('db_key'), isTrue);
       await vm.deleteLegacyPlainKeys('alice', deleteLegacyGlobalKey: true);
       expect(store.data.containsKey('db_key'), isFalse);
+    });
+
+    test('fresh identity uploads full OPK batch even when server still reports old device OPK counts', () async {
+      await LibSignal.init();
+      FlutterSecureStorage.setMockInitialValues({});
+      SignalStoreKeyRing.setKey(
+        Uint8List.fromList(List<int>.generate(32, (i) => i + 7)),
+      );
+      addTearDown(SignalStoreKeyRing.clearKey);
+
+      final session = await CryptoSession.create(
+        'alice',
+        storageId: 'fresh_device_alice',
+      );
+      // 模拟旧设备在服务端残留 64 EC / 32 Kyber 预钥，新设备首次同步不能跳过 OPK 生成
+      final first = await session.generateReplenishBundleIfNeeded(
+        serverEcCount: 64,
+        serverKyberCount: 32,
+      );
+      expect(first, isNotNull);
+      expect(
+        (first!['one_time_prekeys'] as List).length,
+        CryptoSession.defaultEcOpkBatchSize,
+      );
+      expect(
+        (first['one_time_kyber_prekeys'] as List).length,
+        CryptoSession.defaultKyberOpkBatchSize,
+      );
+
+      // 若首次上传因断网失败尚未 markBundleUploaded，重试时仍必须带满额新 OPK
+      final retry = await session.generateReplenishBundleIfNeeded(
+        serverEcCount: 64,
+        serverKyberCount: 32,
+      );
+      expect(retry, isNotNull);
+      expect(
+        (retry!['one_time_prekeys'] as List).length,
+        CryptoSession.defaultEcOpkBatchSize,
+      );
+      expect(
+        (retry['one_time_kyber_prekeys'] as List).length,
+        CryptoSession.defaultKyberOpkBatchSize,
+      );
+
+      // 确认上传成功后，服务端余量充足时不再重复生成 OPK
+      await session.markBundleUploaded();
+      final afterAck = await session.generateReplenishBundleIfNeeded(
+        serverEcCount: 64,
+        serverKyberCount: 32,
+      );
+      expect(afterAck, isNull);
     });
   });
 }

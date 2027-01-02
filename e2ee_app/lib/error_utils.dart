@@ -8,14 +8,19 @@ import 'package:libsignal/libsignal.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'api.dart';
+import 'l10n/app_locale.dart';
+import 'l10n/server_messages.dart';
 import 'update_checker.dart';
 import 'vault.dart';
 
-/// 将底层异常映射为面向普通用户的清晰中文提示，绝不暴露英文堆栈、状态码外壳或技术名词。
+/// 将底层异常映射为面向普通用户的清晰多语言提示，绝不暴露堆栈、状态码外壳或技术名词。
 String friendlyErrorMessage(
   Object error, {
-  String fallback = '操作失败，请稍后重试',
+  String? fallback,
 }) {
+  final l10n = appL10n;
+  final resolvedFallback = fallback ?? l10n.errGenericFallback;
+
   if (error is UpdateCheckException) {
     return error.message;
   }
@@ -31,116 +36,125 @@ String friendlyErrorMessage(
 
   if (error is ApiException) {
     final detail = error.serverDetail?.trim();
-    if (detail != null && _isFriendlyChinese(detail)) {
-      return detail;
+    if (detail != null && detail.isNotEmpty) {
+      if (AppLocaleController.instance.isChinese) {
+        if (_isFriendlyMessage(detail)) {
+          return detail;
+        }
+      } else {
+        final translated = translateServerMessage(detail);
+        if (translated != null) {
+          return translated;
+        }
+      }
     }
     return switch (error.statusCode) {
-      400 => '输入内容有误，请检查后重试',
-      401 => '用户名或密码错误，或登录已过期，请重新登录',
-      403 => '当前没有权限执行此操作',
-      404 => '未找到目标账号、群聊或文件',
-      409 => '操作冲突，请刷新后重试',
-      413 => '文件过大，超出服务器允许的上限',
-      426 => '当前服务器已开启强制屏幕保护，请升级 Qivern 至最新版本后再使用',
-      429 => '操作过于频繁，请稍后再试',
-      >= 500 => '服务器暂时不可用，请稍后再试',
-      _ => fallback,
+      400 => l10n.errHttp400,
+      401 => l10n.errHttp401,
+      403 => l10n.errHttp403,
+      404 => l10n.errHttp404,
+      409 => l10n.errHttp409,
+      413 => l10n.errHttp413,
+      426 => l10n.errHttp426,
+      429 => l10n.errHttp429,
+      >= 500 => l10n.errHttp5xx,
+      _ => resolvedFallback,
     };
   }
 
   if (error is TimeoutException) {
     final msg = error.message?.trim();
-    if (msg != null && _isFriendlyChinese(msg)) {
+    if (msg != null && _isFriendlyMessage(msg)) {
       return msg;
     }
-    return '连接服务器超时，请检查网络、服务器地址或本地网络权限';
+    return l10n.errTimeout;
   }
 
   if (error is HandshakeException || error is TlsException) {
-    return '安全连接建立失败，请检查服务器 HTTPS 证书配置';
+    return l10n.errTls;
   }
 
   if (error is SocketException || error is http.ClientException) {
-    return '无法连接到服务器，请检查网络连接或服务器地址';
+    return l10n.errNetwork;
   }
 
   if (error is WebSocketChannelException) {
-    return '与服务器的实时连接已断开，请检查网络后重试';
+    return l10n.errWebSocket;
   }
 
   if (error is FileSystemException) {
-    return '读取或保存本地文件失败，请检查存储空间和文件权限';
+    return l10n.errFileSystem;
   }
 
   if (error is GalException) {
     return switch (error.type) {
-      GalExceptionType.accessDenied => '未获得相册权限，请在系统设置中开启后重试',
-      GalExceptionType.notEnoughSpace => '设备存储空间不足，无法保存到相册',
-      GalExceptionType.notSupportedFormat => '暂不支持将该格式保存到系统相册',
-      _ => '保存到相册失败，请稍后重试',
+      GalExceptionType.accessDenied => l10n.errGalDenied,
+      GalExceptionType.notEnoughSpace => l10n.errGalNoSpace,
+      GalExceptionType.notSupportedFormat => l10n.errGalUnsupported,
+      _ => l10n.errGalGeneric,
     };
   }
 
   if (error is FormatException) {
     final msg = error.message.trim();
-    if (_isFriendlyChinese(msg)) {
+    if (_isFriendlyMessage(msg)) {
       return msg;
     }
-    return '数据格式异常，无法处理';
+    return l10n.errFormat;
   }
 
   if (error is ArgumentError) {
     final msg = error.message?.toString().trim();
-    if (msg != null && _isFriendlyChinese(msg)) {
+    if (msg != null && _isFriendlyMessage(msg)) {
       return msg;
     }
-    return '输入内容不符合要求，请检查后重试';
+    return l10n.errArgument;
   }
 
   if (error is StateError) {
     final msg = error.message.trim();
-    if (_isFriendlyChinese(msg)) {
+    if (_isFriendlyMessage(msg)) {
       return msg;
     }
-    return fallback;
+    return resolvedFallback;
   }
 
   if (error is LibSignalException) {
     return switch (error.code) {
-      LibSignalErrorCode.untrustedIdentity => '对方安全码已变更，请先核对安全码',
-      LibSignalErrorCode.invalidMessage => '本地密钥或数据校验失败，请确认密码正确或重置本地数据',
+      LibSignalErrorCode.untrustedIdentity => l10n.errSignalUntrustedIdentity,
+      LibSignalErrorCode.invalidMessage => l10n.errSignalInvalidMessage,
       LibSignalErrorCode.sessionNotFound ||
       LibSignalErrorCode.invalidSession =>
-        '加密会话已失效，请稍后重试或重新建立连接',
-      _ => '消息加解密失败，请稍后重试',
+        l10n.errSignalSessionInvalid,
+      _ => l10n.errSignalGeneric,
     };
   }
 
   if (error is PlatformException) {
     switch (error.code) {
       case 'camera_access_denied':
-        return '未获得相机权限，请在系统设置中允许访问相机';
+        return l10n.errCameraDenied;
       case 'photo_access_denied':
-        return '未获得相册权限，请在系统设置中允许访问相册';
+        return l10n.errPhotoDenied;
       case 'AUTH_CANCELED':
-        return '已取消生物识别验证';
+        return l10n.errAuthCanceled;
       case 'AUTH_LOCKOUT':
-        return '生物识别失败次数过多已暂时锁定，请稍后再试或使用本地主密码';
+        return l10n.errAuthLockout;
       case 'AUTH_FAILED':
-        return '生物验证未通过或已取消';
+        return l10n.errAuthFailed;
       case 'KEY_INVALIDATED':
-        return '检测到设备生物特征已变更，请使用本地主密码解锁';
+        return l10n.errKeyInvalidated;
       case 'UNSUPPORTED':
-        return '当前设备不支持硬件生物验证，请使用主密码或 PIN 码';
+        return l10n.errBiometricUnsupported;
     }
     final msg = error.message?.trim();
-    if (msg != null && _isFriendlyChinese(msg)) {
+    if (msg != null && _isFriendlyMessage(msg)) {
       return msg;
     }
-    return fallback;
+    return resolvedFallback;
   }
 
-  return _stripTechPrefix(error.toString(), fallback);
+  return _stripTechPrefix(error.toString(), resolvedFallback);
 }
 
 String _stripTechPrefix(String raw, String fallback) {
@@ -160,21 +174,39 @@ String _stripTechPrefix(String raw, String fallback) {
       s = s.substring(prefix.length).trim();
     }
   }
-  if (!_isFriendlyChinese(s)) {
+  if (!AppLocaleController.instance.isChinese) {
+    final translated = translateServerMessage(s);
+    if (translated != null) return translated;
+  }
+  if (!_isFriendlyMessage(s)) {
     return fallback;
   }
   return s;
 }
 
-/// 判断文案是否为适合直接展示给普通用户的清晰中文（过滤含异常名、HTTP 原始响应、系统错误码与堆栈的文本）。
-bool _isFriendlyChinese(String s) {
-  if (s.isEmpty || s.length > 160) return false;
-  if (!RegExp(r'[\u4e00-\u9fff]').hasMatch(s)) return false;
+/// 判断文案是否为适合直接展示给普通用户的清晰提示：
+/// - 中文模式下保持原有策略（要求包含中文且无技术泄漏）；
+/// - 英文模式下拒绝残留中文及技术堆栈/底层异常信息，放行可读英文提示。
+bool _isFriendlyMessage(String s) {
+  if (s.isEmpty || s.length > 180) return false;
   if (_techLeakPattern.hasMatch(s)) return false;
-  return true;
+  if (AppLocaleController.instance.isChinese) {
+    if (s.length > 160) return false;
+    return _cjkPattern.hasMatch(s);
+  }
+  if (_cjkPattern.hasMatch(s)) return false;
+  if (_englishTechLeakPattern.hasMatch(s)) return false;
+  return RegExp(r'[A-Za-z]').hasMatch(s) && s.contains(' ');
 }
+
+final RegExp _cjkPattern = RegExp(r'[\u4e00-\u9fff]');
 
 final RegExp _techLeakPattern = RegExp(
   r'(Exception|Error:|OSStatus=|HTTP\s+[45]\d\d|aead::|errno\s*=|stack\s*trace|^\s*#0\b|\{"detail")',
+  caseSensitive: false,
+);
+
+final RegExp _englishTechLeakPattern = RegExp(
+  r'(Future not completed|Unexpected character|Unexpected end of input|Null check operator|NoSuchMethodError|RangeError|is not a subtype of|Instance of |dart:|package:|XMLHttpRequest|ECONNREFUSED|ETIMEDOUT|0x[0-9a-f]{4,})',
   caseSensitive: false,
 );

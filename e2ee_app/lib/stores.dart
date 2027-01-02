@@ -7,6 +7,8 @@ import 'package:cryptography/dart.dart' as crypto_dart;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:libsignal/libsignal.dart';
 
+import 'l10n/app_locale.dart';
+
 /// Signal 密钥存储层应用级加密钥匙环：仅在 Vault 解锁期间驻留内存，锁定时清零。
 class SignalStoreKeyRing {
   SignalStoreKeyRing._();
@@ -47,7 +49,7 @@ class SignalStoreKeyRing {
   static Aes256GcmSiv _requireCipher() {
     final c = _cipher;
     if (c == null) {
-      throw StateError('本地保险库未解锁，拒绝访问 Signal 密钥材料');
+      throw StateError(appL10n.errSignalVaultLocked);
     }
     return c;
   }
@@ -78,7 +80,7 @@ class SignalStoreKeyRing {
     if (stored.startsWith(_prefixV2)) {
       final raw = base64Decode(stored.substring(_prefixV2.length));
       if (raw.length < 28) {
-        throw const FormatException('Signal 密文长度无效或已损坏');
+        throw FormatException(appL10n.errSignalCiphertextInvalid);
       }
       final nonce = Uint8List.fromList(raw.sublist(0, 12));
       final ct = Uint8List.fromList(raw.sublist(12));
@@ -91,12 +93,12 @@ class SignalStoreKeyRing {
     }
     if (stored.startsWith(_prefixV1)) {
       if (_strictV2Only) {
-        throw const FormatException('已启用严格加密模式，拒绝旧版 enc1 密文降级');
+        throw FormatException(appL10n.errSignalStrictEnc1);
       }
       // 兼容旧版 enc1:（空 AAD），由调用层就地平滑升级为 enc2:
       final raw = base64Decode(stored.substring(_prefixV1.length));
       if (raw.length < 28) {
-        throw const FormatException('Signal 密文长度无效或已损坏');
+        throw FormatException(appL10n.errSignalCiphertextInvalid);
       }
       final nonce = Uint8List.fromList(raw.sublist(0, 12));
       final ct = Uint8List.fromList(raw.sublist(12));
@@ -108,7 +110,7 @@ class SignalStoreKeyRing {
       return utf8.decode(pt);
     }
     if (_strictV2Only) {
-      throw const FormatException('已启用严格加密模式，拒绝未加密明文回退');
+      throw FormatException(appL10n.errSignalStrictPlaintext);
     }
     return stored; // 旧版未加应用层密文前缀的兼容数据
   }
@@ -308,7 +310,7 @@ class SecIdentityKeyStore implements IdentityKeyStore {
   @override
   Future<IdentityKeyPair> getIdentityKeyPair() async {
     final id = await tryLoadIdentity();
-    if (id == null) throw StateError('身份密钥未初始化');
+    if (id == null) throw StateError(appL10n.errIdentityNotInitialized);
     return id;
   }
 

@@ -93,6 +93,23 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
           DispatchQueue.main.async {
             result(UIScreen.main.isCaptured)
           }
+        case "setRecordingOverlayMessage":
+          let msg: String?
+          if let args = call.arguments as? [String: Any] {
+            msg = args["message"] as? String
+          } else {
+            msg = call.arguments as? String
+          }
+          DispatchQueue.main.async {
+            if let text = msg, !text.isEmpty {
+              for scene in UIApplication.shared.connectedScenes {
+                if let sd = scene.delegate as? SceneDelegate {
+                  sd.updateRecordingOverlayMessage(text)
+                }
+              }
+            }
+            result(true)
+          }
         default:
           result(FlutterMethodNotImplemented)
         }
