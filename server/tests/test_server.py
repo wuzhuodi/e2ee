@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ if str(SERVER_DIR) not in sys.path:
 
 import app.db as db_mod
 import app.main as main_mod
+import app.messaging as messaging_mod
 import app.security as sec_mod
 import manage as manage_mod
 
@@ -69,6 +71,31 @@ def _login(client: TestClient, username: str, password: str = "Password123!", ip
     )
     assert r.status_code == 200, r.text
     return r.json()["token"]
+
+
+def test_ws_auth_ok_precedes_broadcast_during_connection(isolated_env, monkeypatch):
+    client, _, _ = isolated_env
+    token = _login(client, "alice")
+    registered = threading.Event()
+    resume = threading.Event()
+    set_user_online = messaging_mod.set_user_online_db
+
+    def pause_presence_write(user_id, online):
+        if online:
+            registered.set()
+            resume.wait(timeout=5)
+        set_user_online(user_id, online)
+
+    monkeypatch.setattr(messaging_mod, "set_user_online_db", pause_presence_write)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        try:
+            assert registered.wait(timeout=5)
+            client.portal.call(messaging_mod.broadcast_users_updated)
+        finally:
+            resume.set()
+        assert ws.receive_json()["type"] == "auth_ok"
+        assert ws.receive_json()["type"] == "users_updated"
 
 
 def test_docs_disabled_by_default_and_dual_rate_limit(isolated_env):

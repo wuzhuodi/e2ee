@@ -503,6 +503,29 @@ async def handle_ws(
     already_accepted: bool = False,
 ) -> None:
     """单个 WebSocket 连接的生命周期。"""
+    if already_accepted:
+        # 首帧鉴权的客户端必须先收到确认，再进入可接收广播的连接列表。
+        features = await asyncio.to_thread(
+            get_effective_server_features_for_user, user_id
+        )
+        sent_ok = await _safe_send(
+            ws,
+            json.dumps(
+                {
+                    "type": "auth_ok",
+                    "show_users": features["show_users"],
+                    "show_online": features["show_online"],
+                    "force_prevent_screenshot": features["force_prevent_screenshot"],
+                    "force_prevent_screen_recording": features[
+                        "force_prevent_screen_recording"
+                    ],
+                    "force_screen_security": features["force_screen_security"],
+                }
+            ),
+        )
+        if not sent_ok:
+            return
+
     old_ws: WebSocket | None = None
     async with manager.acquire_presence(user_id):
         old_ws = await manager.connect(
@@ -526,27 +549,6 @@ async def handle_ws(
         except Exception:
             pass
     try:
-        features = await asyncio.to_thread(
-            get_effective_server_features_for_user, user_id
-        )
-        if already_accepted:
-            sent_ok = await _safe_send(
-                ws,
-                json.dumps(
-                    {
-                        "type": "auth_ok",
-                        "show_users": features["show_users"],
-                        "show_online": features["show_online"],
-                        "force_prevent_screenshot": features["force_prevent_screenshot"],
-                        "force_prevent_screen_recording": features[
-                            "force_prevent_screen_recording"
-                        ],
-                        "force_screen_security": features["force_screen_security"],
-                    }
-                ),
-            )
-            if not sent_ok:
-                return
         # 上线优先推送离线密文，避免等待跨用户在线状态扇出 I/O 并减少刚建连期间的重复投递窗口
         await _deliver_pending(user_id, ws)
         should_announce_online = False
