@@ -1,10 +1,10 @@
-# E2EE Web 部署与本地预览
+# Qivern Web 部署与本地预览
 
 此目录是独立的 Flutter Web 包，包含自己的源码、依赖锁、测试和静态资源。构建时无需修改或编译其他客户端，无需启动项目的 Python 聊天服务。原生客户端的修复不会自动同步到此副本，协议升级时需要单独回归测试。
 
 ## 部署网页版
 
-1. 从 [GitHub Releases](https://github.com/wuzhuodi/e2ee/releases) 下载 `e2ee_web.zip` 并解压到静态站点根目录，例如 `/var/www/e2ee-web`。确认该目录直接包含 `index.html`、`main.dart.js`、`assets/`、`canvaskit/` 和 `pkg/`。
+1. 从 [GitHub Releases](https://github.com/wuzhuodi/e2ee/releases) 下载 `qivern-web.zip` 并解压到静态站点根目录，例如 `/var/www/qivern-web`。确认该目录直接包含 `index.html`、`main.dart.js`、`assets/`、`canvaskit/` 和 `pkg/`。
 2. 为网页版配置独立的 HTTPS 域名，例如 `web.example.com`。让静态站点从域名根路径提供文件，并为 `.wasm` 返回 `application/wasm`。
 3. 打开 `https://web.example.com/`，在登录页填写聊天服务器的 HTTPS 地址，例如 `https://chat.example.com`。聊天服务仍通过该地址提供 `/api/` 和 `/ws`。
 
@@ -14,7 +14,7 @@
 server {
     listen 443 ssl;
     server_name web.example.com;
-    root /var/www/e2ee-web;
+    root /var/www/qivern-web;
     index index.html;
 
     ssl_certificate /etc/letsencrypt/live/web.example.com/fullchain.pem;

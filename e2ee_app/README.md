@@ -1,4 +1,4 @@
-# E2EE App 客户端（e2ee_app）
+# Qivern 客户端（e2ee_app）
 
 基于 Flutter 的跨平台端到端加密聊天客户端（支持 Android、iOS、Windows），采用 Signal 协议（X3DH + Double Ratchet + Kyber 后量子）实现端到端加密通信。
 

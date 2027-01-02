@@ -1,5 +1,20 @@
 # 更新日志
 
+## v2.0.0
+
+### 品牌升级与视觉焕新
+- **全新品牌名称 `Qivern`**：全项目应用名称与对外展示统一更名为 **Qivern**（聊天客户端 `Qivern`、Web 客户端 `Qivern Web`、Windows 远程管理端 `Qivern Server Admin`、服务端与项目文档同步更新；Windows 可执行文件分别命名为 `Qivern.exe` 与 `QivernAdmin.exe`）。
+- **全新明暗双版图标与 iOS 18+ 自定义明暗图标支持**：
+  - iOS（`AppIcon.appiconset`）升级为 Xcode 16 / iOS 18+ 通用单尺寸 1024×1024 图标集，同时提供浅色版（`Qivern_Bright`）、深色版（`Qivern_Dark`）及着色版（Tinted）三套外观，自动适配 iOS 系统浅色/深色/着色主屏幕自定义图标；
+  - Android（常规 `mipmap` 及 API 26+ 自适应图标 `adaptive-icon`）、Windows（多分辨率 `.ico` 聊天端与管理端）、Web（`favicon.png` / `apple-touch-icon.png` / PWA icons）统一采用深色版 Qivern 图标；
+  - 客户端登录页、Windows 管理端与项目主页同步接入全新 Qivern 品牌图标，支持跟随浅色/深色主题自动切换。
+- **发布产物统一命名**：四端发布产物统一为 `qivern-arm64-v8a-release.apk`、`qivern-armeabi-v7a-release.apk`、`qivern-unsigned.ipa`、`qivern-windows.zip`、`qivern-admin-windows.zip` 与 `qivern-web.zip`。
+
+### 升级与兼容性说明
+- 保留既有应用包名（`io.github.wuzhuodi.e2ee`）、本地加密存储命名空间与服务端通信协议兼容，老版本升级至 `v2.0.0` 可无缝保留本地聊天记录、身份密钥与服务器数据。
+
+---
+
 ## v1.5.1
 
 ### 问题修复与体验优化

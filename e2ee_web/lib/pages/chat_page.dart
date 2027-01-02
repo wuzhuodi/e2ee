@@ -1112,7 +1112,7 @@ class _ChatPageState extends State<ChatPage> {
                         Expanded(
                           child: Text(
                             widget.client.error ??
-                                '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+                                '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用',
                             style: TextStyle(
                               fontSize: 12,
                               color: Theme.of(context)

@@ -1005,7 +1005,7 @@ class ChatClient extends ChangeNotifier {
     _heartbeatTimer?.cancel();
     _resumeProbeTimer?.cancel();
     _connected = false;
-    _error = detail ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用';
+    _error = detail ?? '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用';
     final sub = _wsSub;
     _wsSub = null;
     if (sub != null) {
@@ -1046,7 +1046,7 @@ class ChatClient extends ChangeNotifier {
     }
     if (_upgradeRequired) {
       throw Exception(
-        _error ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+        _error ?? '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用',
       );
     }
     final existing = _ensuringConnection;
@@ -1169,7 +1169,7 @@ class ChatClient extends ChangeNotifier {
         _wsGeneration++;
         _upgradeRequired = true;
         _reconnecting = false;
-        _error ??= '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用';
+        _error ??= '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用';
       } else {
         _scheduleReconnect();
       }

@@ -1025,7 +1025,7 @@ class ChatClient extends ChangeNotifier {
       throw Exception('该账号已在其他设备登录，请先点击顶部横幅重新接管');
     }
     if (_upgradeRequired) {
-      throw Exception(_error ?? '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用');
+      throw Exception(_error ?? '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用');
     }
     final existing = _ensuringConnection;
     if (existing != null) {

@@ -974,7 +974,7 @@ class VaultManager {
       final dek = await _biometrics.unwrapDek(
         alias: alias,
         wrappedMeta: hwMeta,
-        reason: '验证身份以解锁 E2EE App',
+        reason: '验证身份以解锁 Qivern',
       );
       return await _buildSession(username, dek);
     } on VaultBiometricInvalidatedException {

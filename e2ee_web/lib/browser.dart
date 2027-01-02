@@ -37,6 +37,6 @@ Future<void> requestNotifications() async {
 
 void notify() {
   if (web.Notification.permission == 'granted') {
-    web.Notification('E2EE App', web.NotificationOptions(body: '收到新的加密消息'));
+    web.Notification('Qivern', web.NotificationOptions(body: '收到新的加密消息'));
   }
 }

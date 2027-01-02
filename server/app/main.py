@@ -196,7 +196,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="E2EE Chat Server",
+    title="Qivern Chat Server",
     lifespan=lifespan,
     docs_url="/docs" if _ENABLE_DOCS else None,
     redoc_url="/redoc" if _ENABLE_DOCS else None,

@@ -314,11 +314,21 @@ class _ConnectPageState extends State<ConnectPage> {
                       padding: const EdgeInsets.fromLTRB(20, 22, 16, 12),
                       child: Row(
                         children: [
-                          Icon(Icons.dns_rounded, color: cs.primary),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: Image.asset(
+                              'assets/logo_dark.png',
+                              width: 28,
+                              height: 28,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) =>
+                                  Icon(Icons.dns_rounded, color: cs.primary),
+                            ),
+                          ),
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              'E2EE 服务器管理',
+                              'Qivern 服务器管理',
                               style: Theme.of(context)
                                   .textTheme
                                   .titleMedium
@@ -467,7 +477,7 @@ class _ConnectPageState extends State<ConnectPage> {
                               ),
                               const SizedBox(height: 6),
                               Text(
-                                '连接部署了 E2EE 聊天服务端的 Linux 服务器（Debian / Ubuntu）',
+                                '连接部署了 Qivern 聊天服务端的 Linux 服务器（Debian / Ubuntu）',
                                 style: TextStyle(color: cs.onSurfaceVariant),
                               ),
                               const SizedBox(height: 22),

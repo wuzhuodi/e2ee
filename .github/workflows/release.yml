@@ -15,7 +15,7 @@ on:
           - windows
           - web
       release_tag:
-        description: '可选：手动触发时将产物上传到指定 Release 标签（如 v1.5.0-rc.1）'
+        description: '可选：手动触发时将产物上传到指定 Release 标签（如 v2.0.0-rc.1）'
         required: false
         default: ''
         type: string
@@ -125,14 +125,16 @@ jobs:
               --obfuscate \
               --split-debug-info=build/app/outputs/symbols
           fi
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk build/app/outputs/flutter-apk/qivern-arm64-v8a-release.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk build/app/outputs/flutter-apk/qivern-armeabi-v7a-release.apk
           ls -lh build/app/outputs/flutter-apk/
 
       - uses: actions/upload-artifact@v7
         with:
           name: android-apk
           path: |
-            e2ee_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-            e2ee_app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            e2ee_app/build/app/outputs/flutter-apk/qivern-arm64-v8a-release.apk
+            e2ee_app/build/app/outputs/flutter-apk/qivern-armeabi-v7a-release.apk
           retention-days: 14
 
       - uses: actions/upload-artifact@v7
@@ -184,7 +186,7 @@ jobs:
           flutter build windows --release --no-pub @defineArgs
 
       - name: Package zip (e2ee_app)
-        run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "e2ee_app-windows.zip"
+        run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "qivern-windows.zip"
 
       - name: pub get (e2ee_admin)
         working-directory: e2ee_admin
@@ -203,18 +205,18 @@ jobs:
 
       - name: Package zip (e2ee_admin)
         working-directory: e2ee_admin
-        run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "e2ee_admin-windows.zip"
+        run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "qivern-admin-windows.zip"
 
       - uses: actions/upload-artifact@v7
         with:
           name: windows-zip
-          path: e2ee_app/e2ee_app-windows.zip
+          path: e2ee_app/qivern-windows.zip
           retention-days: 14
 
       - uses: actions/upload-artifact@v7
         with:
           name: windows-admin-zip
-          path: e2ee_admin/e2ee_admin-windows.zip
+          path: e2ee_admin/qivern-admin-windows.zip
           retention-days: 14
 
   ios:
@@ -296,13 +298,13 @@ jobs:
         run: |
           mkdir -p Payload
           cp -a build/ios/iphoneos/Runner.app Payload/
-          zip -r -y -1 e2ee_app-unsigned.ipa Payload/
+          zip -r -y -1 qivern-unsigned.ipa Payload/
           rm -rf Payload
 
       - uses: actions/upload-artifact@v7
         with:
           name: ios-unsigned-ipa
-          path: e2ee_app/e2ee_app-unsigned.ipa
+          path: e2ee_app/qivern-unsigned.ipa
           retention-days: 14
 
   web:
@@ -341,13 +343,13 @@ jobs:
           test -s index.html
           test -s main.dart.js
           test -s pkg/libsignal_frb_bg.wasm
-          mkdir -p "$RUNNER_TEMP/e2ee-web"
-          zip -qr "$RUNNER_TEMP/e2ee-web/e2ee_web.zip" .
+          mkdir -p "$RUNNER_TEMP/qivern-web"
+          zip -qr "$RUNNER_TEMP/qivern-web/qivern-web.zip" .
 
       - uses: actions/upload-artifact@v7
         with:
-          name: e2ee-web
-          path: ${{ runner.temp }}/e2ee-web/e2ee_web.zip
+          name: qivern-web
+          path: ${{ runner.temp }}/qivern-web/qivern-web.zip
           retention-days: 14
           if-no-files-found: error
 
@@ -402,10 +404,10 @@ jobs:
         run: |
           if ! gh release view "${TARGET_TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             EXTRA_ARGS=()
-            TITLE="E2EE App ${TARGET_TAG}"
+            TITLE="Qivern ${TARGET_TAG}"
             if [ "$IS_PRERELEASE" = "true" ]; then
               EXTRA_ARGS+=(--prerelease)
-              TITLE="E2EE App ${TARGET_TAG} (Pre-release)"
+              TITLE="Qivern ${TARGET_TAG} (Pre-release)"
             fi
             gh release create "${TARGET_TAG}" \
               --title "$TITLE" \

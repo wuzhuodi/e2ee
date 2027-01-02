@@ -200,7 +200,7 @@ class UpdateChecker {
             headers: {
               'Accept': 'application/vnd.github+json',
               'X-GitHub-Api-Version': '2022-11-28',
-              'User-Agent': 'E2EE-Server-Admin/$currentVersion',
+              'User-Agent': 'Qivern-Server-Admin/$currentVersion',
             },
           )
           .timeout(timeout);
@@ -304,7 +304,7 @@ class UpdateChecker {
           webLatestReleaseUri(repo),
           headers: {
             'Accept': 'application/json',
-            'User-Agent': 'E2EE-Server-Admin/$currentVersion',
+            'User-Agent': 'Qivern-Server-Admin/$currentVersion',
           },
         )
         .timeout(timeout);
@@ -377,7 +377,7 @@ class UpdateChecker {
         final atomResp = await client
             .get(
               releasesAtomUri(repo),
-              headers: {'User-Agent': 'E2EE-Server-Admin/$currentVersion'},
+              headers: {'User-Agent': 'Qivern-Server-Admin/$currentVersion'},
             )
             .timeout(const Duration(seconds: 6));
         if (atomResp.statusCode == 200) {
@@ -524,7 +524,7 @@ class UpdateChecker {
                     child: SelectableText(
                       info.body.isNotEmpty
                           ? info.body
-                          : '请前往 GitHub Release 页面查看详情并下载 e2ee_admin-windows.zip。',
+                          : '请前往 GitHub Release 页面查看详情并下载 qivern-admin-windows.zip。',
                       style: const TextStyle(fontSize: 13, height: 1.45),
                     ),
                   ),

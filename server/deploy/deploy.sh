@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# E2EE Chat 服务器一键部署脚本
+# Qivern 服务器一键部署脚本
 # 用法：在服务器上以 root 运行： sudo bash server/deploy/deploy.sh [你的域名]
 # 会在 /opt/chat 部署应用，创建 chat 用户，配置 systemd 服务。
 set -euo pipefail

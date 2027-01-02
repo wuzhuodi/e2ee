@@ -14,7 +14,7 @@ inline constexpr wchar_t kShowExistingInstanceMsgName[] =
     L"com.example.e2ee_admin.ShowExistingInstance";
 inline constexpr wchar_t kAppWindowClassName[] =
     L"FLUTTER_RUNNER_WIN32_WINDOW";
-inline constexpr wchar_t kAppWindowTitle[] = L"E2EE Server Admin";
+inline constexpr wchar_t kAppWindowTitle[] = L"Qivern Server Admin";
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {

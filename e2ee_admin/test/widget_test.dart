@@ -164,10 +164,10 @@ void main() {
     expect(await UpdateChecker.readAutoCheckEnabled(), isTrue);
 
     expect(UpdateChecker.compareVersions('v$kAdminAppVersion', kAdminAppVersion), 0);
-    expect(UpdateChecker.compareVersions('v1.5.1', kAdminAppVersion), 0);
-    expect(UpdateChecker.compareVersions('v1.5.1', '1.5.1-rc.1'), 1);
-    expect(UpdateChecker.compareVersions('v1.6.0', kAdminAppVersion), 1);
-    expect(UpdateChecker.compareVersions('v1.5.0', kAdminAppVersion), -1);
+    expect(UpdateChecker.compareVersions('v2.0.0', kAdminAppVersion), 0);
+    expect(UpdateChecker.compareVersions('v2.0.0', '2.0.0-rc.1'), 1);
+    expect(UpdateChecker.compareVersions('v2.1.0', kAdminAppVersion), 1);
+    expect(UpdateChecker.compareVersions('v1.5.1', kAdminAppVersion), -1);
 
     final draftClient = _FakeHttpClient((_) async {
       return http.Response.bytes(
@@ -186,11 +186,11 @@ void main() {
     final newerClient = _FakeHttpClient((_) async {
       return http.Response.bytes(
         utf8.encode(jsonEncode({
-          'tag_name': 'v1.6.0',
+          'tag_name': 'v2.1.0',
           'draft': false,
           'prerelease': false,
           'body': '新增管理端功能',
-          'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v1.6.0',
+          'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v2.1.0',
         })),
         200,
       );
@@ -198,7 +198,7 @@ void main() {
     final newerRes =
         await UpdateChecker.checkLatestRelease(httpClient: newerClient);
     expect(newerRes.hasUpdate, isTrue);
-    expect(newerRes.latestRelease?.normalizedVersion, '1.6.0');
+    expect(newerRes.latestRelease?.normalizedVersion, '2.1.0');
   });
 
   testWidgets('E2eeAdminApp renders SSH ConnectPage and opens About dialog',

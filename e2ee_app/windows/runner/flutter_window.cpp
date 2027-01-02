@@ -31,7 +31,7 @@ void FlutterWindow::InitTrayIcon() {
   tray_icon_.hIcon =
       LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
   // Tooltip: application display name.
-  wcsncpy_s(tray_icon_.szTip, L"E2EE App", _TRUNCATE);
+  wcsncpy_s(tray_icon_.szTip, L"Qivern", _TRUNCATE);
   tray_icon_added_ = Shell_NotifyIconW(NIM_ADD, &tray_icon_) == TRUE;
 }
 

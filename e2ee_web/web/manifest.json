@@ -1,0 +1,21 @@
+{
+  "name": "Qivern Web",
+  "short_name": "Qivern",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#060D21",
+  "theme_color": "#060D21",
+  "description": "Qivern — 基于 Signal 协议的端到端加密网页聊天客户端",
+  "icons": [
+    {
+      "src": "icons/Icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/Icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

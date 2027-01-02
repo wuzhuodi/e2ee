@@ -3,9 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>E2EE App — 基于 Signal 协议的开源自托管端到端加密聊天应用</title>
-  <meta name="description" content="基于 Signal 协议的自托管端到端加密聊天应用，支持 Android、iOS、Windows 和 Web，提供 Windows SSH 远程管理端和 Web 部署指南。" />
-  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <title>Qivern — 基于 Signal 协议的开源自托管端到端加密聊天应用</title>
+  <meta name="description" content="Qivern 是基于 Signal 协议的自托管端到端加密聊天应用，支持 Android、iOS、Windows 和 Web，提供 Windows SSH 远程管理端和 Web 部署指南。" />
+  <link rel="icon" type="image/png" href="./logo-dark.png" />
+  <link rel="apple-touch-icon" href="./logo-dark.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -14,8 +15,8 @@
   <header class="site-header">
     <div class="container nav-inner">
       <a class="brand" href="#">
-        <img src="./favicon.svg" alt="E2EE App Logo" />
-        <span>E2EE App</span>
+        <img id="brand-logo" src="./logo-dark.png" alt="Qivern Logo" style="border-radius: 8px;" />
+        <span>Qivern</span>
       </a>
 
       <nav class="nav-links" aria-label="主导航">
@@ -50,7 +51,7 @@
             <span class="gradient-text">完全交还给终端设备</span>
           </h1>
           <p class="hero-lead">
-            <strong>E2EE App</strong> 是一款开源、可自托管的端到端加密聊天应用。支持 1 对 1 与小规模群聊、加密图片/视频/文件传输，覆盖 Android、iOS、Windows 和 Web，并配套 Windows SSH 远程服务器管理端。
+            <strong>Qivern</strong> 是一款开源、可自托管的端到端加密聊天应用。支持 1 对 1 与小规模群聊、加密图片/视频/文件传输，覆盖 Android、iOS、Windows 和 Web，并配套 Windows SSH 远程服务器管理端。
           </p>
           <div class="hero-cta">
             <a class="btn btn-primary" href="#download">立即下载客户端</a>
@@ -271,47 +272,47 @@
             <div>
               <h3>Android</h3>
               <p>正式独立包名（<code>io.github.wuzhuodi.e2ee</code>），支持 Android Keystore 硬件生物解锁、系统目录保存附件与内置视频播放。首次从旧测试包名升级需卸载旧版重装。</p>
-              <div class="dl-meta" data-asset-meta="app-arm64-v8a-release.apk">主流 64 位：app-arm64-v8a-release.apk</div>
-              <div class="dl-meta" data-asset-meta="app-armeabi-v7a-release.apk">老旧 32 位：app-armeabi-v7a-release.apk</div>
+              <div class="dl-meta" data-asset-meta="qivern-arm64-v8a-release.apk">主流 64 位：qivern-arm64-v8a-release.apk</div>
+              <div class="dl-meta" data-asset-meta="qivern-armeabi-v7a-release.apk">老旧 32 位：qivern-armeabi-v7a-release.apk</div>
             </div>
             <div style="display: flex; flex-direction: column; gap: 8px;">
-              <a class="btn btn-primary btn-sm dl-link" data-asset-name="app-arm64-v8a-release.apk" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 64 位 APK（推荐）</a>
-              <a class="btn btn-secondary btn-sm dl-link" data-asset-name="app-armeabi-v7a-release.apk" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 32 位兼容 APK</a>
+              <a class="btn btn-primary btn-sm dl-link" data-asset-name="qivern-arm64-v8a-release.apk" data-asset-fallback="app-arm64-v8a-release.apk" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 64 位 APK（推荐）</a>
+              <a class="btn btn-secondary btn-sm dl-link" data-asset-name="qivern-armeabi-v7a-release.apk" data-asset-fallback="app-armeabi-v7a-release.apk" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 32 位兼容 APK</a>
             </div>
           </article>
 
-          <article class="card dl-card" data-asset-name="e2ee_app-windows.zip">
+          <article class="card dl-card" data-asset-name="qivern-windows.zip" data-asset-fallback="e2ee_app-windows.zip">
             <div>
               <h3>Windows 客户端</h3>
               <p>免安装绿色压缩包，解压即用，支持托盘最小化、原生通知与桌面文件传输。</p>
-              <div class="dl-meta dl-size">e2ee_app-windows.zip</div>
+              <div class="dl-meta dl-size">qivern-windows.zip</div>
             </div>
             <a class="btn btn-primary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 Windows 版</a>
           </article>
 
-          <article class="card dl-card" data-asset-name="e2ee_app-unsigned.ipa">
+          <article class="card dl-card" data-asset-name="qivern-unsigned.ipa" data-asset-fallback="e2ee_app-unsigned.ipa">
             <div>
               <h3>iOS（侧载）</h3>
-              <p>未签名 IPA，需使用 Sideloadly 或 AltStore 配合免费 Apple ID 重签安装。</p>
-              <div class="dl-meta dl-size">e2ee_app-unsigned.ipa</div>
+              <p>未签名 IPA，支持 iOS 18+ 明暗应用图标，需使用 Sideloadly 或 AltStore 配合免费 Apple ID 重签安装。</p>
+              <div class="dl-meta dl-size">qivern-unsigned.ipa</div>
             </div>
             <a class="btn btn-secondary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载未签名 IPA</a>
           </article>
 
-          <article class="card dl-card" data-asset-name="e2ee_web.zip">
+          <article class="card dl-card" data-asset-name="qivern-web.zip" data-asset-fallback="e2ee_web.zip">
             <div>
               <h3>Web 浏览器客户端</h3>
               <p>下载静态网站包，在 HTTPS 站点自行部署。登录时可选择聊天服务器。清除站点数据会删除本地消息和密钥。</p>
-              <div class="dl-meta dl-size">e2ee_web.zip</div>
+              <div class="dl-meta dl-size">qivern-web.zip</div>
             </div>
-            <a class="btn btn-primary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest/download/e2ee_web.zip" target="_blank" rel="noopener">下载 Web 部署包</a>
+            <a class="btn btn-primary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载 Web 部署包</a>
           </article>
 
-          <article class="card dl-card" data-asset-name="e2ee_admin-windows.zip">
+          <article class="card dl-card" data-asset-name="qivern-admin-windows.zip" data-asset-fallback="e2ee_admin-windows.zip">
             <div>
               <h3>Windows 管理端</h3>
               <p>通过 SSH 图形化管理服务器账号、功能开关、群组、存储与数据库在线备份。</p>
-              <div class="dl-meta dl-size">e2ee_admin-windows.zip</div>
+              <div class="dl-meta dl-size">qivern-admin-windows.zip</div>
             </div>
             <a class="btn btn-secondary btn-sm dl-link" href="https://github.com/wuzhuodi/e2ee/releases/latest" target="_blank" rel="noopener">下载管理端</a>
           </article>
@@ -364,7 +365,7 @@ sudo bash /tmp/chat-server/deploy/setup_nginx.sh chat.example.com</code></pre>
 
         <div class="card tab-panel" data-tab-panel="admin">
           <h3>账号、功能开关与运维管理</h3>
-          <p>推荐直接使用 <strong>Windows 远程服务器管理端 (<code>e2ee_admin.exe</code>)</strong> 通过 SSH 图形化管理；也可以在服务器上通过 <code>manage.py</code> 操作（修改后约 2 秒热生效，无需重启服务）：</p>
+          <p>推荐直接使用 <strong>Windows 远程服务器管理端 (<code>QivernAdmin.exe</code>)</strong> 通过 SSH 图形化管理；也可以在服务器上通过 <code>manage.py</code> 操作（修改后约 2 秒热生效，无需重启服务）：</p>
           <div class="code-block">
             <button class="copy-btn" type="button">复制</button>
             <pre><code>cd /opt/chat
@@ -391,7 +392,7 @@ sudo -u chat venv/bin/python manage.py backup /tmp/chat-$(date +%F).db</code></p
           <h3>Windows 免 Mac 侧载 iOS 客户端</h3>
           <p>iOS 端由 GitHub Actions macOS 运行器构建未签名 IPA，在 Windows 上配合免费 Apple ID 即可侧载（详见 <a href="https://github.com/wuzhuodi/e2ee/blob/main/.github/docs/ios-side-load.md" target="_blank" rel="noopener" style="color: var(--accent-bright); text-decoration: underline;">ios-side-load.md</a>）：</p>
           <ul class="list-clean">
-            <li><span class="dot"></span><span>从上方下载最新的 <code>e2ee_app-unsigned.ipa</code>，并安装 Windows 版 <strong>Sideloadly</strong>（或 AltStore）。</span></li>
+            <li><span class="dot"></span><span>从上方下载最新的 <code>qivern-unsigned.ipa</code>，并安装 Windows 版 <strong>Sideloadly</strong>（或 AltStore）。</span></li>
             <li><span class="dot"></span><span>数据线连接 iPhone 并选择「信任此电脑」，将 IPA 拖入 Sideloadly，填入免费 Apple ID 点击 <code>Start</code>。</span></li>
             <li><span class="dot"></span><span>安装后前往 iPhone「设置 → 通用 → VPN 与设备管理」信任开发者证书即可启动。</span></li>
             <li><span class="dot warn"></span><span>注意：免费证书 7 天过期需重新签名（Sideloadly 支持自动重签），且无后台 APNs 推送。</span></li>
@@ -442,7 +443,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>E2EE App · 基于 GNU GPLv3 协议开源</div>
+      <div>Qivern · 基于 GNU GPLv3 协议开源</div>
       <div class="footer-links">
         <a href="https://github.com/wuzhuodi/e2ee" target="_blank" rel="noopener">源码仓库</a>
         <a href="https://github.com/wuzhuodi/e2ee/releases" target="_blank" rel="noopener">Releases</a>

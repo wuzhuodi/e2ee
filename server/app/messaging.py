@@ -43,7 +43,7 @@ REQUIRED_SCREEN_SECURITY_CAPS: frozenset[str] = frozenset(
 )
 WS_CLOSE_UPGRADE_REQUIRED = 4426
 UPGRADE_REQUIRED_DETAIL = (
-    "当前服务器已开启强制屏幕保护（含暗纹防泄密水印），请将 E2EE App 升级至最新版本后再使用"
+    "当前服务器已开启强制屏幕保护（含暗纹防泄密水印），请将 Qivern 升级至最新版本后再使用"
 )
 
 

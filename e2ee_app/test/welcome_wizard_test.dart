@@ -144,7 +144,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // 第 1 步：展示欢迎语与当前登录账号，校验本地主密码
-    expect(find.text('欢迎使用 E2EE App'), findsOneWidget);
+    expect(find.text('欢迎使用 Qivern'), findsOneWidget);
     expect(
       find.text('已登录账号：wu（https://chat.example.com）'),
       findsOneWidget,

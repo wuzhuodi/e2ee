@@ -1874,7 +1874,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 Flexible(
                   child: Text(
                     profile == null
-                        ? 'E2EE Server Admin'
+                        ? 'Qivern Server Admin'
                         : '${profile.displayTitle}  (${profile.username}@${profile.host}:${profile.port})',
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 16),

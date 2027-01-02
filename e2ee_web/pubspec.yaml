@@ -1,7 +1,7 @@
 name: e2ee_web
-description: Standalone browser client for E2EE
+description: Qivern Web — Standalone browser client for Qivern
 publish_to: none
-version: 1.5.1+12
+version: 2.0.0+13
 environment:
   sdk: ^3.14.2
 
@@ -29,3 +29,6 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/logo_dark.png
+    - assets/logo_light.png

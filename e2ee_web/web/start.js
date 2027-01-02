@@ -9,7 +9,7 @@ async function start() {
   // A single writer per origin protects the vault and Signal session stores.
   await navigator.locks.request('e2ee-web-session', {ifAvailable: true}, async lock => {
     if (!lock) {
-      startup.textContent = 'E2EE Web 已在其他标签页打开，请关闭原标签页后刷新。';
+      startup.textContent = 'Qivern Web 已在其他标签页打开，请关闭原标签页后刷新。';
       return;
     }
     window.addEventListener('flutter-first-frame', () => startup.remove(), {once: true});

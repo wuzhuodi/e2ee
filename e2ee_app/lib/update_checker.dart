@@ -217,7 +217,7 @@ class UpdateChecker {
             headers: {
               'Accept': 'application/vnd.github+json',
               'X-GitHub-Api-Version': '2022-11-28',
-              'User-Agent': 'E2EE-App/$currentVersion',
+              'User-Agent': 'Qivern/$currentVersion',
             },
           )
           .timeout(timeout);
@@ -327,7 +327,7 @@ class UpdateChecker {
           webLatestReleaseUri(repo),
           headers: {
             'Accept': 'application/json',
-            'User-Agent': 'E2EE-App/$currentVersion',
+            'User-Agent': 'Qivern/$currentVersion',
           },
         )
         .timeout(timeout);
@@ -401,7 +401,7 @@ class UpdateChecker {
         final atomResp = await client
             .get(
               releasesAtomUri(repo),
-              headers: {'User-Agent': 'E2EE-App/$currentVersion'},
+              headers: {'User-Agent': 'Qivern/$currentVersion'},
             )
             .timeout(const Duration(seconds: 6));
         if (atomResp.statusCode == 200) {

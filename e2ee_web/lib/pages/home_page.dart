@@ -906,7 +906,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         Expanded(
                           child: Text(
                             widget.client.error ??
-                                '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+                                '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用',
                             style: TextStyle(
                               color: cs.onErrorContainer,
                               fontSize: 13,
