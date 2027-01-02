@@ -1660,10 +1660,24 @@ class ChatClient extends ChangeNotifier {
         // 仅拉取最新公钥包待核对并提示用户，不发 ACK 保留密文。
         final hasNewServerKey = await _preparePendingIdentityChange(from);
         if (!isStillActive()) return false;
+        final outerGid = raw['group_id'];
+        final noticePeer =
+            (outerGid is String && outerGid.isNotEmpty) ? 'group:$outerGid' : from;
+        final isGroupNotice = noticePeer != from;
         if (hasNewServerKey) {
-          _addSystemNotice(from, '对方安全码已变更，请先核对安全码确认后再继续聊天。');
+          _addSystemNotice(
+            noticePeer,
+            isGroupNotice
+                ? '群成员 $from 的安全码已变更，请先核对安全码确认后再继续聊天。'
+                : '对方安全码已变更，请先核对安全码确认后再继续聊天。',
+          );
         } else {
-          _addSystemNotice(from, '对方设备密钥尚未同步，请让对方重新登录后再试。');
+          _addSystemNotice(
+            noticePeer,
+            isGroupNotice
+                ? '群成员 $from 的设备密钥尚未同步，请让对方重新登录后再试。'
+                : '对方设备密钥尚未同步，请让对方重新登录后再试。',
+          );
         }
         return true;
       } else if (e.code == LibSignalErrorCode.invalidSession ||

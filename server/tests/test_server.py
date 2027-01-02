@@ -1286,6 +1286,18 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
 
     asyncio.run(_check_reconnect_and_upgrade_guard())
 
+    # fe399ee Low: 剩余配额不足 1 MB 时，无 Content-Length 的弹性预占允许上传更小附件
+    orig_quota = main_mod.USER_ATTACHMENT_QUOTA_BYTES
+    try:
+        main_mod.USER_ATTACHMENT_QUOTA_BYTES = 500 * 1024  # 500 KB < 1 MB step
+        ok_el, actual_el = main_mod._reserve_upload_quota_sync(
+            8888, main_mod._CHUNKED_QUOTA_STEP_BYTES, min_bytes=1
+        )
+        assert ok_el is True and actual_el == 500 * 1024
+        main_mod._release_upload_quota(8888, actual_el)
+    finally:
+        main_mod.USER_ATTACHMENT_QUOTA_BYTES = orig_quota
+
     # M-3: DELETE /api/me/conversations 同步清除 user_contacts 与 user_message_edges
     with db_mod.get_conn() as conn:
         before_contacts = conn.execute("SELECT COUNT(*) FROM user_contacts").fetchone()[0]

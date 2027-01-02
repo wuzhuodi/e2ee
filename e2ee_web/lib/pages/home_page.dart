@@ -963,6 +963,58 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                   ),
                 )
+              else if (widget.client.authExpired)
+                Material(
+                  color: cs.errorContainer,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.lock_reset,
+                          size: 18,
+                          color: cs.onErrorContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.client.error ?? '登录已过期，请重新登录',
+                            style: TextStyle(
+                              color: cs.onErrorContainer,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: () async {
+                            final client = widget.client;
+                            await client.logout();
+                            if (!context.mounted) return;
+                            Navigator.of(context).pushAndRemoveUntil(
+                              MaterialPageRoute(
+                                builder: (_) => const LoginPage(),
+                              ),
+                              (route) => false,
+                            );
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              client.dispose();
+                            });
+                          },
+                          style: TextButton.styleFrom(
+                            foregroundColor: cs.onErrorContainer,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            minimumSize: const Size(0, 32),
+                          ),
+                          child: const Text('重新登录'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
               else if (!connected)
                 Material(
                   color: cs.errorContainer,

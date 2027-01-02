@@ -7,7 +7,7 @@ const _chatStorageQueues = new Map();
 function chatStorage(id, operation, params) {
   const prev = _chatStorageQueues.get(id) || Promise.resolve();
   const run = prev.catch(() => {}).then(() => _chatStorageImpl(id, operation, params));
-  const tail = run.finally(() => {
+  const tail = run.catch(() => {}).finally(() => {
     if (_chatStorageQueues.get(id) === tail) {
       _chatStorageQueues.delete(id);
     }

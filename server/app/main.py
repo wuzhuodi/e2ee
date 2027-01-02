@@ -851,15 +851,27 @@ def _record_attachment_db_sync(
         )
 
 
-def _reserve_upload_quota_sync(user_id: int, reserve_bytes: int) -> tuple[bool, int]:
-    """原子检查并预占单用户附件暂存配额，防止并发上传 TOCTOU 绕过上限。"""
+def _reserve_upload_quota_sync(
+    user_id: int,
+    reserve_bytes: int,
+    *,
+    min_bytes: int | None = None,
+) -> tuple[bool, int]:
+    """原子检查并预占单用户附件暂存配额，防止并发上传 TOCTOU 绕过上限。
+
+    当指定 `min_bytes`（用于无 Content-Length 的流式上传）时，若剩余配额不足 `reserve_bytes`
+    但仍 >= `min_bytes`，则弹性预占全部剩余配额并返回实际预占字节数，避免小文件被误拒 413。
+    """
     with _quota_lock:
         used = get_user_attachment_usage_bytes(user_id)
         inflight = _inflight_upload_bytes.get(user_id, 0)
-        if used + inflight + reserve_bytes > USER_ATTACHMENT_QUOTA_BYTES:
-            return False, used + inflight
-        _inflight_upload_bytes[user_id] = inflight + reserve_bytes
-        return True, used + inflight
+        remaining = USER_ATTACHMENT_QUOTA_BYTES - (used + inflight)
+        required_min = reserve_bytes if min_bytes is None else min_bytes
+        if remaining < required_min:
+            return False, 0
+        actual = min(reserve_bytes, remaining)
+        _inflight_upload_bytes[user_id] = inflight + actual
+        return True, actual
 
 
 def _release_upload_quota(user_id: int, reserve_bytes: int) -> None:
@@ -915,15 +927,17 @@ async def upload_attachment(
     if not security.check_and_record_attachment_upload(user["user_id"]):
         raise HTTPException(status_code=429, detail="上传附件过于频繁，请稍后再试")
 
-    ok, _ = await asyncio.to_thread(
-        _reserve_upload_quota_sync, user["user_id"], initial_reserve
+    ok, reserved_bytes = await asyncio.to_thread(
+        _reserve_upload_quota_sync,
+        user["user_id"],
+        initial_reserve,
+        min_bytes=1 if is_chunked else initial_reserve,
     )
     if not ok:
         raise HTTPException(
             status_code=413,
             detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
         )
-    reserved_bytes = initial_reserve
 
     att_id = uuid.uuid4().hex
     tmp_target = ATTACHMENTS_DIR / f"{att_id}.tmp"
@@ -957,15 +971,18 @@ async def upload_attachment(
                     max(_CHUNKED_QUOTA_STEP_BYTES, needed),
                     MAX_ATTACHMENT_BYTES - reserved_bytes,
                 )
-                ok_more, _ = await asyncio.to_thread(
-                    _reserve_upload_quota_sync, user["user_id"], step
+                ok_more, added = await asyncio.to_thread(
+                    _reserve_upload_quota_sync,
+                    user["user_id"],
+                    step,
+                    min_bytes=needed,
                 )
                 if not ok_more:
                     raise HTTPException(
                         status_code=413,
                         detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
                     )
-                reserved_bytes += step
+                reserved_bytes += added
             buf.extend(chunk)
             if len(buf) >= flush_threshold:
                 to_write = bytes(buf)

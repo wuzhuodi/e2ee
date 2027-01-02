@@ -13,6 +13,7 @@ import '../image_utils.dart';
 import '../message_payload.dart';
 import '../notifications.dart';
 import '../update_checker.dart';
+import 'login_page.dart';
 import 'video_player_page.dart';
 
 class _PendingAttachment {
@@ -1076,8 +1077,19 @@ class _ChatPageState extends State<ChatPage> {
         }
         final group = widget.client.groupOf(widget.peer);
         final title = widget.client.conversationTitle(widget.peer);
-        final hasPendingKey =
-            !_isGroup && widget.client.pendingSafetyNumber(widget.peer) != null;
+        final pendingKeyPeers = _isGroup
+            ? (group?.members ?? const <String>[])
+                  .where(
+                    (m) =>
+                        m != widget.client.username &&
+                        widget.client.pendingSafetyNumber(m) != null,
+                  )
+                  .toList()
+            : [
+                if (widget.client.pendingSafetyNumber(widget.peer) != null)
+                  widget.peer,
+              ];
+        final hasPendingKey = pendingKeyPeers.isNotEmpty;
         final connected = widget.client.connected;
         final showOnline = widget.client.canShowOnlineStatus && connected;
         final peerOnline = _isGroup
@@ -1194,6 +1206,65 @@ class _ChatPageState extends State<ChatPage> {
                     ),
                   ),
                 )
+              else if (widget.client.authExpired)
+                Material(
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.lock_reset,
+                          size: 16,
+                          color: Theme.of(context).colorScheme.onErrorContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.client.error ?? '登录已过期，请重新登录',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onErrorContainer,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        TextButton(
+                          onPressed: () async {
+                            final client = widget.client;
+                            await client.logout();
+                            if (!context.mounted) return;
+                            Navigator.of(context).pushAndRemoveUntil(
+                              MaterialPageRoute(
+                                builder: (_) => const LoginPage(),
+                              ),
+                              (route) => false,
+                            );
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              client.dispose();
+                            });
+                          },
+                          style: TextButton.styleFrom(
+                            foregroundColor: Theme.of(context)
+                                .colorScheme
+                                .onErrorContainer,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 28),
+                          ),
+                          child: const Text(
+                            '重新登录',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
               else if (!connected)
                 Material(
                   color: Theme.of(context).colorScheme.errorContainer,
@@ -1241,10 +1312,14 @@ class _ChatPageState extends State<ChatPage> {
                       Icons.warning_amber,
                       color: Colors.orange,
                     ),
-                    title: const Text('对方安全码已变更，需核对后信任'),
+                    title: Text(
+                      _isGroup
+                          ? '群成员 ${pendingKeyPeers.first} 安全码已变更，需核对后信任'
+                          : '对方安全码已变更，需核对后信任',
+                    ),
                     trailing: TextButton(
                       onPressed: () => _showIdentityChangeDialog(
-                        targetPeer: widget.peer,
+                        targetPeer: pendingKeyPeers.first,
                         retrySend: () async {},
                       ),
                       child: const Text('核对'),
