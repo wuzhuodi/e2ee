@@ -680,27 +680,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _wrapWithPrivacyBlur(Widget child) {
-    if (!_privacyBlurActive) return child;
     final cs = Theme.of(context).colorScheme;
+    // 文件选择器可能触发 inactive。保留聊天页的位置和状态，
+    // 让正在等待选择结果的操作在遮罩切换后仍可完成。
     return Stack(
       fit: StackFit.expand,
       children: [
         child,
-        BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: Container(
-            color: cs.surface.withValues(alpha: 0.72),
-            alignment: Alignment.center,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.lock_outline, size: 48, color: cs.primary),
-                const SizedBox(height: 12),
-                Text(kAppName, style: Theme.of(context).textTheme.titleMedium),
-              ],
+        if (_privacyBlurActive)
+          BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
+              color: cs.surface.withValues(alpha: 0.72),
+              alignment: Alignment.center,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.lock_outline, size: 48, color: cs.primary),
+                  const SizedBox(height: 12),
+                  Text(kAppName, style: Theme.of(context).textTheme.titleMedium),
+                ],
+              ),
             ),
           ),
-        ),
       ],
     );
   }
