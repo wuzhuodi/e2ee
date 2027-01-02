@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈问题。**若涉及安全漏洞，请勿在此提交，请前往 [Security Advisories](https://github.com/wuzhuodi/e2ee/security/advisories/new) 私密报告。**
+        感谢反馈问题。**若涉及安全漏洞，请勿在此提交，请前往 [Security Advisories](https://github.com/wuzhuodi/qivern/security/advisories/new) 私密报告。**
         提交日志或截图前，请务必移除真实密码、Token、私钥及私有服务器敏感信息。
 
   - type: dropdown

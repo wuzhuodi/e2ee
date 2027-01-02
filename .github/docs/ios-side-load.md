@@ -12,7 +12,7 @@ git init
 git add .
 git commit -m "init e2e chat"
 git branch -M main
-git remote add origin https://github.com/wuzhuodi/e2ee.git
+git remote add origin https://github.com/wuzhuodi/qivern.git
 git push -u origin main
 ```
 

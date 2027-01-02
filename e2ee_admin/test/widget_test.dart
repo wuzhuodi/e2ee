@@ -190,7 +190,7 @@ void main() {
           'draft': false,
           'prerelease': false,
           'body': '新增管理端功能',
-          'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v2.1.0',
+          'html_url': 'https://github.com/wuzhuodi/qivern/releases/tag/v2.1.0',
         })),
         200,
       );

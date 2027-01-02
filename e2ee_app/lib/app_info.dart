@@ -5,4 +5,4 @@ const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
   defaultValue: '2.0.0',
 );
-const String kGitHubRepo = 'wuzhuodi/e2ee';
+const String kGitHubRepo = 'wuzhuodi/qivern';

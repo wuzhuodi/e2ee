@@ -1,5 +1,5 @@
 (() => {
-  const REPO = "wuzhuodi/e2ee";
+  const REPO = "wuzhuodi/qivern";
   const RELEASE_FALLBACK = `https://github.com/${REPO}/releases/latest`;
 
   // 1. Theme toggle

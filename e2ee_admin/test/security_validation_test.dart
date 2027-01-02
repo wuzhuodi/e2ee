@@ -221,7 +221,7 @@ void main() {
     });
     final res = await UpdateChecker.checkLatestRelease(
       currentVersion: '1.4.0',
-      repo: 'wuzhuodi/e2ee',
+      repo: 'wuzhuodi/qivern',
       httpClient: client,
     );
     expect(res.hasUpdate, isFalse);

@@ -15,7 +15,7 @@
 
 请优先通过 GitHub 官方私密通道提交漏洞报告：
 
-- **私密漏洞报告（推荐）**：前往 [GitHub Security Advisories](https://github.com/wuzhuodi/e2ee/security/advisories/new) 创建私密安全报告。
+- **私密漏洞报告（推荐）**：前往 [GitHub Security Advisories](https://github.com/wuzhuodi/qivern/security/advisories/new) 创建私密安全报告。
 
 为了帮助我们更快定位与修复，请在报告中尽量包含：
 

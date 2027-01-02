@@ -4,7 +4,7 @@
 
 ## 部署网页版
 
-1. 从 [GitHub Releases](https://github.com/wuzhuodi/e2ee/releases) 下载 `qivern-web.zip` 并解压到静态站点根目录，例如 `/var/www/qivern-web`。确认该目录直接包含 `index.html`、`main.dart.js`、`assets/`、`canvaskit/` 和 `pkg/`。
+1. 从 [GitHub Releases](https://github.com/wuzhuodi/qivern/releases) 下载 `qivern-web.zip` 并解压到静态站点根目录，例如 `/var/www/qivern-web`。确认该目录直接包含 `index.html`、`main.dart.js`、`assets/`、`canvaskit/` 和 `pkg/`。
 2. 为网页版配置独立的 HTTPS 域名，例如 `web.example.com`。让静态站点从域名根路径提供文件，并为 `.wasm` 返回 `application/wasm`。
 3. 打开 `https://web.example.com/`，在登录页填写聊天服务器的 HTTPS 地址，例如 `https://chat.example.com`。聊天服务仍通过该地址提供 `/api/` 和 `/ws`。
 

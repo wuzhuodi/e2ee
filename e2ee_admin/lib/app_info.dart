@@ -6,4 +6,4 @@ const String kAdminAppVersion = String.fromEnvironment(
   defaultValue: '2.0.0',
 );
 const String kCopyrightOwner = 'Wu Zhuodi';
-const String kGitHubRepo = 'wuzhuodi/e2ee';
+const String kGitHubRepo = 'wuzhuodi/qivern';

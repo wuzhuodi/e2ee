@@ -60,7 +60,7 @@ representative at an online or offline event.
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement at
-https://github.com/wuzhuodi/e2ee/security/advisories/new or by contacting the
+https://github.com/wuzhuodi/qivern/security/advisories/new or by contacting the
 repository maintainer (@wuzhuodi).
 All complaints will be reviewed and investigated promptly and fairly.
 
