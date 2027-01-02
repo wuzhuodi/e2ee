@@ -49,3 +49,6 @@ e2ee_admin/windows/flutter/ephemeral/
 # ===== 临时文件 =====
 *.log
 *.tar.gz
+
+# ===== 设计源文件 =====
+*.psd
