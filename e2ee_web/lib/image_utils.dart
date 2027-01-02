@@ -33,6 +33,31 @@ const int _cleanPngMaxBytes = 400 * 1024;
 const int _targetMaxBytes = 750 * 1024;
 const int _hardMaxBytes = 1024 * 1024;
 const int _maxDimension = 1600;
+const int _maxDecodedPixels = 40 * 1000 * 1000; // 40 MP 像素预算，防止解压炸弹 OOM
+const int _maxSingleDimension = 16384;
+
+/// 完整像素解码前先仅解析图片头尺寸，防止极小压缩包展开为超高分辨率位图耗尽内存。
+img.Decoder _validateImageHeaderBeforeDecode(Uint8List rawBytes) {
+  final decoder = img.findDecoderForData(rawBytes);
+  if (decoder == null) {
+    throw const FormatException('不支持的图片格式或文件已损坏');
+  }
+  final img.DecodeInfo? info;
+  try {
+    info = decoder.startDecode(rawBytes);
+  } on img.ImageException {
+    throw const FormatException('图片分辨率过高（超过 4000 万像素安全上限）或格式已损坏');
+  }
+  if (info == null || info.width <= 0 || info.height <= 0) {
+    throw const FormatException('不支持的图片格式或文件已损坏');
+  }
+  if (info.width > _maxSingleDimension ||
+      info.height > _maxSingleDimension ||
+      info.width * info.height > _maxDecodedPixels) {
+    throw const FormatException('图片分辨率过高（超过 4000 万像素安全上限），请先压缩后再发送');
+  }
+  return decoder;
+}
 
 PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
   if (rawBytes.isEmpty) {
@@ -52,7 +77,8 @@ PreparedImage _prepareSync(Uint8List rawBytes, String filename) {
     // GIF 块解析失败时绝不原样透传可能含 Comment/XMP 的字节，转入全量重编码路径（不可解码则抛 FormatException）
   }
 
-  final decoded = img.decodeImage(rawBytes);
+  final decoder = _validateImageHeaderBeforeDecode(rawBytes);
+  final decoded = decoder.decodeFrame(0) ?? img.decodeImage(rawBytes);
   if (decoded == null) {
     throw const FormatException('不支持的图片格式或文件已损坏');
   }

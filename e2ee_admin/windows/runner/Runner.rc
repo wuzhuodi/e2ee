@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "Wu Zhuodi" "\0"
-            VALUE "FileDescription", "E2EE Server Admin" "\0"
+            VALUE "FileDescription", "Qivern Server Admin" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "e2ee_admin" "\0"
+            VALUE "InternalName", "QivernAdmin" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Wu Zhuodi. All rights reserved." "\0"
-            VALUE "OriginalFilename", "e2ee_admin.exe" "\0"
-            VALUE "ProductName", "E2EE Server Admin" "\0"
+            VALUE "OriginalFilename", "QivernAdmin.exe" "\0"
+            VALUE "ProductName", "Qivern Server Admin" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from . import messaging, security
 from .db import (
@@ -47,7 +48,20 @@ logger = logging.getLogger("uvicorn")
 SESSION_DAYS = 30
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 单文件 50 MB 加密附件上限
 MAX_GROUP_MEMBERS = 100                  # 单群人数上限
-_QUOTA_MB = max(50, int(os.environ.get("E2EE_USER_ATTACHMENT_QUOTA_MB", "500")))
+def _parse_quota_mb() -> int:
+    raw = os.environ.get("E2EE_USER_ATTACHMENT_QUOTA_MB", "500").strip()
+    if not raw:
+        return 500
+    try:
+        return max(50, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid E2EE_USER_ATTACHMENT_QUOTA_MB=%r; falling back to 500 MB", raw
+        )
+        return 500
+
+
+_QUOTA_MB = _parse_quota_mb()
 USER_ATTACHMENT_QUOTA_BYTES = _QUOTA_MB * 1024 * 1024  # 单用户默认 500 MB 暂存总配额
 _SAFE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -196,7 +210,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="E2EE Chat Server",
+    title="Qivern Chat Server",
     lifespan=lifespan,
     docs_url="/docs" if _ENABLE_DOCS else None,
     redoc_url="/redoc" if _ENABLE_DOCS else None,
@@ -837,15 +851,27 @@ def _record_attachment_db_sync(
         )
 
 
-def _reserve_upload_quota_sync(user_id: int, reserve_bytes: int) -> tuple[bool, int]:
-    """原子检查并预占单用户附件暂存配额，防止并发上传 TOCTOU 绕过上限。"""
+def _reserve_upload_quota_sync(
+    user_id: int,
+    reserve_bytes: int,
+    *,
+    min_bytes: int | None = None,
+) -> tuple[bool, int]:
+    """原子检查并预占单用户附件暂存配额，防止并发上传 TOCTOU 绕过上限。
+
+    当指定 `min_bytes`（用于无 Content-Length 的流式上传）时，若剩余配额不足 `reserve_bytes`
+    但仍 >= `min_bytes`，则弹性预占全部剩余配额并返回实际预占字节数，避免小文件被误拒 413。
+    """
     with _quota_lock:
         used = get_user_attachment_usage_bytes(user_id)
         inflight = _inflight_upload_bytes.get(user_id, 0)
-        if used + inflight + reserve_bytes > USER_ATTACHMENT_QUOTA_BYTES:
-            return False, used + inflight
-        _inflight_upload_bytes[user_id] = inflight + reserve_bytes
-        return True, used + inflight
+        remaining = USER_ATTACHMENT_QUOTA_BYTES - (used + inflight)
+        required_min = reserve_bytes if min_bytes is None else min_bytes
+        if remaining < required_min:
+            return False, 0
+        actual = min(reserve_bytes, remaining)
+        _inflight_upload_bytes[user_id] = inflight + actual
+        return True, actual
 
 
 def _release_upload_quota(user_id: int, reserve_bytes: int) -> None:
@@ -901,15 +927,17 @@ async def upload_attachment(
     if not security.check_and_record_attachment_upload(user["user_id"]):
         raise HTTPException(status_code=429, detail="上传附件过于频繁，请稍后再试")
 
-    ok, _ = await asyncio.to_thread(
-        _reserve_upload_quota_sync, user["user_id"], initial_reserve
+    ok, reserved_bytes = await asyncio.to_thread(
+        _reserve_upload_quota_sync,
+        user["user_id"],
+        initial_reserve,
+        min_bytes=1 if is_chunked else initial_reserve,
     )
     if not ok:
         raise HTTPException(
             status_code=413,
             detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
         )
-    reserved_bytes = initial_reserve
 
     att_id = uuid.uuid4().hex
     tmp_target = ATTACHMENTS_DIR / f"{att_id}.tmp"
@@ -943,15 +971,18 @@ async def upload_attachment(
                     max(_CHUNKED_QUOTA_STEP_BYTES, needed),
                     MAX_ATTACHMENT_BYTES - reserved_bytes,
                 )
-                ok_more, _ = await asyncio.to_thread(
-                    _reserve_upload_quota_sync, user["user_id"], step
+                ok_more, added = await asyncio.to_thread(
+                    _reserve_upload_quota_sync,
+                    user["user_id"],
+                    step,
+                    min_bytes=needed,
                 )
                 if not ok_more:
                     raise HTTPException(
                         status_code=413,
                         detail=f"您的加密附件暂存空间已达上限（{_QUOTA_MB} MB），请稍后再试",
                     )
-                reserved_bytes += step
+                reserved_bytes += added
             buf.extend(chunk)
             if len(buf) >= flush_threshold:
                 to_write = bytes(buf)
@@ -1038,6 +1069,7 @@ def download_attachment(
     return StreamingResponse(
         _stream_attachment(),
         media_type="application/octet-stream",
+        background=BackgroundTask(fh.close),
         headers={
             "Accept-Ranges": "none",
             "Content-Length": str(file_size),
@@ -1137,11 +1169,26 @@ async def create_group(
     req: CreateGroupRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    if not security.check_and_record_group_write(user["user_id"]):
-        raise HTTPException(status_code=429, detail="群组操作过于频繁，请稍后再试")
     name = req.name.strip()
     if not name or len(name) > 64:
         raise HTTPException(status_code=400, detail="群名称长度需在 1~64 字符之间")
+    other_members = {
+        m.strip()
+        for m in req.members
+        if isinstance(m, str) and m.strip() and m.strip() != user["username"]
+    }
+    if not other_members:
+        raise HTTPException(status_code=400, detail="群组至少需要 2 名成员")
+    if len(other_members) + 1 > MAX_GROUP_MEMBERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"群组成员数量不能超过 {MAX_GROUP_MEMBERS} 人",
+        )
+    features = await asyncio.to_thread(get_server_features)
+    # M-5/M-2: show_users=false 时按真实去重候选成员数全额计费，杜绝截断导致批量探测用户名绕过配额
+    write_cost = 1 if features["show_users"] else len(other_members)
+    if not security.check_and_record_group_write(user["user_id"], cost=write_cost):
+        raise HTTPException(status_code=429, detail="群组操作过于频繁，请稍后再试")
     result, notify_ids = await asyncio.to_thread(
         _create_group_sync,
         user["user_id"],
@@ -1365,6 +1412,10 @@ def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, 
 
         conn.execute(
             "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+            (user_id, user_id),
+        )
+        conn.execute(
+            "DELETE FROM user_message_edges WHERE sender_id = ? OR recipient_id = ?",
             (user_id, user_id),
         )
         cur = conn.execute(

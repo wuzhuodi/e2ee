@@ -1,15 +1,37 @@
 (() => {
-  const REPO = "wuzhuodi/e2ee";
+  const REPO = "wuzhuodi/qivern";
   const RELEASE_FALLBACK = `https://github.com/${REPO}/releases/latest`;
 
-  // 1. Theme toggle
+  // 1. Theme toggle (gracefully degrade when localStorage is blocked in sandboxed WebViews)
   const root = document.documentElement;
   const themeBtn = document.getElementById("theme-toggle");
-  const savedTheme = localStorage.getItem("e2ee-site-theme");
-  const preferred = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  const brandLogo = document.getElementById("brand-logo");
+  const readSavedTheme = () => {
+    try {
+      return window.localStorage.getItem("e2ee-site-theme");
+    } catch (_) {
+      return null;
+    }
+  };
+  const writeSavedTheme = (mode) => {
+    try {
+      window.localStorage.setItem("e2ee-site-theme", mode);
+    } catch (_) {
+      // Storage unavailable; keep theme state in memory/DOM only.
+    }
+  };
+  const savedTheme = readSavedTheme();
+  const preferred =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
   const setTheme = (mode) => {
     root.setAttribute("data-theme", mode);
-    localStorage.setItem("e2ee-site-theme", mode);
+    writeSavedTheme(mode);
+    if (brandLogo) {
+      brandLogo.src = mode === "light" ? "./logo-light.png" : "./logo-dark.png";
+    }
     if (themeBtn) {
       themeBtn.setAttribute("aria-label", mode === "light" ? "切换到深色模式" : "切换到浅色模式");
       themeBtn.innerHTML = mode === "light"
@@ -108,7 +130,8 @@
       }
       document.querySelectorAll("[data-asset-name]").forEach((el) => {
         const expected = el.getAttribute("data-asset-name");
-        const match = assets.find((a) => a.name === expected);
+        const fallback = el.getAttribute("data-asset-fallback");
+        const match = assets.find((a) => a.name === expected) || (fallback ? assets.find((a) => a.name === fallback) : null);
         const link = el.matches("a.dl-link") ? el : el.querySelector("a.dl-link");
         const sizeEl = el.matches("a.dl-link")
           ? document.querySelector(`[data-asset-meta="${expected}"]`)
@@ -120,7 +143,7 @@
               sizeEl.textContent && sizeEl.textContent.includes("：")
                 ? `${sizeEl.textContent.split("：")[0]}：`
                 : "";
-            sizeEl.textContent = `${labelPrefix}${expected} · ${formatSize(match.size)}`;
+            sizeEl.textContent = `${labelPrefix}${match.name} · ${formatSize(match.size)}`;
           }
         } else if (link) {
           link.href = data.html_url || RELEASE_FALLBACK;

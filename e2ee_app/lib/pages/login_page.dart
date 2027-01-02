@@ -24,7 +24,7 @@ class LoginPage extends StatefulWidget {
 class _LoginPageState extends State<LoginPage> {
   final _username = TextEditingController();
   final _password = TextEditingController();
-  final _server = TextEditingController(text: 'http://127.0.0.1:8000');
+  final _server = TextEditingController();
   bool _loading = false;
   bool _restoring = true;
   bool _obscurePassword = true;
@@ -305,16 +305,27 @@ class _LoginPageState extends State<LoginPage> {
                       children: [
                         Row(
                           children: [
-                            Container(
-                              width: 44,
-                              height: 44,
-                              decoration: BoxDecoration(
-                                color: cs.primary,
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              child: Icon(
-                                Icons.forum_rounded,
-                                color: cs.onPrimary,
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(14),
+                              child: Image.asset(
+                                Theme.of(context).brightness == Brightness.dark
+                                    ? 'assets/logo_dark.png'
+                                    : 'assets/logo_light.png',
+                                width: 44,
+                                height: 44,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, _, _) => Container(
+                                  width: 44,
+                                  height: 44,
+                                  decoration: BoxDecoration(
+                                    color: cs.primary,
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                  child: Icon(
+                                    Icons.forum_rounded,
+                                    color: cs.onPrimary,
+                                  ),
+                                ),
                               ),
                             ),
                             const SizedBox(width: 14),
@@ -350,7 +361,7 @@ class _LoginPageState extends State<LoginPage> {
                           decoration: field(
                             '服务器地址',
                             Icons.dns_outlined,
-                            hint: 'chat.example.com（默认 https://）',
+                            hint: 'chat.example.com',
                             suffix: _recent.isEmpty
                                 ? null
                                 : PopupMenuButton<String>(

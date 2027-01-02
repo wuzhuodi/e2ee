@@ -680,27 +680,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _wrapWithPrivacyBlur(Widget child) {
-    if (!_privacyBlurActive) return child;
     final cs = Theme.of(context).colorScheme;
+    // 文件选择器可能触发 inactive。保留聊天页的位置和状态，
+    // 让正在等待选择结果的操作在遮罩切换后仍可完成。
     return Stack(
       fit: StackFit.expand,
       children: [
         child,
-        BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: Container(
-            color: cs.surface.withValues(alpha: 0.72),
-            alignment: Alignment.center,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.lock_outline, size: 48, color: cs.primary),
-                const SizedBox(height: 12),
-                Text(kAppName, style: Theme.of(context).textTheme.titleMedium),
-              ],
+        if (_privacyBlurActive)
+          BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
+              color: cs.surface.withValues(alpha: 0.72),
+              alignment: Alignment.center,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.lock_outline, size: 48, color: cs.primary),
+                  const SizedBox(height: 12),
+                  Text(kAppName, style: Theme.of(context).textTheme.titleMedium),
+                ],
+              ),
             ),
           ),
-        ),
       ],
     );
   }
@@ -716,8 +718,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             username: widget.client.username,
             serverBase: widget.client.base,
             storageId: widget.client.storageId,
-            onUnlocked: (_, session) =>
-                widget.client.unlockWithSession(session),
+            onUnlocked: (unlockContext, session) async {
+              try {
+                await widget.client.unlockWithSession(session);
+              } on ApiException catch (e) {
+                if (e.isUnauthorized) {
+                  // M-8: 锁屏期间令牌失效，清理会话并立即跳回登录页
+                  final client = widget.client;
+                  await ChatClient.clearSavedSession();
+                  await client.lock(disconnectWs: true);
+                  if (unlockContext.mounted) {
+                    Navigator.of(unlockContext).pushAndRemoveUntil(
+                      MaterialPageRoute(builder: (_) => const LoginPage()),
+                      (route) => false,
+                    );
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      client.dispose();
+                    });
+                  }
+                  return;
+                }
+                rethrow;
+              }
+            },
             onBeforeResetLocalData: () =>
                 widget.client.clearServerConversationsQuietly(),
             onSwitchAccount: (unlockContext) async {
@@ -818,12 +841,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 tooltip: connected
                     ? (widget.client.canShowServerUsers ? '刷新群组与成员' : '刷新群组')
                     : '重新连接',
-                onPressed: () {
-                  if (!connected) {
-                    widget.client.reconnectNow();
-                  } else {
-                    widget.client.refreshGroups();
-                    widget.client.refreshServerDirectory();
+                onPressed: () async {
+                  try {
+                    if (!connected) {
+                      await widget.client.reconnectNow();
+                    } else {
+                      await Future.wait([
+                        widget.client.refreshGroups(),
+                        widget.client.refreshServerDirectory(),
+                      ]);
+                    }
+                  } catch (e) {
+                    debugPrint('手动刷新失败: $e');
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          friendlyErrorMessage(e, fallback: '刷新失败，请检查网络后重试'),
+                        ),
+                      ),
+                    );
                   }
                 },
               ),
@@ -906,7 +943,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         Expanded(
                           child: Text(
                             widget.client.error ??
-                                '当前服务器已开启强制屏幕保护，请将 E2EE App 升级至最新版本后再使用',
+                                '当前服务器已开启强制屏幕保护，请将 Qivern 升级至最新版本后再使用',
                             style: TextStyle(
                               color: cs.onErrorContainer,
                               fontSize: 13,
@@ -923,6 +960,58 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             minimumSize: const Size(0, 32),
                           ),
                           child: const Text('检查更新'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (widget.client.authExpired)
+                Material(
+                  color: cs.errorContainer,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.lock_reset,
+                          size: 18,
+                          color: cs.onErrorContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            widget.client.error ?? '登录已过期，请重新登录',
+                            style: TextStyle(
+                              color: cs.onErrorContainer,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: () async {
+                            final client = widget.client;
+                            await client.logout();
+                            if (!context.mounted) return;
+                            Navigator.of(context).pushAndRemoveUntil(
+                              MaterialPageRoute(
+                                builder: (_) => const LoginPage(),
+                              ),
+                              (route) => false,
+                            );
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              client.dispose();
+                            });
+                          },
+                          style: TextButton.styleFrom(
+                            foregroundColor: cs.onErrorContainer,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            minimumSize: const Size(0, 32),
+                          ),
+                          child: const Text('重新登录'),
                         ),
                       ],
                     ),

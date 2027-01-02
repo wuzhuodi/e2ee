@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ if str(SERVER_DIR) not in sys.path:
 
 import app.db as db_mod
 import app.main as main_mod
+import app.messaging as messaging_mod
 import app.security as sec_mod
 import manage as manage_mod
 
@@ -69,6 +71,31 @@ def _login(client: TestClient, username: str, password: str = "Password123!", ip
     )
     assert r.status_code == 200, r.text
     return r.json()["token"]
+
+
+def test_ws_auth_ok_precedes_broadcast_during_connection(isolated_env, monkeypatch):
+    client, _, _ = isolated_env
+    token = _login(client, "alice")
+    registered = threading.Event()
+    resume = threading.Event()
+    set_user_online = messaging_mod.set_user_online_db
+
+    def pause_presence_write(user_id, online):
+        if online:
+            registered.set()
+            resume.wait(timeout=5)
+        set_user_online(user_id, online)
+
+    monkeypatch.setattr(messaging_mod, "set_user_online_db", pause_presence_write)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        try:
+            assert registered.wait(timeout=5)
+            client.portal.call(messaging_mod.broadcast_users_updated)
+        finally:
+            resume.set()
+        assert ws.receive_json()["type"] == "auth_ok"
+        assert ws.receive_json()["type"] == "users_updated"
 
 
 def test_docs_disabled_by_default_and_dual_rate_limit(isolated_env):
@@ -1182,10 +1209,123 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
             assert err_frame["type"] == "error"
             assert "冲突" in err_frame["detail"]
 
-    # Round 7 M-1: WS 全部断开后，_presence_locks 必须自动回收归零（无内存泄漏）
-    assert len(main_mod.messaging.manager._presence_locks) == 0
+            # H-1: 仅单向发过一条私聊密文时，绝不得建立 user_contacts
+            with db_mod.get_conn() as conn:
+                one_way_contacts = conn.execute(
+                    "SELECT COUNT(*) FROM user_contacts"
+                ).fetchone()[0]
+                assert one_way_contacts == 0
 
-    # M-3: DELETE /api/me/conversations 同步清除 user_contacts
+            # Bob 回复一条私聊消息后，形成双向往来，才写入 user_contacts
+            ws_b.send_text(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "to": "alice",
+                        "id": "bob-mutual-reply-1",
+                        "ciphertext": base64.b64encode(b"reply-ct").decode(),
+                    }
+                )
+            )
+            b_ack = json.loads(ws_b.receive_text())
+            while b_ack["type"] == "presence" or (
+                b_ack["type"] == "message"
+                and b_ack.get("id") == "same-msg-id-cross-scope"
+            ):
+                b_ack = json.loads(ws_b.receive_text())
+            assert b_ack["type"] == "sent"
+            assert b_ack["id"] == "bob-mutual-reply-1"
+            a_recv = json.loads(ws_a.receive_text())
+            while a_recv["type"] == "presence":
+                a_recv = json.loads(ws_a.receive_text())
+            assert a_recv["type"] == "message"
+
+    # Round 7 M-1 & 2c5148d M-1: WS 全部断开后，锁与 epoch 状态必须全部自动回收归零（无内存泄漏）
+    assert len(main_mod.messaging.manager._presence_locks) == 0
+    assert len(main_mod.messaging.manager._presence_broadcast_locks) == 0
+    assert len(main_mod.messaging.manager._presence_epoch) == 0
+
+    # 2c5148d M-2: show_users=false 下建群先拒绝超 MAX_GROUP_MEMBERS（不扣配额），且不截断按真实去重人数计费
+    sec_mod.reset_all_rate_limits()
+    db_mod.set_server_features(show_users=False, show_online=True)
+    r_too_many = client.post(
+        "/api/groups",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        json={
+            "name": "超限群",
+            "members": [f"probe_over_{i}" for i in range(main_mod.MAX_GROUP_MEMBERS + 5)],
+        },
+    )
+    assert r_too_many.status_code == 400
+    # 41 个候选成员超过 40 次/5分钟配额上限，必须直接 429（不再被截断为 20）
+    r_enum_41 = client.post(
+        "/api/groups",
+        headers={"Authorization": f"Bearer {tok_alice}"},
+        json={
+            "name": "探测群",
+            "members": [f"probe_enum_{i}" for i in range(41)],
+        },
+    )
+    assert r_enum_41.status_code == 429
+    sec_mod.reset_all_rate_limits()
+
+    # 2e31bed M-1 & M-2: 顶号重连保留 _announced_online 防幽灵在线；kick_upgrade_required 锁内复核能力声明防误踢
+    import asyncio
+
+    class _DummyWs:
+        def __init__(self):
+            self.closed_codes = []
+            self.sent = []
+
+        async def accept(self):
+            pass
+
+        async def send_text(self, text):
+            self.sent.append(text)
+
+        async def close(self, code=1000):
+            self.closed_codes.append(code)
+
+    async def _check_reconnect_and_upgrade_guard():
+        mgr = main_mod.messaging.manager
+        uid = 998877
+        ws1 = _DummyWs()
+        ws2 = _DummyWs()
+        await mgr.connect(uid, ws1, username="ghost_check", client_caps=set(), already_accepted=True)
+        assert mgr.mark_announced_online(uid, ws1) is True
+        # ws2 顶掉 ws1 后未及重新 mark_announced_online 即断开，仍须保留 was_announced=True 以触发离线广播
+        old = await mgr.connect(
+            uid,
+            ws2,
+            username="ghost_check",
+            client_caps=set(main_mod.messaging.REQUIRED_SCREEN_SECURITY_CAPS),
+            already_accepted=True,
+        )
+        assert old is ws1
+        # M-2: ws2 已具备完整屏幕保护能力，kick_upgrade_required 进锁复核后绝不得误踢 ws2
+        await main_mod.messaging.kick_upgrade_required(uid, "ghost_check")
+        assert mgr.get(uid) is ws2
+        assert ws2.closed_codes == []
+        went_offline, was_announced = mgr.disconnect(uid, ws2)
+        assert went_offline is True
+        assert was_announced is True
+        mgr._maybe_prune_epoch(uid)
+
+    asyncio.run(_check_reconnect_and_upgrade_guard())
+
+    # fe399ee Low: 剩余配额不足 1 MB 时，无 Content-Length 的弹性预占允许上传更小附件
+    orig_quota = main_mod.USER_ATTACHMENT_QUOTA_BYTES
+    try:
+        main_mod.USER_ATTACHMENT_QUOTA_BYTES = 500 * 1024  # 500 KB < 1 MB step
+        ok_el, actual_el = main_mod._reserve_upload_quota_sync(
+            8888, main_mod._CHUNKED_QUOTA_STEP_BYTES, min_bytes=1
+        )
+        assert ok_el is True and actual_el == 500 * 1024
+        main_mod._release_upload_quota(8888, actual_el)
+    finally:
+        main_mod.USER_ATTACHMENT_QUOTA_BYTES = orig_quota
+
+    # M-3: DELETE /api/me/conversations 同步清除 user_contacts 与 user_message_edges
     with db_mod.get_conn() as conn:
         before_contacts = conn.execute("SELECT COUNT(*) FROM user_contacts").fetchone()[0]
         assert before_contacts >= 1
@@ -1202,4 +1342,35 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
             "SELECT COUNT(*) FROM user_contacts WHERE user_a = ? OR user_b = ?",
             (alice_uid, alice_uid),
         ).fetchone()[0]
+        after_edges = conn.execute(
+            "SELECT COUNT(*) FROM user_message_edges WHERE sender_id = ? OR recipient_id = ?",
+            (alice_uid, alice_uid),
+        ).fetchone()[0]
         assert after_contacts == 0
+        assert after_edges == 0
+
+    # M-3 (v2 audit): WS ack 帧限流校验
+    sec_mod.reset_all_rate_limits()
+    for _ in range(120):
+        assert sec_mod.check_and_record_ws_event(999, "ack") is True
+    assert sec_mod.check_and_record_ws_event(999, "ack") is False
+
+    # M-7: delete_user_cascade 同步清理其他用户发往被删用户的 target_user_id 私聊附件
+    att_to_bob = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-User": "bob",
+        },
+        content=b"dm-attachment-for-bob",
+    )
+    assert att_to_bob.status_code == 200
+    bob_att_id = att_to_bob.json()["id"]
+    assert (db_mod.ATTACHMENTS_DIR / f"{bob_att_id}.bin").exists()
+    db_mod.delete_user_cascade("bob")
+    assert not (db_mod.ATTACHMENTS_DIR / f"{bob_att_id}.bin").exists()
+    with db_mod.get_conn() as conn:
+        rem = conn.execute(
+            "SELECT 1 FROM attachments WHERE id = ?", (bob_att_id,)
+        ).fetchone()
+        assert rem is None

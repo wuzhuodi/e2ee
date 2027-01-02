@@ -217,7 +217,7 @@ class UpdateChecker {
             headers: {
               'Accept': 'application/vnd.github+json',
               'X-GitHub-Api-Version': '2022-11-28',
-              'User-Agent': 'E2EE-App/$currentVersion',
+              'User-Agent': 'Qivern/$currentVersion',
             },
           )
           .timeout(timeout);
@@ -322,15 +322,14 @@ class UpdateChecker {
     required String repo,
     required Duration timeout,
   }) async {
-    final webResp = await client
-        .get(
-          webLatestReleaseUri(repo),
-          headers: {
-            'Accept': 'application/json',
-            'User-Agent': 'E2EE-App/$currentVersion',
-          },
-        )
-        .timeout(timeout);
+    final req = http.Request('GET', webLatestReleaseUri(repo))
+      ..followRedirects = false
+      ..headers.addAll({
+        'Accept': 'application/json',
+        'User-Agent': 'Qivern/$currentVersion',
+      });
+    final streamed = await client.send(req).timeout(timeout);
+    final webResp = await http.Response.fromStream(streamed).timeout(timeout);
 
     if (webResp.statusCode == 404) {
       return UpdateCheckResult(
@@ -341,42 +340,59 @@ class UpdateChecker {
     if (webResp.statusCode == 429) {
       throw const UpdateCheckException('检查更新过于频繁，请稍后再试');
     }
-    if (webResp.statusCode != 200) {
-      throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
-    }
 
     String tagName = '';
-    final bodyText = utf8.decode(webResp.bodyBytes, allowMalformed: true).trim();
-    if (bodyText.startsWith('{')) {
-      try {
-        final j = jsonDecode(bodyText);
-        if (j is Map<String, dynamic>) {
-          if (j['draft'] == true || j['prerelease'] == true) {
-            return UpdateCheckResult(
-              currentVersion: currentVersion,
-              hasUpdate: false,
-            );
+    if (webResp.statusCode >= 300 && webResp.statusCode < 400) {
+      // M-11: IOClient 跟随重定向后不会更新 response.request.url，禁用自动重定向后直接解析 Location 头
+      final loc = webResp.headers['location']?.trim() ?? '';
+      if (loc.isNotEmpty) {
+        final targetUri = webLatestReleaseUri(repo).resolve(loc);
+        if (targetUri.scheme.toLowerCase() == 'https' &&
+            targetUri.host.toLowerCase() == 'github.com') {
+          final finalPath = targetUri.path;
+          final expectedPrefix = '/${repo.toLowerCase()}/releases/tag/';
+          if (finalPath.toLowerCase().startsWith(expectedPrefix)) {
+            final rest =
+                finalPath.substring(expectedPrefix.length).split('/').first;
+            tagName = Uri.decodeComponent(rest).trim();
           }
-          tagName = (j['tag_name'] as String? ?? '').trim();
-        }
-      } catch (_) {}
-    }
-
-    // 兜底从重定向后的最终 URL（严格限定 https://github.com/<repo>/releases/tag/<tag>）提取 Latest 标签；
-    // 若仓库无任何正式版，GitHub 会跳转到 /releases（不含 /releases/tag/），此时视作无更新。
-    if (tagName.isEmpty) {
-      final finalUri = webResp.request?.url;
-      if (finalUri != null &&
-          finalUri.scheme.toLowerCase() == 'https' &&
-          finalUri.host.toLowerCase() == 'github.com') {
-        final finalPath = finalUri.path;
-        final expectedPrefix = '/${repo.toLowerCase()}/releases/tag/';
-        if (finalPath.toLowerCase().startsWith(expectedPrefix)) {
-          final rest =
-              finalPath.substring(expectedPrefix.length).split('/').first;
-          tagName = Uri.decodeComponent(rest).trim();
         }
       }
+    } else if (webResp.statusCode == 200) {
+      final bodyText =
+          utf8.decode(webResp.bodyBytes, allowMalformed: true).trim();
+      if (bodyText.startsWith('{')) {
+        try {
+          final j = jsonDecode(bodyText);
+          if (j is Map<String, dynamic>) {
+            if (j['draft'] == true || j['prerelease'] == true) {
+              return UpdateCheckResult(
+                currentVersion: currentVersion,
+                hasUpdate: false,
+              );
+            }
+            tagName = (j['tag_name'] as String? ?? '').trim();
+          }
+        } catch (_) {}
+      }
+
+      // 兼容自定义 HTTP 客户端已代为跟随重定向并返回最终 request.url 的情况
+      if (tagName.isEmpty) {
+        final finalUri = webResp.request?.url;
+        if (finalUri != null &&
+            finalUri.scheme.toLowerCase() == 'https' &&
+            finalUri.host.toLowerCase() == 'github.com') {
+          final finalPath = finalUri.path;
+          final expectedPrefix = '/${repo.toLowerCase()}/releases/tag/';
+          if (finalPath.toLowerCase().startsWith(expectedPrefix)) {
+            final rest =
+                finalPath.substring(expectedPrefix.length).split('/').first;
+            tagName = Uri.decodeComponent(rest).trim();
+          }
+        }
+      }
+    } else {
+      throw const UpdateCheckException('获取版本更新信息失败，请稍后重试');
     }
 
     final parts = parseVersionParts(tagName);
@@ -401,7 +417,7 @@ class UpdateChecker {
         final atomResp = await client
             .get(
               releasesAtomUri(repo),
-              headers: {'User-Agent': 'E2EE-App/$currentVersion'},
+              headers: {'User-Agent': 'Qivern/$currentVersion'},
             )
             .timeout(const Duration(seconds: 6));
         if (atomResp.statusCode == 200) {
@@ -597,12 +613,22 @@ class UpdateChecker {
     );
   }
 
-  /// 调用系统默认浏览器打开 GitHub Release 页面（仅允许 https://）；若系统不支持直接唤起则回退为复制链接。
-  static Future<void> openReleaseUrl(BuildContext context, String url) async {
+  /// 调用系统默认浏览器打开 GitHub Release 页面（仅允许受信任的本仓库 Release HTTPS 地址）；
+  /// 若系统不支持直接唤起则回退为复制链接。
+  static Future<void> openReleaseUrl(
+    BuildContext context,
+    String url, {
+    String repo = kGitHubRepo,
+  }) async {
+    if (!_isTrustedGitHubReleaseUrl(url, repo)) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已拦截不受信任的更新下载链接')),
+      );
+      return;
+    }
     final uri = Uri.tryParse(url.trim());
-    if (uri != null &&
-        uri.scheme.toLowerCase() == 'https' &&
-        uri.host.isNotEmpty) {
+    if (uri != null) {
       try {
         final ok = await launchUrl(
           uri,

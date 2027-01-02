@@ -1,7 +1,23 @@
 'use strict';
 
+// M-10: Serialize all IndexedDB operations per database id so deleteDatabase
+// always waits for in-flight transactions to commit and close without onblocked.
+const _chatStorageQueues = new Map();
+
+function chatStorage(id, operation, params) {
+  const prev = _chatStorageQueues.get(id) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => _chatStorageImpl(id, operation, params));
+  const tail = run.catch(() => {}).finally(() => {
+    if (_chatStorageQueues.get(id) === tail) {
+      _chatStorageQueues.delete(id);
+    }
+  });
+  _chatStorageQueues.set(id, tail);
+  return run;
+}
+
 // A transaction is acknowledged only after IndexedDB has committed it.
-async function chatStorage(id, operation, params) {
+async function _chatStorageImpl(id, operation, params) {
   const name = 'e2ee-chat-' + id;
   const request = req => new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);

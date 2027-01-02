@@ -5,16 +5,23 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: blob:; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
-  <link rel="icon" href="icon.svg">
-  <title>E2EE Web</title>
+  <!-- libsignal 9.0.2 / flutter_rust_bridge Web loader uses jsEval (new Function) and __wbg_eval at init; keep 'unsafe-eval' until upstream removes it -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: blob:; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Qivern">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="manifest.json">
+  <title>Qivern Web</title>
   <style>
-    body { margin: 0; font-family: system-ui, sans-serif; color: #00695c; }
-    main { height: 100vh; display: grid; place-items: center; background: #eff8f6; }
+    body { margin: 0; font-family: system-ui, sans-serif; color: #e2f1ff; }
+    main { height: 100vh; display: grid; place-items: center; background: #060d21; }
   </style>
 </head>
 <body>
-  <main id="startup">E2EE Web · 正在加载加密模块…</main>
+  <main id="startup">Qivern Web · 正在加载加密模块…</main>
   <script src="storage.js"></script>
   <script src="start.js"></script>
 </body>

@@ -172,13 +172,29 @@ class SshAdminController extends ChangeNotifier {
     });
   }
 
-  static String _formatFingerprint(Uint8List bytes) {
-    // 若传入原始公钥字节较长则取 SHA-256，若已是 16/32 字节摘要则直接格式化十六进制指纹
+  @visibleForTesting
+  static String formatFingerprint(Uint8List bytes) {
+    // dartssh2 onVerifyHostKey 回调提供 16 字节 MD5 指纹；
+    // 明确标注算法前缀（MD5: / SHA256:），便于与 OpenSSH ssh-keygen 输出准确比对。
+    if (bytes.length == 16) {
+      final hex = bytes
+          .map((b) => b.toRadixString(16).padLeft(2, '0'))
+          .join(':');
+      return 'MD5:$hex';
+    }
     final digestBytes =
-        (bytes.length == 16 || bytes.length == 32) ? bytes : sha256.convert(bytes).bytes;
-    return digestBytes
-        .map((b) => b.toRadixString(16).padLeft(2, '0'))
-        .join(':');
+        bytes.length == 32 ? bytes : sha256.convert(bytes).bytes;
+    final b64 = base64Encode(digestBytes).replaceAll('=', '');
+    return 'SHA256:$b64';
+  }
+
+  static String _normalizeSavedFingerprint(String fp) {
+    final trimmed = fp.trim();
+    // 兼容旧版未加前缀保存的 16 字节冒号十六进制 MD5 指纹
+    if (RegExp(r'^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){15}$').hasMatch(trimmed)) {
+      return 'MD5:${trimmed.toLowerCase()}';
+    }
+    return trimmed;
   }
 
   /// 去除部署路径多余末尾斜杠（根目录 `/` 除外），便于校验与远端路径比对一致。
@@ -228,7 +244,9 @@ class SshAdminController extends ChangeNotifier {
     final idx = savedEntry.indexOf('|');
     final savedType = savedEntry.substring(0, idx);
     final savedFp = savedEntry.substring(idx + 1);
-    return savedType == keyType && savedFp == fingerprint;
+    return savedType == keyType &&
+        _normalizeSavedFingerprint(savedFp) ==
+            _normalizeSavedFingerprint(fingerprint);
   }
 
   /// 建立 SSH 连接并拉取首帧服务器全量状态快照。
@@ -308,7 +326,7 @@ class SshAdminController extends ChangeNotifier {
                 ? () => secret
                 : null,
         onVerifyHostKey: (type, fingerprintBytes) async {
-          final fp = _formatFingerprint(fingerprintBytes);
+          final fp = formatFingerprint(fingerprintBytes);
           if (isHostKeyMatched(
             savedEntry: savedEntry,
             keyType: type,
@@ -499,11 +517,12 @@ class SshAdminController extends ChangeNotifier {
             "OWNER=''; "
             "if [ \"\$(id -u)\" = '0' ]; then "
             "  if [ -d \"\$APP_DIR/data\" ]; then OWNER=\"\$(stat -c '%U' \"\$APP_DIR/data\" 2>/dev/null || true)\"; fi; "
+            "  if [ \"\$OWNER\" = 'UNKNOWN' ]; then OWNER=''; fi; "
             "  if [ -z \"\$OWNER\" ] && id -u chat >/dev/null 2>&1; then OWNER='chat'; fi; "
             "fi; "
             "if [ -n \"\$OWNER\" ] && [ \"\$OWNER\" != 'root' ]; then "
             "  if command -v runuser >/dev/null 2>&1; then exec runuser -u \"\$OWNER\" -- \"\$PY\" -; "
-            "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" -' \"\$PY\"; fi; "
+            "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" -' -- \"\$PY\"; fi; "
             "else exec \"\$PY\" -; fi"
         : "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
             "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"未找到服务端 Python 虚拟环境，请确认部署路径是否正确\"}'; exit 0; fi; "

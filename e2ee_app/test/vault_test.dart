@@ -311,6 +311,9 @@ void main() {
       expect(mig.legacyDbKeyHex, '0123456789abcdef' * 4);
       await vm.deleteLegacyPlainKeys('1');
       expect(store.data.containsKey('db_key_1'), isFalse);
+      // M-4: 默认保留全局 db_key 防止破坏同设备其他未迁移旧账号
+      expect(store.data.containsKey('db_key'), isTrue);
+      await vm.deleteLegacyPlainKeys('1', deleteLegacyGlobalKey: true);
       expect(store.data.containsKey('db_key'), isFalse);
       expect(await vm.hasVault('1'), isTrue);
       mig.session.lock();

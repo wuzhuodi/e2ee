@@ -496,11 +496,13 @@ def main() -> None:
                 respond(False, error="密码长度至少需要 8 位")
                 return
             from app.security import hash_password
+            # L-1: 在获取 SQLite BEGIN IMMEDIATE 排他写锁前计算 Argon2id 哈希，避免阻塞线上业务写入
+            pw_hash = hash_password(password)
             with db_tx(db_path, immediate=True) as conn:
                 try:
                     conn.execute(
                         "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                        (username, hash_password(password)),
+                        (username, pw_hash),
                     )
                 except sqlite3.IntegrityError:
                     respond(False, error=f"用户 {username} 已存在")
@@ -517,6 +519,8 @@ def main() -> None:
             if len(password) < 8:
                 respond(False, error="新密码长度至少需要 8 位")
                 return
+            # L-1: 在获取 SQLite BEGIN IMMEDIATE 排他写锁前计算 Argon2id 哈希
+            pw_hash = hash_password(password)
             with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
@@ -528,7 +532,7 @@ def main() -> None:
                 uid = int(row["id"])
                 conn.execute(
                     "UPDATE users SET password_hash = ? WHERE id = ?",
-                    (hash_password(password), uid),
+                    (pw_hash, uid),
                 )
                 if revoke:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
@@ -566,14 +570,29 @@ def main() -> None:
                     respond(False, error=f"用户 {username} 不存在")
                     return
                 uid = int(row["id"])
-                att_ids = [
-                    r["id"]
-                    for r in conn.execute(
-                        "SELECT id FROM attachments WHERE uploader_id = ?",
-                        (uid,),
-                    ).fetchall()
-                ]
-                conn.execute("DELETE FROM attachments WHERE uploader_id = ?", (uid,))
+                try:
+                    att_ids = [
+                        r["id"]
+                        for r in conn.execute(
+                            "SELECT id FROM attachments WHERE uploader_id = ? OR target_user_id = ?",
+                            (uid, uid),
+                        ).fetchall()
+                    ]
+                    conn.execute(
+                        "DELETE FROM attachments WHERE uploader_id = ? OR target_user_id = ?",
+                        (uid, uid),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such column" not in str(exc).lower():
+                        raise
+                    att_ids = [
+                        r["id"]
+                        for r in conn.execute(
+                            "SELECT id FROM attachments WHERE uploader_id = ?",
+                            (uid,),
+                        ).fetchall()
+                    ]
+                    conn.execute("DELETE FROM attachments WHERE uploader_id = ?", (uid,))
                 conn.execute(
                     "DELETE FROM pending_messages WHERE to_user_id = ? OR from_user_id = ?",
                     (uid, uid),
@@ -589,6 +608,14 @@ def main() -> None:
                 try:
                     conn.execute(
                         "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+                        (uid, uid),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).lower():
+                        raise
+                try:
+                    conn.execute(
+                        "DELETE FROM user_message_edges WHERE sender_id = ? OR recipient_id = ?",
                         (uid, uid),
                     )
                 except sqlite3.OperationalError as exc:
@@ -858,12 +885,28 @@ def main() -> None:
             bak_dir = app_dir / "data" / ".backups"
             bak_dir.mkdir(parents=True, exist_ok=True)
             try:
-                os.chmod(str(bak_dir), 0o750)
+                # M-12: 允许 chat 组内非 root 管理员写入临时备份与锁文件，同时隔离其他用户
+                os.chmod(str(bak_dir), 0o770)
             except OSError:
                 pass
-            # 多个管理端可能同时请求快照，串行执行清理与创建。
+            # 多个管理端可能同时请求快照，串行执行清理与创建（显式以 0o660 权限建锁文件供 chat 组共用）。
             import fcntl
-            with (bak_dir / ".prepare.lock").open("a") as backup_lock:
+            lock_path = bak_dir / ".prepare.lock"
+            lock_fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_APPEND | os.O_WRONLY,
+                0o660,
+            )
+            try:
+                if hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(lock_fd, 0o660)
+                    except OSError:
+                        pass
+            except Exception:
+                os.close(lock_fd)
+                raise
+            with os.fdopen(lock_fd, "a") as backup_lock:
                 fcntl.flock(backup_lock, fcntl.LOCK_EX)
                 # 清扫 1 小时前残留的历史临时快照
                 now_ts = time.time()

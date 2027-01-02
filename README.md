@@ -1,6 +1,6 @@
-# E2EE App
+# Qivern
 
-> 项目主页：<https://wuzhuodi.github.io/e2ee/>
+> 项目主页：<https://wuzhuodi.github.io/qivern/>
 
 基于 Signal 协议（X3DH + Double Ratchet + Kyber 后量子）的端到端加密聊天应用，支持 1 对 1 与小规模群组聊天，可收发文字、图片、视频与文件。
 
@@ -31,7 +31,7 @@
 - `e2ee_admin/`：Windows 远程服务器管理端（SSH 直连图形化管理）
 - `server/`：FastAPI 服务端（登录/登出、公钥包、WebSocket 转发、离线暂存与清理）
 - `server/deploy/`：Nginx、systemd 与部署脚本
-- `.github/workflows/release.yml`：GitHub Actions 三平台自动构建与发布
+- `.github/workflows/release.yml`：GitHub Actions 四平台（Android / iOS / Windows / Web）自动构建与发布
 
 ## 快速使用
 
@@ -39,18 +39,18 @@
 2. **账号与功能开关**：无公开注册，管理员可使用 **Windows 远程服务器管理端 (`e2ee_admin`)** 通过 SSH 图形化管理，或在服务器上运行 `server/manage.py` 命令行工具管理账号与独立功能开关。
 3. **服务端部署**：见 [`server/deploy/README.md`](server/deploy/README.md)。
 4. **iOS 侧载**：见 [`.github/docs/ios-side-load.md`](.github/docs/ios-side-load.md)（免费证书 7 天需重签）。
-5. **网页版自托管**：从 [GitHub Releases](https://github.com/wuzhuodi/e2ee/releases) 获取 `e2ee_web.zip`，按[网页版部署说明](e2ee_web/README.md#部署网页版)将静态文件部署到独立 HTTPS 站点。
+5. **网页版自托管**：从 [GitHub Releases](https://github.com/wuzhuodi/qivern/releases) 获取 `qivern-web.zip`，按[网页版部署说明](e2ee_web/README.md#部署网页版)将静态文件部署到独立 HTTPS 站点。
 
 ## 构建与发布
 
-**自动发布（推荐）**：打 tag 并推送，GitHub Actions 自动并行构建三平台产物并上传到 Draft Release：
+**自动发布（推荐）**：打 tag 并推送，GitHub Actions 自动并行构建四平台产物并上传到 Draft Release：
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v2.0.0
+git push origin v2.0.0
 ```
 
-产物包含 `app-arm64-v8a-release.apk` / `app-armeabi-v7a-release.apk`（Android 分架构安装包）、`e2ee_app-unsigned.ipa`（iOS 未签名）、`e2ee_app-windows.zip`（Windows 聊天客户端）、`e2ee_admin-windows.zip`（Windows 远程服务器管理端）与 `SHA256SUMS.txt`（校验值）。
+产物包含 `qivern-arm64-v8a-release.apk` / `qivern-armeabi-v7a-release.apk`（Android 分架构安装包）、`qivern-unsigned.ipa`（iOS 未签名）、`qivern-windows.zip`（Windows 聊天客户端）、`qivern-admin-windows.zip`（Windows 远程服务器管理端）、`qivern-web.zip`（Web 静态部署包）与 `SHA256SUMS.txt`（校验值）。
 
 **本地构建**：
 

@@ -12,7 +12,7 @@ git init
 git add .
 git commit -m "init e2e chat"
 git branch -M main
-git remote add origin https://github.com/wuzhuodi/e2ee.git
+git remote add origin https://github.com/wuzhuodi/qivern.git
 git push -u origin main
 ```
 
@@ -20,11 +20,11 @@ git push -u origin main
 
 两种方式：
 - **手动触发**：GitHub 仓库 → `Actions` → 左侧 `Build All (Release)` → `Run workflow` 按钮（可选择仅构建 `ios`）。
-- **打 tag 触发**：在 `dev` 分支推送预发布标签（如 `v1.4.0-rc.3`），或在合并 `main` 后打正式标签。
+- **打 tag 触发**：在 `dev` 分支推送预发布标签（如 `v2.0.0-rc.1`），或在合并 `main` 后打正式标签。
 
 ### 3. 下载 IPA
 
-构建完成后（约 10~15 分钟），到 `Actions` → 该次运行 → 底部 `Artifacts` → 下载 `ios-unsigned-ipa`（解压得到 `e2ee_app-unsigned.ipa`），或直接在对应 GitHub Release 下载。
+构建完成后（约 10~15 分钟），到 `Actions` → 该次运行 → 底部 `Artifacts` → 下载 `ios-unsigned-ipa`（解压得到 `qivern-unsigned.ipa`），或直接在对应 GitHub Release 下载。
 
 > 说明：这产出的 IPA 是**未签名**的（`--no-codesign`），无法直接安装，需用下面的工具以免费 Apple ID 重签名。
 
@@ -35,7 +35,7 @@ git push -u origin main
 1. 下载安装 [Sideloadly](https://sideloadly.io/)（Windows 版）。
 2. 把 iPhone 用数据线连到电脑，并**信任此电脑**。
 3. 打开 Sideloadly：
-   - 把 `e2ee_app-unsigned.ipa` 拖进 Sideloadly。
+   - 把 `qivern-unsigned.ipa` 拖进 Sideloadly。
    - 输入你的 **免费 Apple ID**（会用于自动注册签名证书）。
    - 点击 `Start`，等待签名 + 安装完成。
 4. 安装后用 Apple ID 登录 iPhone 的「设置 → 通用 → VPN 与设备管理」，信任你的开发者证书即可打开 app。

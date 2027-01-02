@@ -448,7 +448,21 @@ class _UnlockPageState extends State<UnlockPage> {
                     if (_postUnlockSession != null) {
                       _postUnlockSessionHandedOff = true;
                     }
-                    await widget.onUnlocked(context, session);
+                    try {
+                      await widget.onUnlocked(context, session);
+                    } catch (_) {
+                      if (mounted &&
+                          identical(session, _postUnlockSession) &&
+                          session.isLocked) {
+                        setState(() {
+                          _postUnlockSession = null;
+                          _unlockedMasterPwd = null;
+                          _postUnlockSessionHandedOff = false;
+                          _error = '打开会话失败，本地保险库已重新锁定，请再次解锁';
+                        });
+                      }
+                      rethrow;
+                    }
                   },
                 )
               : ConstrainedBox(

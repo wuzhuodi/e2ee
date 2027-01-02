@@ -61,8 +61,8 @@ KEY_FETCH_WINDOW_SECONDS = 300
 # ---- 附件上传与下载限流 ----
 MAX_ATTACHMENT_UPLOADS = 20
 ATTACHMENT_WINDOW_SECONDS = 600  # 单用户每 10 分钟最多上传 20 个加密附件
-MAX_ATTACHMENT_UPLOAD_ATTEMPTS = 60
-ATTACHMENT_ATTEMPT_WINDOW_SECONDS = 300  # 单用户每 5 分钟最多发起 60 次附件目标校验/上传尝试（防关闭 show_users 时高速枚举用户名）
+MAX_ATTACHMENT_UPLOAD_ATTEMPTS = 30
+ATTACHMENT_ATTEMPT_WINDOW_SECONDS = 300  # 单用户每 5 分钟最多发起 30 次附件目标校验/上传尝试（防关闭 show_users 时枚举用户名）
 MAX_ATTACHMENT_DOWNLOADS = 120
 ATTACHMENT_DOWNLOAD_WINDOW_SECONDS = 300  # 单用户/IP 每 5 分钟最多下载 120 次
 
@@ -79,10 +79,13 @@ MAX_GROUP_WRITES = 40
 GROUP_WRITE_WINDOW_SECONDS = 300
 WS_EVENT_LIMITS: dict[str, tuple[int, float]] = {
     "message": (180, 60.0),
+    "ack": (120, 60.0),
     "sync_pending": (20, 60.0),
     "ping": (90, 60.0),
     "watch_presence": (30, 60.0),
 }
+_MIN_GC_INTERVAL_SECONDS = 5.0
+_MAX_KEYS_PER_RATE_MAP = 4096
 
 # ---- WebSocket 未认证连接与认证失败限流 ----
 MAX_UNAUTH_WS_PER_IP = 10
@@ -120,10 +123,21 @@ def _prune_map(m: dict, now: float, window: float) -> None:
         _prune_deque(q, now, window)
         if not q:
             m.pop(k, None)
+    if len(m) > _MAX_KEYS_PER_RATE_MAP:
+        overflow = len(m) - _MAX_KEYS_PER_RATE_MAP
+        oldest = sorted(
+            m.keys(),
+            key=lambda key: m[key][-1] if m[key] else 0.0,
+        )[:overflow]
+        for k in oldest:
+            m.pop(k, None)
 
 
 def _gc_if_needed(now: float) -> None:
     global _last_gc_time
+    # 无论键数多少均保留最短 5 秒冷却间隔，防止键数 >= 512 后每次请求触发全表 O(N) 扫描引发锁竞争
+    if now - _last_gc_time < _MIN_GC_INTERVAL_SECONDS:
+        return
     total_keys = (
         len(_user_attempts)
         + len(_ip_attempts)
@@ -370,16 +384,18 @@ def check_and_record_key_upload(user_id: int) -> bool:
         return True
 
 
-def check_and_record_group_write(user_id: int) -> bool:
-    """检查并记录一次建群或拉人写操作，防止高频滥建群组。"""
+def check_and_record_group_write(user_id: int, cost: int = 1) -> bool:
+    """检查并记录建群或拉人写操作，支持按成员探测数量计费，防止在 show_users=false 下批量枚举用户名。"""
+    step = max(1, int(cost))
     now = time.monotonic()
     with _lock:
         _gc_if_needed(now)
         q = _group_writes.setdefault(user_id, deque())
         _prune_deque(q, now, GROUP_WRITE_WINDOW_SECONDS)
-        if len(q) >= MAX_GROUP_WRITES:
+        if len(q) + step > MAX_GROUP_WRITES:
             return False
-        q.append(now)
+        for _ in range(step):
+            q.append(now)
         return True
 
 

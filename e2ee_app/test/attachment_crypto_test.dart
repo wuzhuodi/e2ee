@@ -80,4 +80,29 @@ void main() {
       await dir.delete(recursive: true);
     }
   });
+
+  test('M-10: decryptAttachmentBytesAuto enforces memory ceiling for v1 and v2', () {
+    final plain = Uint8List.fromList(List.generate(4096, (i) => i % 251));
+    final v1 = encryptAttachmentBytes(plain);
+    expect(
+      () => decryptAttachmentBytesAuto(
+        ciphertext: v1.ciphertext,
+        keyBase64: v1.keyBase64,
+        nonceBase64: v1.nonceBase64,
+        maxOutputBytes: 1024,
+      ),
+      throwsFormatException,
+    );
+
+    final v2 = encryptAttachmentChunkedBytes(plain, chunkSize: 1024);
+    expect(
+      () => decryptAttachmentBytesAuto(
+        ciphertext: v2.ciphertext,
+        keyBase64: v2.keyBase64,
+        nonceBase64: v2.nonceBase64,
+        maxOutputBytes: 2048,
+      ),
+      throwsFormatException,
+    );
+  });
 }

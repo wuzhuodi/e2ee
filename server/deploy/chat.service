@@ -1,5 +1,5 @@
 [Unit]
-Description=E2EE Chat FastAPI Server
+Description=Qivern Chat FastAPI Server
 After=network.target
 
 [Service]

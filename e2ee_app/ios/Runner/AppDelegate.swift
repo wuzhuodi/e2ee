@@ -308,7 +308,12 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
         defer {
           secretData.resetBytes(in: 0..<secretData.count)
         }
-        guard let self = self else { return }
+        guard let self = self else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "CANCELLED", message: "应用上下文已释放", details: nil))
+          }
+          return
+        }
         if !ok {
           let laCode = (evalError as? LAError)?.code
           let errCode: String
@@ -375,7 +380,12 @@ private final class FileExportCoordinator: NSObject, UIDocumentPickerDelegate, U
       }
       let reason = (args["reason"] as? String) ?? "验证面容/触控 ID 以解锁本地加密数据"
       DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-        guard let self = self else { return }
+        guard let self = self else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "CANCELLED", message: "应用上下文已释放", details: nil))
+          }
+          return
+        }
         let ctx = LAContext()
         ctx.localizedReason = reason
         let query: [String: Any] = [

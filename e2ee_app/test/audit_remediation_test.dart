@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -5,11 +6,13 @@ import 'dart:typed_data';
 import 'package:e2ee_app/account_storage.dart';
 import 'package:e2ee_app/app_info.dart';
 import 'package:e2ee_app/attachment_crypto.dart';
+import 'package:e2ee_app/client/lru_attachment_cache.dart';
 import 'package:e2ee_app/db.dart';
 import 'package:e2ee_app/error_utils.dart';
 import 'package:e2ee_app/file_safety.dart';
 import 'package:e2ee_app/image_utils.dart';
 import 'package:e2ee_app/screen_security.dart';
+import 'package:e2ee_app/temp_cleanup.dart';
 import 'package:e2ee_app/update_checker.dart';
 import 'package:e2ee_app/vault.dart';
 import 'package:e2ee_app/widgets/implicit_watermark.dart';
@@ -443,7 +446,7 @@ void main() {
       });
       final res = await UpdateChecker.checkLatestRelease(
         currentVersion: '1.4.0',
-        repo: 'wuzhuodi/e2ee',
+        repo: 'wuzhuodi/qivern',
         httpClient: client,
       );
       expect(res.hasUpdate, isFalse);
@@ -461,9 +464,9 @@ void main() {
       );
     });
 
-    test('Round 5 M-3: default kAppVersion matches pubspec 1.5.1 without RC drift', () {
-      expect(kAppVersion, '1.5.1');
-      expect(UpdateChecker.compareVersions('v1.5.1', kAppVersion), 0);
+    test('Round 5 M-3: default kAppVersion matches pubspec 2.0.0 without RC drift', () {
+      expect(kAppVersion, '2.0.0');
+      expect(UpdateChecker.compareVersions('v2.0.0', kAppVersion), 0);
     });
   });
 
@@ -560,6 +563,117 @@ void main() {
         ),
         throwsFormatException,
       );
+    });
+
+    test('H-4: concurrent changePassword and enablePinUnlock serialize cleanly without deadlock or stale PIN slot', () async {
+      final store = _MemStore();
+      var now = DateTime.utc(2027, 1, 2, 12, 0, 0);
+      final vm = VaultManager(
+        store: store,
+        defaultKdfParams: fastKdf,
+        clock: () => now,
+      );
+      final s = await vm.createVault('carol', 'OldMaster#2026');
+      s.lock();
+
+      // 并发发起改密与使用旧密码启用 PIN：统一 _masterLocks -> _pinLocks 锁序不得死锁，
+      // 改密完成后使用旧密码的并发 enablePinUnlock 必须失败且不残留 PIN 槽位
+      final changeFut = vm.changePassword(
+        'carol',
+        'OldMaster#2026',
+        'NewMaster#2026',
+      );
+      final enablePinFut = vm.enablePinUnlock(
+        'carol',
+        'OldMaster#2026',
+        '135790',
+      );
+
+      await changeFut.timeout(const Duration(seconds: 5));
+      await expectLater(
+        enablePinFut.timeout(const Duration(seconds: 5)),
+        throwsA(isA<VaultWrongPasswordException>()),
+      );
+      expect(await vm.hasPinUnlock('carol'), isFalse);
+
+      // 推进模拟时钟跳过 1 秒主密码失败退避期，再用新密码解锁验证
+      now = now.add(const Duration(seconds: 2));
+      final unlocked = await vm.unlock('carol', 'NewMaster#2026');
+      unlocked.lock();
+    });
+
+    test('2c5148d M-4 & L-7: wipeVault serializes under _masterLocks->_pinLocks and savePreview keeps newer entry', () async {
+      final store = _MemStore();
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+      final s = await vm.createVault('dave', 'DavePass#2026');
+      s.lock();
+      await vm.enablePinUnlock('dave', 'DavePass#2026', '123456');
+
+      // 并发 wipeVault 与 enablePinUnlock / unlockWithPin 不得死锁且最终彻底清理无残留槽位
+      final wipeFut = vm.wipeVault('dave');
+      final enablePinFut = vm.enablePinUnlock('dave', 'DavePass#2026', '654321');
+      final pinFut = vm.unlockWithPin('dave', '123456');
+      await wipeFut.timeout(const Duration(seconds: 5));
+      await expectLater(
+        enablePinFut.timeout(const Duration(seconds: 5)),
+        throwsA(isA<VaultWrongPasswordException>()),
+      );
+      try {
+        final sPin = await pinFut.timeout(const Duration(seconds: 5));
+        sPin.lock();
+      } on VaultPinLockedException {
+        // 若 wipeVault 先拿到 _pinLocks，则 unlockWithPin 应抛出 VaultPinLockedException
+      }
+      expect(await vm.hasVault('dave'), isFalse);
+      expect(await vm.hasPinUnlock('dave'), isFalse);
+
+      // L-7: 同路径并发 savePreview，先完成者不得误删后发起的跟踪 Future
+      final dir = await Directory.systemTemp.createTemp('e2ee_save_race_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final target = File('${dir.path}/preview.bin');
+      await target.writeAsBytes([1, 2, 3]);
+      final c1 = Completer<void>();
+      final c2 = Completer<void>();
+      final f1 = TempPreviewCleaner.savePreview(target, () => c1.future);
+      final f2 = TempPreviewCleaner.savePreview(target, () => c2.future);
+      c1.complete();
+      await f1;
+      var deleteDone = false;
+      final delFut = TempPreviewCleaner.deleteQuietly(target).then((_) {
+        deleteDone = true;
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      // 第二个保存尚未结束，deleteQuietly 必须等待而不提前删文件
+      expect(deleteDone, isFalse);
+      expect(await target.exists(), isTrue);
+      c2.complete();
+      await Future.wait([f2, delFut]);
+      expect(deleteDone, isTrue);
+      expect(await target.exists(), isFalse);
+    });
+
+    test('2e31bed H-3 & M-4: LruAttachmentCache.get returns isolated copy and deleteLegacyPlainKeys preserves global db_key by default', () async {
+      final cache = LruAttachmentCache(maxTotalBytes: 8);
+      cache.put('k1', Uint8List.fromList([1, 2, 3, 4]));
+      final snap = cache.get('k1')!;
+      // 触发驱逐并原地清零缓存内部缓冲后，调用方此前取出的字节副本不得被清零破坏
+      cache.put('k2', Uint8List.fromList([5, 6, 7, 8, 9]));
+      expect(snap, [1, 2, 3, 4]);
+      cache.clear();
+      expect(snap, [1, 2, 3, 4]);
+
+      // M-4: 迁移单账号删除旧明文密钥时，默认保留共享的旧版全局 db_key 不影响同设备其他未迁移账号
+      final store = _MemStore();
+      store.data['db_key_alice'] = '11' * 32;
+      store.data['db_key'] = '22' * 32;
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+      await vm.deleteLegacyPlainKeys('alice');
+      expect(store.data.containsKey('db_key_alice'), isFalse);
+      expect(store.data.containsKey('db_key'), isTrue);
+      await vm.deleteLegacyPlainKeys('alice', deleteLegacyGlobalKey: true);
+      expect(store.data.containsKey('db_key'), isFalse);
     });
   });
 }

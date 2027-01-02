@@ -55,14 +55,14 @@ void main() {
     final fakeClient = _FakeHttpClient((req) async {
       expect(
         req.url.toString(),
-        'https://api.github.com/repos/wuzhuodi/e2ee/releases/latest',
+        'https://api.github.com/repos/wuzhuodi/qivern/releases/latest',
       );
       final payload = jsonEncode({
         'tag_name': 'v1.3.0',
         'name': 'E2EE Chat v1.3.0',
         'draft': false,
         'prerelease': false,
-        'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v1.3.0',
+        'html_url': 'https://github.com/wuzhuodi/qivern/releases/tag/v1.3.0',
         'published_at': '2026-12-27T10:00:00Z',
         'body': '## 更新内容\n- 新增检查更新功能',
       });
@@ -93,7 +93,7 @@ void main() {
           'tag_name': 'v1.0.2',
           'draft': false,
           'prerelease': false,
-          'html_url': 'https://github.com/wuzhuodi/e2ee/releases/tag/v1.0.2',
+          'html_url': 'https://github.com/wuzhuodi/qivern/releases/tag/v1.0.2',
         })),
         200,
       );
@@ -143,7 +143,7 @@ void main() {
           utf8.encode(jsonEncode({
             'id': 123,
             'tag_name': 'v1.3.0',
-            'update_url': '/wuzhuodi/e2ee/releases/tag/v1.3.0',
+            'update_url': '/wuzhuodi/qivern/releases/tag/v1.3.0',
           })),
           200,
           headers: {'content-type': 'application/json'},
@@ -156,13 +156,13 @@ void main() {
   <entry>
     <title>v9.9.9-draft-tag</title>
     <updated>2026-12-28T00:00:00Z</updated>
-    <link rel="alternate" type="text/html" href="https://github.com/wuzhuodi/e2ee/releases/tag/v9.9.9"/>
+    <link rel="alternate" type="text/html" href="https://github.com/wuzhuodi/qivern/releases/tag/v9.9.9"/>
     <content type="html">&lt;p&gt;draft commit&lt;/p&gt;</content>
   </entry>
   <entry>
     <title>E2EE Chat v1.3.0</title>
     <updated>2026-12-27T12:00:00Z</updated>
-    <link rel="alternate" type="text/html" href="https://github.com/wuzhuodi/e2ee/releases/tag/v1.3.0"/>
+    <link rel="alternate" type="text/html" href="https://github.com/wuzhuodi/qivern/releases/tag/v1.3.0"/>
     <content type="html">&lt;h2&gt;更新日志&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;免限流回退通道&lt;/li&gt;&lt;/ul&gt;</content>
   </entry>
 </feed>

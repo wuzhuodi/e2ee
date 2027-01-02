@@ -1,6 +1,6 @@
 # 贡献指南（Contributing）
 
-感谢你对 **E2EE App** 的关注与支持。欢迎通过 Issue、Discussion 或 Pull Request 参与改进。在开始之前，请先阅读本项目的 [行为准则](CODE_OF_CONDUCT.md) 与 [安全政策](SECURITY.md)。
+感谢你对 **Qivern** 的关注与支持。欢迎通过 Issue、Discussion 或 Pull Request 参与改进。在开始之前，请先阅读本项目的 [行为准则](CODE_OF_CONDUCT.md) 与 [安全政策](SECURITY.md)。
 
 > 如果你发现的是**安全漏洞**（加密缺陷、鉴权绕过、信息泄露等），请**不要**在公开 Issue 或 PR 中披露，请按照 [SECURITY.md](SECURITY.md) 通过私密通道提交。
 

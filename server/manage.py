@@ -881,7 +881,7 @@ def run_admin_json() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="E2EE App 服务端管理员工具")
+    parser = argparse.ArgumentParser(description="Qivern 服务端管理员工具")
     subparsers = parser.add_subparsers(dest="command")
 
     p_create = subparsers.add_parser("create_user", help="创建新用户账号")

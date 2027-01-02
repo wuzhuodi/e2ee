@@ -84,7 +84,9 @@ class TempPreviewCleaner {
     try {
       await pending;
     } finally {
-      _activeSaves.remove(file.path);
+      if (identical(_activeSaves[file.path], pending)) {
+        _activeSaves.remove(file.path);
+      }
     }
   }
 

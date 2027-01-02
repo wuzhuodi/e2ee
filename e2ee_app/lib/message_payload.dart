@@ -255,6 +255,16 @@ class MessagePayload {
             sender: sender,
           );
         }
+        // M-7: 解码前先按 Base64 膨胀上限拦截超大载荷，避免无谓的 CPU 与内存峰值
+        const maxImageBase64Len = ((maxImageBytes + 2) ~/ 3) * 4 + 4;
+        if (dataStr.length > maxImageBase64Len) {
+          return MessagePayload.text(
+            '[图片消息损坏或过大]',
+            groupId: groupId,
+            groupName: groupName,
+            sender: sender,
+          );
+        }
         final bytes = base64Decode(dataStr);
         if (bytes.isEmpty || bytes.length > maxImageBytes) {
           return MessagePayload.text(

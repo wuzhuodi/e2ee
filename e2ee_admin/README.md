@@ -1,6 +1,6 @@
-# E2EE 服务器管理端（e2ee_admin）
+# Qivern 服务器管理端（e2ee_admin）
 
-`e2ee_admin` 是配套 `E2EE App` 服务端的独立 Windows 桌面远程管理工具，通过加密 SSH 直连 Linux 服务器（Debian / Ubuntu），无需暴露任何公网管理端口。
+`e2ee_admin` 是配套 `Qivern` 服务端的独立 Windows 桌面远程管理工具，通过加密 SSH 直连 Linux 服务器（Debian / Ubuntu），无需暴露任何公网管理端口。
 
 ## 主要功能
 
@@ -25,4 +25,4 @@ flutter test
 flutter build windows --release
 ```
 
-编译产物位于 `build/windows/x64/runner/Release/e2ee_admin.exe`；推送 `v*` 标签后，GitHub Actions 也会自动打包为 `e2ee_admin-windows.zip` 上传至 Draft Release。
+编译产物位于 `build/windows/x64/runner/Release/QivernAdmin.exe`；推送 `v*` 标签后，GitHub Actions 也会自动打包为 `qivern-admin-windows.zip` 上传至 Draft Release。

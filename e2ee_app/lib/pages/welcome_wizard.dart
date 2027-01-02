@@ -78,6 +78,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
   late bool _notificationsEnabled;
   bool _closeToTray = true;
   bool _autoCheckUpdate = false;
+  bool _userTouchedCloseToTray = false;
+  bool _userTouchedAutoCheck = false;
 
   /// 若最后一步中途（例如取消系统生物识别弹窗）发生异常，缓存已创建的保险库会话，避免重试时报“已存在保险库”。
   VaultSession? _createdSession;
@@ -134,8 +136,8 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
     }
     if (!mounted) return;
     setState(() {
-      _autoCheckUpdate = autoCheck;
-      _closeToTray = closeToTray;
+      if (!_userTouchedAutoCheck) _autoCheckUpdate = autoCheck;
+      if (!_userTouchedCloseToTray) _closeToTray = closeToTray;
     });
   }
 
@@ -880,7 +882,10 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                 ),
                 onTap: _submitting
                     ? null
-                    : () => setState(() => _closeToTray = true),
+                    : () => setState(() {
+                          _userTouchedCloseToTray = true;
+                          _closeToTray = true;
+                        }),
               ),
               const Divider(height: 1),
               ListTile(
@@ -895,7 +900,10 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
                 ),
                 onTap: _submitting
                     ? null
-                    : () => setState(() => _closeToTray = false),
+                    : () => setState(() {
+                          _userTouchedCloseToTray = true;
+                          _closeToTray = false;
+                        }),
               ),
               if (!_closeToTray)
                 Container(
@@ -947,7 +955,10 @@ class _WelcomeSetupWizardState extends State<WelcomeSetupWizard> {
               value: _autoCheckUpdate,
               onChanged: _submitting
                   ? null
-                  : (v) => setState(() => _autoCheckUpdate = v),
+                  : (v) => setState(() {
+                        _userTouchedAutoCheck = true;
+                        _autoCheckUpdate = v;
+                      }),
             ),
           ],
         ),
