@@ -522,7 +522,7 @@ class SshAdminController extends ChangeNotifier {
             "fi; "
             "if [ -n \"\$OWNER\" ] && [ \"\$OWNER\" != 'root' ]; then "
             "  if command -v runuser >/dev/null 2>&1; then exec runuser -u \"\$OWNER\" -- \"\$PY\" -; "
-            "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" -' \"\$PY\"; fi; "
+            "  else exec su -s /bin/sh \"\$OWNER\" -c '\"\$0\" -' -- \"\$PY\"; fi; "
             "else exec \"\$PY\" -; fi"
         : "APP_DIR='$appDir'; PY=\"\$APP_DIR/venv/bin/python\"; "
             "if [ ! -x \"\$PY\" ]; then echo '{\"ok\":false,\"error\":\"未找到服务端 Python 虚拟环境，请确认部署路径是否正确\"}'; exit 0; fi; "

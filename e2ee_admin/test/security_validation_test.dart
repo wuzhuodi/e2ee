@@ -294,4 +294,33 @@ void main() {
     expect(formattedSha.startsWith('SHA256:'), isTrue);
     expect(formattedSha.endsWith('='), isFalse);
   });
+
+  test('2e31bed M-11: web fallback parses 302 Location redirect with followRedirects=false', () async {
+    bool sawNoRedirectReq = false;
+    final client = _FakeHttpClient((req) async {
+      if (req.url.host == 'api.github.com') {
+        return http.Response('rate limited', 403);
+      }
+      if (req.url.path.endsWith('/releases/latest')) {
+        sawNoRedirectReq = !req.followRedirects;
+        return http.Response(
+          '',
+          302,
+          headers: {
+            'location': 'https://github.com/wuzhuodi/qivern/releases/tag/v9.8.7',
+          },
+          request: req,
+        );
+      }
+      return http.Response('', 404, request: req);
+    });
+    final res = await UpdateChecker.checkLatestRelease(
+      currentVersion: '2.0.0',
+      repo: 'wuzhuodi/qivern',
+      httpClient: client,
+    );
+    expect(sawNoRedirectReq, isTrue);
+    expect(res.hasUpdate, isTrue);
+    expect(res.latestRelease?.tagName, 'v9.8.7');
+  });
 }

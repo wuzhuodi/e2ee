@@ -880,6 +880,7 @@ class ChatClient extends ChangeNotifier {
       final bundle = await crypto.generateBundle();
       if (_disposed || _isLocked || startGen != _sessionGeneration) return;
       await api.uploadKeys(bundle);
+      await crypto.markBundleUploaded();
       _keysUploaded = true;
       return;
     }
@@ -890,6 +891,7 @@ class ChatClient extends ChangeNotifier {
     if (_disposed || _isLocked || startGen != _sessionGeneration) return;
     if (replenish != null) {
       await api.uploadKeys(replenish);
+      await crypto.markBundleUploaded();
     } else if (!_keysUploaded) {
       // 首次同步时确保 capabilities 与当前签名预钥已在服务端登记（不额外生成 OPK）
       final bundle = await crypto.generateBundle(
@@ -898,6 +900,7 @@ class ChatClient extends ChangeNotifier {
       );
       if (_disposed || _isLocked || startGen != _sessionGeneration) return;
       await api.uploadKeys(bundle);
+      await crypto.markBundleUploaded();
     }
     _keysUploaded = true;
   }
@@ -1056,7 +1059,7 @@ class ChatClient extends ChangeNotifier {
   /// 注意：不预先清零 `_upgradeRequired`，仅当新连接真正收到服务端 `auth_ok` 时才清除；
   /// 若服务端已判定登录过期（4401），则严禁再用失效 token 重连。
   Future<void> reconnectNow({Duration? handshakeTimeout}) async {
-    if (_disposed || _connected || _authExpired) return;
+    if (_disposed || _connected || _authExpired || _upgradeRequired) return;
     _reconnectTimer?.cancel();
     _resumeProbeTimer?.cancel();
     _reconnectAttempt = 0;
@@ -1695,8 +1698,13 @@ class ChatClient extends ChangeNotifier {
           kyberOpkCount: 0,
         );
         if (_disposed || _isLocked || startGen != _sessionGeneration) return;
-        if (before == null || before['prekey_id'] != after['prekey_id']) {
+        if (before == null ||
+            before['pending_upload'] == true ||
+            before['prekey_id'] != after['prekey_id'] ||
+            before['signed_prekey_id'] != after['signed_prekey_id'] ||
+            before['kyber_prekey_id'] != after['kyber_prekey_id']) {
           await api.uploadKeys(after);
+          await crypto.markBundleUploaded();
         }
         return;
       }
@@ -1707,6 +1715,7 @@ class ChatClient extends ChangeNotifier {
       if (_disposed || _isLocked || startGen != _sessionGeneration) return;
       if (replenish != null) {
         await api.uploadKeys(replenish);
+        await crypto.markBundleUploaded();
       }
     } catch (e) {
       debugPrint('补充预钥失败: $e');

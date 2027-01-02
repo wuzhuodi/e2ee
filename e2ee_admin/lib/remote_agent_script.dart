@@ -496,11 +496,13 @@ def main() -> None:
                 respond(False, error="密码长度至少需要 8 位")
                 return
             from app.security import hash_password
+            # L-1: 在获取 SQLite BEGIN IMMEDIATE 排他写锁前计算 Argon2id 哈希，避免阻塞线上业务写入
+            pw_hash = hash_password(password)
             with db_tx(db_path, immediate=True) as conn:
                 try:
                     conn.execute(
                         "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                        (username, hash_password(password)),
+                        (username, pw_hash),
                     )
                 except sqlite3.IntegrityError:
                     respond(False, error=f"用户 {username} 已存在")
@@ -517,6 +519,8 @@ def main() -> None:
             if len(password) < 8:
                 respond(False, error="新密码长度至少需要 8 位")
                 return
+            # L-1: 在获取 SQLite BEGIN IMMEDIATE 排他写锁前计算 Argon2id 哈希
+            pw_hash = hash_password(password)
             with db_tx(db_path, immediate=True) as conn:
                 row = conn.execute(
                     "SELECT id FROM users WHERE username = ?",
@@ -528,7 +532,7 @@ def main() -> None:
                 uid = int(row["id"])
                 conn.execute(
                     "UPDATE users SET password_hash = ? WHERE id = ?",
-                    (hash_password(password), uid),
+                    (pw_hash, uid),
                 )
                 if revoke:
                     conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
@@ -881,21 +885,22 @@ def main() -> None:
             bak_dir = app_dir / "data" / ".backups"
             bak_dir.mkdir(parents=True, exist_ok=True)
             try:
-                os.chmod(str(bak_dir), 0o750)
+                # M-12: 允许 chat 组内非 root 管理员写入临时备份与锁文件，同时隔离其他用户
+                os.chmod(str(bak_dir), 0o770)
             except OSError:
                 pass
-            # 多个管理端可能同时请求快照，串行执行清理与创建（显式以 0o640 权限建锁文件）。
+            # 多个管理端可能同时请求快照，串行执行清理与创建（显式以 0o660 权限建锁文件供 chat 组共用）。
             import fcntl
             lock_path = bak_dir / ".prepare.lock"
             lock_fd = os.open(
                 str(lock_path),
                 os.O_CREAT | os.O_APPEND | os.O_WRONLY,
-                0o640,
+                0o660,
             )
             try:
                 if hasattr(os, "fchmod"):
                     try:
-                        os.fchmod(lock_fd, 0o640)
+                        os.fchmod(lock_fd, 0o660)
                     except OSError:
                         pass
             except Exception:

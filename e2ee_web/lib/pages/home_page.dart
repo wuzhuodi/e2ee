@@ -716,8 +716,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             username: widget.client.username,
             serverBase: widget.client.base,
             storageId: widget.client.storageId,
-            onUnlocked: (_, session) =>
-                widget.client.unlockWithSession(session),
+            onUnlocked: (unlockContext, session) async {
+              try {
+                await widget.client.unlockWithSession(session);
+              } on ApiException catch (e) {
+                if (e.isUnauthorized) {
+                  // M-8: 锁屏期间令牌失效，清理会话并立即跳回登录页
+                  final client = widget.client;
+                  await ChatClient.clearSavedSession();
+                  await client.lock(disconnectWs: true);
+                  if (unlockContext.mounted) {
+                    Navigator.of(unlockContext).pushAndRemoveUntil(
+                      MaterialPageRoute(builder: (_) => const LoginPage()),
+                      (route) => false,
+                    );
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      client.dispose();
+                    });
+                  }
+                  return;
+                }
+                rethrow;
+              }
+            },
             onBeforeResetLocalData: () =>
                 widget.client.clearServerConversationsQuietly(),
             onSwitchAccount: (unlockContext) async {
@@ -818,12 +839,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 tooltip: connected
                     ? (widget.client.canShowServerUsers ? '刷新群组与成员' : '刷新群组')
                     : '重新连接',
-                onPressed: () {
-                  if (!connected) {
-                    widget.client.reconnectNow();
-                  } else {
-                    widget.client.refreshGroups();
-                    widget.client.refreshServerDirectory();
+                onPressed: () async {
+                  try {
+                    if (!connected) {
+                      await widget.client.reconnectNow();
+                    } else {
+                      await Future.wait([
+                        widget.client.refreshGroups(),
+                        widget.client.refreshServerDirectory(),
+                      ]);
+                    }
+                  } catch (e) {
+                    debugPrint('手动刷新失败: $e');
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          friendlyErrorMessage(e, fallback: '刷新失败，请检查网络后重试'),
+                        ),
+                      ),
+                    );
                   }
                 },
               ),

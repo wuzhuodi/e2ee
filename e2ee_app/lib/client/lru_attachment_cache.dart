@@ -1,6 +1,8 @@
 import 'dart:collection';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 /// 按总字节数限制的 LRU 内存缓存，防止附件/媒体解密缓存无限增长导致 OOM；
 /// 驱逐、覆盖或清空时主动清零明文字节，防止明文残留在堆内存中。
 class LruAttachmentCache {
@@ -23,8 +25,13 @@ class LruAttachmentCache {
     final value = _entries.remove(key);
     if (value == null) return null;
     _entries[key] = value; // 刷新为最近使用
-    return value;
+    // H-3: 返回独立拷贝，避免缓存驱逐/清零原地覆盖调用方持有的字节引用
+    return Uint8List.fromList(value);
   }
+
+  /// 仅供单元测试核验内部缓冲在驱逐/清空时确实被原地清零（S-12）。
+  @visibleForTesting
+  Uint8List? debugPeekInternalBuffer(String key) => _entries[key];
 
   void put(String key, Uint8List bytes) {
     final existing = _entries.remove(key);

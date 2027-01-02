@@ -66,19 +66,23 @@ void main() {
     expect(() => Api.validateServerBaseUrl('user:pass@chat.example.com'), throwsFormatException);
   });
 
-  test('LruAttachmentCache zeroes evicted and cleared buffers (S-12)', () {
+  test('LruAttachmentCache zeroes evicted and cleared internal buffers while keeping caller copies intact (S-12 / H-3)', () {
     final cache = LruAttachmentCache(maxTotalBytes: 8);
     cache.put('k1', Uint8List.fromList([1, 2, 3, 4, 5]));
+    final internal1 = cache.debugPeekInternalBuffer('k1')!;
     final stored1 = cache.get('k1')!;
     expect(stored1, [1, 2, 3, 4, 5]);
 
-    // 插入 k2 触发驱逐 k1，原缓存副本应被清零
+    // 插入 k2 触发驱逐 k1：内部缓冲被原地清零（S-12），调用方已取出的副本不受破坏（H-3）
     cache.put('k2', Uint8List.fromList([6, 7, 8, 9, 10]));
-    expect(stored1.every((b) => b == 0), isTrue);
+    expect(internal1.every((b) => b == 0), isTrue);
+    expect(stored1, [1, 2, 3, 4, 5]);
 
+    final internal2 = cache.debugPeekInternalBuffer('k2')!;
     final stored2 = cache.get('k2')!;
     cache.clear();
-    expect(stored2.every((b) => b == 0), isTrue);
+    expect(internal2.every((b) => b == 0), isTrue);
+    expect(stored2, [6, 7, 8, 9, 10]);
     expect(cache.length, 0);
     expect(cache.totalBytes, 0);
   });

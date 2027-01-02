@@ -1242,6 +1242,50 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
     assert r_enum_41.status_code == 429
     sec_mod.reset_all_rate_limits()
 
+    # 2e31bed M-1 & M-2: 顶号重连保留 _announced_online 防幽灵在线；kick_upgrade_required 锁内复核能力声明防误踢
+    import asyncio
+
+    class _DummyWs:
+        def __init__(self):
+            self.closed_codes = []
+            self.sent = []
+
+        async def accept(self):
+            pass
+
+        async def send_text(self, text):
+            self.sent.append(text)
+
+        async def close(self, code=1000):
+            self.closed_codes.append(code)
+
+    async def _check_reconnect_and_upgrade_guard():
+        mgr = main_mod.messaging.manager
+        uid = 998877
+        ws1 = _DummyWs()
+        ws2 = _DummyWs()
+        await mgr.connect(uid, ws1, username="ghost_check", client_caps=set(), already_accepted=True)
+        assert mgr.mark_announced_online(uid, ws1) is True
+        # ws2 顶掉 ws1 后未及重新 mark_announced_online 即断开，仍须保留 was_announced=True 以触发离线广播
+        old = await mgr.connect(
+            uid,
+            ws2,
+            username="ghost_check",
+            client_caps=set(main_mod.messaging.REQUIRED_SCREEN_SECURITY_CAPS),
+            already_accepted=True,
+        )
+        assert old is ws1
+        # M-2: ws2 已具备完整屏幕保护能力，kick_upgrade_required 进锁复核后绝不得误踢 ws2
+        await main_mod.messaging.kick_upgrade_required(uid, "ghost_check")
+        assert mgr.get(uid) is ws2
+        assert ws2.closed_codes == []
+        went_offline, was_announced = mgr.disconnect(uid, ws2)
+        assert went_offline is True
+        assert was_announced is True
+        mgr._maybe_prune_epoch(uid)
+
+    asyncio.run(_check_reconnect_and_upgrade_guard())
+
     # M-3: DELETE /api/me/conversations 同步清除 user_contacts 与 user_message_edges
     with db_mod.get_conn() as conn:
         before_contacts = conn.execute("SELECT COUNT(*) FROM user_contacts").fetchone()[0]

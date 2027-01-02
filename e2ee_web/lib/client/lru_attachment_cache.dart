@@ -23,7 +23,8 @@ class LruAttachmentCache {
     final value = _entries.remove(key);
     if (value == null) return null;
     _entries[key] = value; // 刷新为最近使用
-    return value;
+    // H-3: 返回独立拷贝，避免缓存驱逐/清零原地覆盖调用方持有的字节引用
+    return Uint8List.fromList(value);
   }
 
   void put(String key, Uint8List bytes) {

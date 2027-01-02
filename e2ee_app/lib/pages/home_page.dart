@@ -818,12 +818,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 tooltip: connected
                     ? (widget.client.canShowServerUsers ? '刷新群组与成员' : '刷新群组')
                     : '重新连接',
-                onPressed: () {
-                  if (!connected) {
-                    widget.client.reconnectNow();
-                  } else {
-                    widget.client.refreshGroups();
-                    widget.client.refreshServerDirectory();
+                onPressed: () async {
+                  try {
+                    if (!connected) {
+                      await widget.client.reconnectNow();
+                    } else {
+                      await Future.wait([
+                        widget.client.refreshGroups(),
+                        widget.client.refreshServerDirectory(),
+                      ]);
+                    }
+                  } catch (e) {
+                    debugPrint('手动刷新失败: $e');
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          friendlyErrorMessage(e, fallback: '刷新失败，请检查网络后重试'),
+                        ),
+                      ),
+                    );
                   }
                 },
               ),

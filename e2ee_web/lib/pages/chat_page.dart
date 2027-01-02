@@ -493,6 +493,20 @@ class _ChatPageState extends State<ChatPage> {
         if (!mounted) return;
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('已信任新安全码')));
+      } on IdentityChangedException catch (next) {
+        if (!mounted) return;
+        if (next.peer == targetPeer) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('对方安全码再次发生变更，请重新核对')),
+          );
+          return;
+        }
+        // M-3: 群聊多名成员同时变更身份钥时，顺次继续弹窗核对下一位成员
+        await _showIdentityChangeDialog(
+          targetPeer: next.peer,
+          retrySend: retrySend,
+          onSuccess: onSuccess,
+        );
       } catch (e) {
         debugPrint('确认新安全码失败: $e');
         if (!mounted) return;
@@ -791,6 +805,34 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  Future<bool> _confirmDownloadIfDangerous(
+    BuildContext dialogContext,
+    String fileName,
+  ) async {
+    if (!isDangerousExecutableFileName(fileName)) return true;
+    final proceed = await showDialog<bool>(
+      context: dialogContext,
+      builder: (ctx) => AlertDialog(
+        title: const Text('安全提示'),
+        content: Text(
+          '文件「$fileName」属于可执行程序、脚本或高危类型，可能包含恶意代码。\n'
+          '请确认来源可信后再下载到本地。确认要继续下载吗？',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('仍然下载'),
+          ),
+        ],
+      ),
+    );
+    return proceed == true;
+  }
+
   Future<void> _handleAttachmentAction(
     Message m, {
     required bool openDirectly,
@@ -802,6 +844,11 @@ class _ChatPageState extends State<ChatPage> {
       m.imageName,
       fallbackExt: m.isVideo ? '.mp4' : '.bin',
     );
+
+    if (!(openDirectly && m.isVideo)) {
+      if (!await _confirmDownloadIfDangerous(context, fileName)) return;
+      if (!mounted) return;
+    }
 
     setState(() => _downloadingAttachments.add(attId));
     try {
@@ -816,7 +863,13 @@ class _ChatPageState extends State<ChatPage> {
                 url: url,
                 title: fileName,
                 client: widget.client,
-                onSave: (_) async => browser.download(bytes, fileName),
+                onSave: (playerCtx) async {
+                  if (!await _confirmDownloadIfDangerous(playerCtx, fileName)) {
+                    return;
+                  }
+                  if (widget.client.isLocked) return;
+                  browser.download(bytes, fileName);
+                },
               ),
             ),
           );
@@ -1580,6 +1633,8 @@ class _ChatPageState extends State<ChatPage> {
     required BuildContext feedbackContext,
   }) async {
     final fileName = _buildImageFileName(name: name, mime: mime);
+    if (!await _confirmDownloadIfDangerous(feedbackContext, fileName)) return;
+    if (!mounted || widget.client.isLocked) return;
     browser.download(bytes, fileName);
   }
 

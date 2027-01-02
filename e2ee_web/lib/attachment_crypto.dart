@@ -193,6 +193,17 @@ EncryptedAttachment encryptAttachmentChunkedBytes(
   }
 }
 
+/// 异步执行 v2 分块附件加密（兼容原生端流式解密，支持 >20 MiB 附件）。
+Future<EncryptedAttachment> encryptAttachmentChunkedBytesAsync(
+  Uint8List plaintext, {
+  int chunkSize = kDefaultAttachmentChunkSize,
+}) {
+  return Future.sync(() async {
+    await LibSignal.init();
+    return encryptAttachmentChunkedBytes(plaintext, chunkSize: chunkSize);
+  });
+}
+
 /// 自动识别 v2（E2EECHK1）或 v1 整块密文并解密（内存态）。
 Uint8List decryptAttachmentBytesAuto({
   required Uint8List ciphertext,

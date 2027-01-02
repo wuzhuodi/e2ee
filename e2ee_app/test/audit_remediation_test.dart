@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:e2ee_app/account_storage.dart';
 import 'package:e2ee_app/app_info.dart';
 import 'package:e2ee_app/attachment_crypto.dart';
+import 'package:e2ee_app/client/lru_attachment_cache.dart';
 import 'package:e2ee_app/db.dart';
 import 'package:e2ee_app/error_utils.dart';
 import 'package:e2ee_app/file_safety.dart';
@@ -651,6 +652,28 @@ void main() {
       await Future.wait([f2, delFut]);
       expect(deleteDone, isTrue);
       expect(await target.exists(), isFalse);
+    });
+
+    test('2e31bed H-3 & M-4: LruAttachmentCache.get returns isolated copy and deleteLegacyPlainKeys preserves global db_key by default', () async {
+      final cache = LruAttachmentCache(maxTotalBytes: 8);
+      cache.put('k1', Uint8List.fromList([1, 2, 3, 4]));
+      final snap = cache.get('k1')!;
+      // 触发驱逐并原地清零缓存内部缓冲后，调用方此前取出的字节副本不得被清零破坏
+      cache.put('k2', Uint8List.fromList([5, 6, 7, 8, 9]));
+      expect(snap, [1, 2, 3, 4]);
+      cache.clear();
+      expect(snap, [1, 2, 3, 4]);
+
+      // M-4: 迁移单账号删除旧明文密钥时，默认保留共享的旧版全局 db_key 不影响同设备其他未迁移账号
+      final store = _MemStore();
+      store.data['db_key_alice'] = '11' * 32;
+      store.data['db_key'] = '22' * 32;
+      final vm = VaultManager(store: store, defaultKdfParams: fastKdf);
+      await vm.deleteLegacyPlainKeys('alice');
+      expect(store.data.containsKey('db_key_alice'), isFalse);
+      expect(store.data.containsKey('db_key'), isTrue);
+      await vm.deleteLegacyPlainKeys('alice', deleteLegacyGlobalKey: true);
+      expect(store.data.containsKey('db_key'), isFalse);
     });
   });
 }

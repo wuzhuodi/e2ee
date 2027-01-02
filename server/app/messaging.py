@@ -134,7 +134,9 @@ class ConnectionManager:
             self.usernames[user_id] = username
         self.token_hashes[user_id] = token_hash
         self.client_caps[user_id] = set(client_caps or ())
-        self._announced_online.discard(user_id)
+        # M-1: 仅当此前无活跃连接时重置 _announced_online；重连顶号保留已上线标记，防止新连接早退漏发离线广播
+        if old is None:
+            self._announced_online.discard(user_id)
         self._bump_epoch(user_id)
         return old if (old is not None and old is not ws) else None
 
@@ -446,6 +448,9 @@ async def kick_upgrade_required(user_id: int, username: str = "") -> None:
         ws = manager.get(user_id)
         uname = username or manager.usernames.get(user_id, "")
         if ws is None:
+            return
+        # M-2: 锁内二次校验能力声明，防止用户在此间隙已升级重连后被误踢
+        if manager.supports_screen_security_policy(user_id):
             return
         went_offline, was_announced = manager.disconnect(user_id, ws)
         if went_offline and not manager.is_online(user_id):

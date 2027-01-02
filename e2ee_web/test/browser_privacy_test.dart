@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:e2ee_web/api.dart';
+import 'package:e2ee_web/client/lru_attachment_cache.dart';
 import 'package:e2ee_web/image_utils.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -77,6 +78,16 @@ void main() {
       () => prepareImageForSending(bomb400mp, filename: 'bomb400.png'),
       throwsFormatException,
     );
+  });
+
+  test('2e31bed H-3: LruAttachmentCache.get returns isolated copy unaffected by eviction or clear', () {
+    final cache = LruAttachmentCache(maxTotalBytes: 8);
+    cache.put('v1', Uint8List.fromList([10, 20, 30, 40]));
+    final bytes = cache.get('v1')!;
+    cache.put('v2', Uint8List.fromList([1, 2, 3, 4, 5]));
+    expect(bytes, [10, 20, 30, 40]);
+    cache.clear();
+    expect(bytes, [10, 20, 30, 40]);
   });
 }
 

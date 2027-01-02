@@ -560,6 +560,20 @@ class _ChatPageState extends State<ChatPage> {
         if (!mounted) return;
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('已信任新安全码')));
+      } on IdentityChangedException catch (next) {
+        if (!mounted) return;
+        if (next.peer == targetPeer) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('对方安全码再次发生变更，请重新核对')),
+          );
+          return;
+        }
+        // M-3: 群聊多名成员同时变更身份钥时，顺次继续弹窗核对下一位成员
+        await _showIdentityChangeDialog(
+          targetPeer: next.peer,
+          retrySend: retrySend,
+          onSuccess: onSuccess,
+        );
       } catch (e) {
         debugPrint('确认新安全码失败: $e');
         if (!mounted) return;

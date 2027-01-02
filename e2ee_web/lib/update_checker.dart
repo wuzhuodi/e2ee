@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -232,7 +233,13 @@ class UpdateChecker {
         );
       }
       if (resp.statusCode == 403 || resp.statusCode == 429) {
-        // 共享代理出口 IP 常触发 api.github.com 60 次/小时匿名限流，自动回退 Web Latest 接口
+        if (kIsWeb) {
+          // L-2: 浏览器环境下 github.com/releases/latest 与 releases.atom 无 CORS 响应头，直接提示限流
+          throw const UpdateCheckException(
+            'GitHub 接口当前触发访问限流，请稍后再试或直接前往 Releases 页面查看',
+          );
+        }
+        // 非 Web 测试环境可回退 Web Latest 接口
         return await _checkLatestViaWebFallback(
           client: client,
           currentVersion: currentVersion,
@@ -582,12 +589,21 @@ class UpdateChecker {
     );
   }
 
-  /// 调用系统默认浏览器打开 GitHub Release 页面（仅允许 https://）；若系统不支持直接唤起则回退为复制链接。
-  static Future<void> openReleaseUrl(BuildContext context, String url) async {
+  /// 调用系统默认浏览器打开 GitHub Release 页面（仅允许受信任的本仓库 Release HTTPS 地址）；
+  /// 若系统不支持直接唤起则回退为复制链接。
+  static Future<void> openReleaseUrl(
+    BuildContext context,
+    String url, {
+    String repo = kGitHubRepo,
+  }) async {
+    if (!_isTrustedGitHubReleaseUrl(url, repo)) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('已拦截不受信任的更新下载链接')));
+      return;
+    }
     final uri = Uri.tryParse(url.trim());
-    if (uri != null &&
-        uri.scheme.toLowerCase() == 'https' &&
-        uri.host.isNotEmpty) {
+    if (uri != null) {
       try {
         final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
         if (ok) return;

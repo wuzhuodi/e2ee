@@ -577,10 +577,16 @@ class VaultManager {
     }
   }
 
-  /// 在旧数据库完成重加密后调用，立即删除旧版明文 db_key_$username 与 db_key。
-  Future<void> deleteLegacyPlainKeys(String username) async {
+  /// 在旧数据库完成重加密后调用，立即删除该账号的旧版明文 `db_key_$username`。
+  /// [deleteLegacyGlobalKey] 默认 false，避免同设备多账号场景下误删其他未迁移旧账号共用的全局 `db_key`。
+  Future<void> deleteLegacyPlainKeys(
+    String username, {
+    bool deleteLegacyGlobalKey = false,
+  }) async {
     await _store.delete(_legacyUserDbKey(username));
-    await _store.delete(_legacyGlobalDbKey);
+    if (deleteLegacyGlobalKey) {
+      await _store.delete(_legacyGlobalDbKey);
+    }
   }
 
   /// 若旧数据库重加密中途异常失败，回滚刚写入的 vault_meta_$username 以便下次重试迁移。

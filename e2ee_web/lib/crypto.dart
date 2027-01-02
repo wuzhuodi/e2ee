@@ -269,6 +269,13 @@ class CryptoSession {
     }
 
     // 2. 检查 Last-Resort Kyber 预钥是否需要首次生成或 14 天轮换
+    var fallbackPreKeyId = existing?['prekey_id'] as int?;
+    var fallbackPreKeyPub = existing?['prekey_pub'] as String?;
+    final hasFallback =
+        fallbackPreKeyId != null &&
+        fallbackPreKeyPub != null &&
+        await preKeyStore.containsPreKey(fallbackPreKeyId);
+
     final hasKyber =
         kyberPreKeyId != null &&
         kyberPreKeyPub != null &&
@@ -305,14 +312,23 @@ class CryptoSession {
       kyberCreatedAt = nowMs;
     }
 
-    // 3. 清理超过 14 天宽限期的退役私钥
+    final rotatedOrNew =
+        !hasSigned ||
+        signedExpired ||
+        !hasKyber ||
+        kyberExpired ||
+        !hasFallback ||
+        existing == null;
+    final pendingUpload = rotatedOrNew || (existing['pending_upload'] == true);
+
+    // 3. 清理超过 14 天宽限期的退役私钥（仅当新预钥已确认上传后才清理，避免长期断网时误删服务端仍在下发的旧预钥）
     final graceMs = retiredPreKeyGracePeriod.inMilliseconds;
     final keptRetiredSigned = <Map<String, dynamic>>[];
     for (final item in retiredSigned) {
       final id = item['id'] as int?;
       final retiredAt = item['retired_at'] as int? ?? 0;
       if (id == null) continue;
-      if ((nowMs - retiredAt) >= graceMs) {
+      if (!pendingUpload && (nowMs - retiredAt) >= graceMs) {
         await signedPreKeyStore.removeSignedPreKey(id);
       } else {
         keptRetiredSigned.add(item);
@@ -323,7 +339,7 @@ class CryptoSession {
       final id = item['id'] as int?;
       final retiredAt = item['retired_at'] as int? ?? 0;
       if (id == null) continue;
-      if ((nowMs - retiredAt) >= graceMs) {
+      if (!pendingUpload && (nowMs - retiredAt) >= graceMs) {
         await kyberPreKeyStore.removeKyberPreKey(id);
       } else {
         keptRetiredKyber.add(item);
@@ -331,13 +347,6 @@ class CryptoSession {
     }
 
     // 4. 独立兜底单条 prekey（绝不与 one_time_prekeys[0] 复用，避免消费后兜底握手失败）
-    var fallbackPreKeyId = existing?['prekey_id'] as int?;
-    var fallbackPreKeyPub = existing?['prekey_pub'] as String?;
-    final hasFallback =
-        fallbackPreKeyId != null &&
-        fallbackPreKeyPub != null &&
-        await preKeyStore.containsPreKey(fallbackPreKeyId);
-
     if (!hasFallback) {
       final id = await _nextUniquePreKeyId();
       final priv = PrivateKey.generate();
@@ -373,6 +382,7 @@ class CryptoSession {
       'kyber_prekey_created_at': kyberCreatedAt,
       'retired_signed_prekeys': keptRetiredSigned,
       'retired_kyber_prekeys': keptRetiredKyber,
+      'pending_upload': pendingUpload,
     };
     await identityStore.saveBundleMeta(meta);
 
@@ -394,7 +404,16 @@ class CryptoSession {
     };
   }
 
-  /// 按服务端当前剩余 OPK 数量决定是否补货；若余量充足且无需轮换则返回 null。
+  /// 公钥包已确认成功上传至服务端后调用，清除待补传标记（H-1）。
+  Future<void> markBundleUploaded() async {
+    final existing = await identityStore.loadBundleMeta();
+    if (existing == null || existing['pending_upload'] != true) return;
+    final updated = Map<String, dynamic>.from(existing)
+      ..['pending_upload'] = false;
+    await identityStore.saveBundleMeta(updated);
+  }
+
+  /// 按服务端当前剩余 OPK 数量决定是否补货；若余量充足、无待补传轮换且无需新轮换则返回 null。
   Future<Map<String, dynamic>?> generateReplenishBundleIfNeeded({
     required int serverEcCount,
     required int serverKyberCount,
@@ -405,8 +424,10 @@ class CryptoSession {
     final nowMs = currentTime.millisecondsSinceEpoch;
     final signedCreatedAt = existing?['signed_prekey_created_at'] as int? ?? 0;
     final kyberCreatedAt = existing?['kyber_prekey_created_at'] as int? ?? 0;
+    final hasPendingUpload = existing?['pending_upload'] == true;
     final needsRotation =
         existing == null ||
+        hasPendingUpload ||
         signedCreatedAt <= 0 ||
         (nowMs - signedCreatedAt) >= preKeyRotationInterval.inMilliseconds ||
         kyberCreatedAt <= 0 ||
