@@ -360,18 +360,19 @@ class ChatClient extends ChangeNotifier {
     bool autoLogin = true,
   }) async {
     final api = await Api.login(base, username, password);
+    final normalizedBase = api.base;
     await saveAutoLoginPref(autoLogin);
-    await _storage.write(key: _lastServerKey, value: base);
+    await _storage.write(key: _lastServerKey, value: normalizedBase);
     await _storage.write(key: _lastUserKey, value: username);
     if (autoLogin) {
       await _storage.write(key: _tokenKey, value: api.token);
       await _storage.write(key: _userKey, value: username);
-      await _storage.write(key: _baseKey, value: base);
+      await _storage.write(key: _baseKey, value: normalizedBase);
     } else {
       await clearSavedSession();
     }
     return SavedSessionInfo(
-      base: base,
+      base: normalizedBase,
       username: username,
       token: api.token,
       autoLogin: autoLogin,

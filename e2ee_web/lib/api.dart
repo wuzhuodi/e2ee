@@ -177,9 +177,19 @@ class Api {
   }
 
   /// Normalize once so API, WebSocket and account storage use the same URL.
+  /// 未填写协议前缀时（如 `chat.example.com`）默认补全 `https://`；
+  /// 显式填写 `http://`、`ws://` 等非 HTTPS 协议仍会被拒绝。
   static String serverBase(String raw) {
-    final value = raw.trim();
-    final uri = Uri.tryParse(value);
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        trimmed.startsWith('://') ||
+        trimmed.startsWith('//') ||
+        RegExp(r'[\s\\]').hasMatch(trimmed)) {
+      throw const FormatException('请填写有效的服务器域名或 HTTPS 地址，不含账号、查询参数或片段');
+    }
+    final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
+    final candidate = hasScheme ? trimmed : 'https://$trimmed';
+    final uri = Uri.tryParse(candidate);
     if (uri == null ||
         uri.scheme != 'https' ||
         uri.host.isEmpty ||
@@ -188,9 +198,8 @@ class Api {
         uri.hasQuery ||
         uri.hasFragment ||
         uri.port < 1 ||
-        uri.port > 65535 ||
-        RegExp(r'[\s\\]').hasMatch(value)) {
-      throw const FormatException('请填写有效的 HTTPS 服务器地址，不含账号、查询参数或片段');
+        uri.port > 65535) {
+      throw const FormatException('请填写有效的服务器域名或 HTTPS 地址，不含账号、查询参数或片段');
     }
     return uri.toString().replaceFirst(RegExp(r'/+$'), '');
   }

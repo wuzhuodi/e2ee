@@ -38,19 +38,31 @@ void main() {
   });
 
   test(
-    'Malformed, credential-bearing, or non-HTTPS addresses fail before login',
+    'Bare hostnames default to HTTPS and malformed or non-HTTPS addresses fail before login',
     () {
+      expect(Api.serverBase('host.test'), 'https://host.test');
+      expect(
+        Api.serverBase(' chat.example.test:9443/team/// '),
+        'https://chat.example.test:9443/team',
+      );
+      expect(Api.serverBase('HTTPS://A.TEST/'), 'https://a.test');
       for (final raw in [
         '',
-        'host.test',
+        '://a.test',
+        '//a.test',
         'ws://a.test',
+        'ftp://a.test',
         'http://127.0.0.1:8000',
+        'http://a.test',
+        'javascript:alert(1)',
         'https://',
         'https://a.test:99999',
         'https://a.test?x=1',
         'https://a.test/path#x',
         'https://user:pass@a.test',
+        'user:pass@a.test',
         'https://a test',
+        'a test',
       ]) {
         expect(() => Api.serverBase(raw), throwsFormatException, reason: raw);
       }
@@ -61,6 +73,7 @@ void main() {
     String id(String url, [String user = 'sam']) =>
         accountStorageId(Api.serverBase(url), user);
     final account = id('https://a.test');
+    expect(account, id('a.test'));
     expect(account, id('https://A.test:443///'));
     expect(account, isNot(id('https://a.test/team')));
     expect(account, isNot(id('https://b.test')));

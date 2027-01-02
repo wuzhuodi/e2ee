@@ -203,11 +203,11 @@ class _LoginPageState extends State<LoginPage> {
       setState(() => _error = '请输入服务器地址');
       return;
     }
-    final uri = Uri.tryParse(server);
-    if (uri == null ||
-        !(uri.scheme == 'http' || uri.scheme == 'https') ||
-        uri.host.isEmpty) {
-      setState(() => _error = '服务器地址格式不正确，请以 http:// 或 https:// 开头');
+    final String normalizedServer;
+    try {
+      normalizedServer = Api.normalizeServerBaseUrl(server);
+    } on FormatException catch (e) {
+      setState(() => _error = e.message);
       return;
     }
     if (user.isEmpty) {
@@ -225,7 +225,7 @@ class _LoginPageState extends State<LoginPage> {
     });
     try {
       final saved = await ChatClient.authenticateAndSave(
-        server,
+        normalizedServer,
         user,
         pwd,
         autoLogin: _autoLogin,
@@ -350,7 +350,7 @@ class _LoginPageState extends State<LoginPage> {
                           decoration: field(
                             '服务器地址',
                             Icons.dns_outlined,
-                            hint: 'https://chat.example.com',
+                            hint: 'chat.example.com（默认 https://）',
                             suffix: _recent.isEmpty
                                 ? null
                                 : PopupMenuButton<String>(

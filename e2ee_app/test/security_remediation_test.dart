@@ -46,7 +46,11 @@ void main() {
     expect(Api.safeShortId('abc'), 'abc');
     expect(Api.safeShortId(validId), '01234567');
 
-    // 公网强制 HTTPS，本地/私有局域网允许 HTTP
+    // 公网强制 HTTPS，本地/私有局域网允许 HTTP；省略协议前缀默认补全 https://
+    expect(Api.normalizeServerBaseUrl('chat.example.com'), 'https://chat.example.com');
+    expect(Api.normalizeServerBaseUrl(' chat.example.com:8443/team/// '), 'https://chat.example.com:8443/team');
+    expect(Api.normalizeServerBaseUrl('HTTPS://Chat.Example.com/'), 'https://chat.example.com');
+    expect(Api.normalizeServerBaseUrl('http://127.0.0.1:8000/'), 'http://127.0.0.1:8000');
     expect(() => Api.validateServerBaseUrl('https://chat.example.com'), returnsNormally);
     expect(() => Api.validateServerBaseUrl('http://127.0.0.1:8000'), returnsNormally);
     expect(() => Api.validateServerBaseUrl('http://192.168.3.2:8000'), returnsNormally);
@@ -55,6 +59,11 @@ void main() {
     expect(() => Api.validateServerBaseUrl('http://[::ffff:192.168.1.5]:8000'), returnsNormally);
     expect(() => Api.validateServerBaseUrl('http://chat.example.com'), throwsFormatException);
     expect(() => Api.validateServerBaseUrl('ftp://chat.example.com'), throwsFormatException);
+    expect(() => Api.validateServerBaseUrl('ws://chat.example.com'), throwsFormatException);
+    expect(() => Api.validateServerBaseUrl('://chat.example.com'), throwsFormatException);
+    expect(() => Api.validateServerBaseUrl('//chat.example.com'), throwsFormatException);
+    expect(() => Api.validateServerBaseUrl('javascript:alert(1)'), throwsFormatException);
+    expect(() => Api.validateServerBaseUrl('user:pass@chat.example.com'), throwsFormatException);
   });
 
   test('LruAttachmentCache zeroes evicted and cleared buffers (S-12)', () {
