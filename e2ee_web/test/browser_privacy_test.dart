@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import 'package:e2ee_web/api.dart';
+import 'package:e2ee_web/image_utils.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -46,5 +49,34 @@ void main() {
       );
     });
   }
+
+  test('M-11: rejects decompression bomb PNG header exceeding 40 MP before decoding', () async {
+    final bomb100mp = Uint8List.fromList([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x27, 0x10, // width = 10000
+      0x00, 0x00, 0x27, 0x10, // height = 10000
+      0x08, 0x02, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+    ]);
+    await expectLater(
+      () => prepareImageForSending(bomb100mp, filename: 'bomb100.png'),
+      throwsFormatException,
+    );
+    final bomb400mp = Uint8List.fromList([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+      0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x4E, 0x20, // width = 20000
+      0x00, 0x00, 0x4E, 0x20, // height = 20000
+      0x08, 0x02, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+    ]);
+    await expectLater(
+      () => prepareImageForSending(bomb400mp, filename: 'bomb400.png'),
+      throwsFormatException,
+    );
+  });
 }
 

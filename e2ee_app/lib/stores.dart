@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -457,19 +458,34 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
         : KyberPreKeyRecord.deserialize(bytes: base64Decode(s));
   }
 
+  Future<void> _kyberOpTail = Future<void>.value();
+
+  Future<T> _withKyberLock<T>(Future<T> Function() fn) {
+    final prev = _kyberOpTail;
+    final done = Completer<void>();
+    _kyberOpTail = prev.then((_) => done.future);
+    return prev.then((_) async {
+      try {
+        return await fn();
+      } finally {
+        done.complete();
+      }
+    });
+  }
+
   @override
   Future<void> storeKyberPreKey(
     int kyberPreKeyId,
     KyberPreKeyRecord record, {
     bool oneTime = false,
-  }) async {
+  }) => _withKyberLock(() async {
     await _Secure.set(_key(kyberPreKeyId), base64Encode(record.serialize()));
     if (oneTime) {
       await _Secure.set(_oneTimeFlagKey(kyberPreKeyId), '1');
     } else {
       await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
     }
-  }
+  });
 
   @override
   Future<bool> containsKyberPreKey(int kyberPreKeyId) async =>
@@ -480,7 +496,11 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
     int kyberPreKeyId,
     int signedPreKeyId,
     PublicKey baseKey,
-  ) async {
+  ) => _withKyberLock(() async {
+    // Store 级互斥：即使异常服务端向不同 peer 重复下发同一一次性 Kyber 预钥，仅首次消费成功
+    if (!await _Secure.contains(_key(kyberPreKeyId))) {
+      return false;
+    }
     final isOneTime = await _Secure.contains(_oneTimeFlagKey(kyberPreKeyId));
     if (isOneTime) {
       // 一次性 Kyber 预钥：消费后立即删除私钥与标记，确保不可复用
@@ -493,14 +513,14 @@ class SecKyberPreKeyStore implements KyberPreKeyStore {
     if (await _Secure.contains(key)) return false;
     await _Secure.set(key, '1');
     return true;
-  }
+  });
 
   @override
-  Future<void> removeKyberPreKey(int kyberPreKeyId) async {
+  Future<void> removeKyberPreKey(int kyberPreKeyId) => _withKyberLock(() async {
     await _Secure.remove(_key(kyberPreKeyId));
     await _Secure.remove(_oneTimeFlagKey(kyberPreKeyId));
     await removeKyberUsedRecordsFor(kyberPreKeyId);
-  }
+  });
 
   /// 清理已退役 Last-Resort Kyber 预钥关联的防重放记录，防止存储无限增长。
   Future<void> removeKyberUsedRecordsFor(int kyberPreKeyId) async {

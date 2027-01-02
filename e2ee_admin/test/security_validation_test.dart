@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:e2ee_admin/error_utils.dart';
 import 'package:e2ee_admin/models.dart';
 import 'package:e2ee_admin/profile_store.dart';
@@ -270,5 +272,26 @@ void main() {
       ctrl.kickUser('alice').timeout(const Duration(seconds: 2)),
       throwsA(isA<AdminOperationException>()),
     );
+  });
+
+  test('M-13: formatFingerprint prefixes MD5/SHA256 and matches legacy unprefixed MD5 entries', () {
+    final md5Bytes = Uint8List.fromList(List.generate(16, (i) => i));
+    final formattedMd5 = SshAdminController.formatFingerprint(md5Bytes);
+    expect(formattedMd5, 'MD5:00:01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f');
+
+    // 旧版未加 MD5: 前缀的 16 字节已知主机记录仍需向后兼容匹配
+    expect(
+      SshAdminController.isHostKeyMatched(
+        savedEntry: 'ssh-ed25519|00:01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f',
+        keyType: 'ssh-ed25519',
+        fingerprint: formattedMd5,
+      ),
+      isTrue,
+    );
+
+    final sha256Bytes = Uint8List.fromList(List.generate(32, (i) => i + 1));
+    final formattedSha = SshAdminController.formatFingerprint(sha256Bytes);
+    expect(formattedSha.startsWith('SHA256:'), isTrue);
+    expect(formattedSha.endsWith('='), isFalse);
   });
 }

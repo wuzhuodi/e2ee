@@ -421,12 +421,13 @@ class VaultManager {
     return _buildSession(username, dek);
   }
 
-  /// 统一带持久化失败计数与渐进退避的主密码解封入口，防止经由改密/开PIN/开生物等路径绕过退避锁定。
-  Future<({Uint8List dek, bool needsRewrap})> _unwrapDekWithPasswordGuardedMeta(
+  /// 调用方已持有 `_masterLocks[username]` 时使用的主密码解封核心实现（带持久化失败计数与渐进退避）。
+  Future<({Uint8List dek, bool needsRewrap})>
+  _unwrapDekWithPasswordGuardedMetaUnlocked(
     String username,
     String password, {
     String? serverBase,
-  }) => _withUserLock(_masterLocks, username, () async {
+  }) async {
     await _ensureMasterFailStateLoaded(username);
     final remain = masterBackoffRemainingSeconds(username);
     if (remain > 0) {
@@ -461,29 +462,16 @@ class VaultManager {
       );
       rethrow;
     }
-  });
-
-  Future<Uint8List> _unwrapDekWithPasswordGuarded(
-    String username,
-    String password, {
-    String? serverBase,
-  }) async {
-    final res = await _unwrapDekWithPasswordGuardedMeta(
-      username,
-      password,
-      serverBase: serverBase,
-    );
-    return res.dek;
   }
 
   /// 用本地主密码解锁保险库（内置跨重启持久化的渐进式错误退避延迟）。
-  /// 若该信封来自旧版迁移（携带旧版 `aad_name` 或旧版本），解锁成功后自动以当前 [username] 重封装。
+  /// 若该信封来自旧版迁移（携带旧版 `aad_name` 或旧版本），解锁成功后在同一临界区内自动以当前 [username] 重封装。
   Future<VaultSession> unlock(
     String username,
     String password, {
     String? serverBase,
-  }) async {
-    final res = await _unwrapDekWithPasswordGuardedMeta(
+  }) => _withUserLock(_masterLocks, username, () async {
+    final res = await _unwrapDekWithPasswordGuardedMetaUnlocked(
       username,
       password,
       serverBase: serverBase,
@@ -496,7 +484,7 @@ class VaultManager {
       }
     }
     return await _buildSession(username, res.dek);
-  }
+  });
 
   /// 按用户串行化 PIN 校验与启停操作，杜绝并发修改 pin_fail_count 弱化 5 次锁定限制。
   final Map<String, Future<void>> _pinLocks = {};
@@ -524,46 +512,50 @@ class VaultManager {
     });
   }
 
-  /// 重新包裹 DEK 并先失效旧的 PIN / 生物快捷解锁槽位，防止中途崩溃残留旧快捷槽位。
+  /// 重新包裹 DEK 并先失效旧的 PIN / 生物快捷解锁槽位，全程持有 `_masterLocks`（统一锁序 `_masterLocks -> _pinLocks`），
+  /// 彻底杜绝改密窗口内并发注册快捷槽位或覆写 `vault_meta_` 竞态。
   Future<void> changePassword(
     String username,
     String oldPassword,
     String newPassword, {
     String? serverBase,
-  }) async {
+  }) => _withUserLock(_masterLocks, username, () async {
     if (newPassword.length < minMasterPasswordLength) {
       throw ArgumentError('新密码长度至少 $minMasterPasswordLength 位');
     }
-    final dek = await _unwrapDekWithPasswordGuarded(
+    final dek = (await _unwrapDekWithPasswordGuardedMetaUnlocked(
       username,
       oldPassword,
       serverBase: serverBase,
-    );
+    )).dek;
     try {
-      // 先失效旧的 PIN 与生物识别快捷解锁槽位，再写入新主密码信封，杜绝改密中途崩溃残留旧槽位
-      await disablePinUnlock(username);
-      await disableBiometricUnlock(username);
+      // 先失效旧的 PIN 与生物识别快捷解锁槽位，再写入新主密码信封，杜绝改密中途崩溃或并发残留旧槽位
+      await _withPinLock(username, () => _disablePinUnlockInternal(username));
+      await _disableBiometricUnlockInternal(username);
       await _writeVaultMeta(username, dek, newPassword);
     } finally {
       dek.fillRange(0, dek.length, 0);
     }
-  }
+  });
 
-  /// 启用或修改 PIN 码快捷解锁（6~8 位数字，需先验证本地主密码）。
+  /// 启用或修改 PIN 码快捷解锁（6~8 位数字，需先验证本地主密码；统一遵循 `_masterLocks -> _pinLocks` 锁序）。
   Future<void> enablePinUnlock(
     String username,
     String masterPassword,
     String pin, {
     String? serverBase,
-  }) => _withPinLock(username, () async {
-    if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
-      throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
-    }
-    final dek = await _unwrapDekWithPasswordGuarded(
-      username,
-      masterPassword,
-      serverBase: serverBase,
-    );
+  }) => _withUserLock(
+    _masterLocks,
+    username,
+    () => _withPinLock(username, () async {
+      if (!RegExp(r'^\d{6,8}$').hasMatch(pin)) {
+        throw ArgumentError('PIN 码需为 $minPinLength~$maxPinLength 位纯数字');
+      }
+      final dek = (await _unwrapDekWithPasswordGuardedMetaUnlocked(
+        username,
+        masterPassword,
+        serverBase: serverBase,
+      )).dek;
     final deviceSecret = _randomBytes(32);
     final salt = _randomBytes(16);
     final nonce = _randomBytes(12);
@@ -595,7 +587,8 @@ class VaultManager {
       pinKdfKey?.fillRange(0, pinKdfKey.length, 0);
       wrapKey?.fillRange(0, wrapKey.length, 0);
     }
-  });
+    }),
+  );
 
   Future<void> _disablePinUnlockInternal(String username) async {
     await _store.delete(_pinWrappedKey(username));
@@ -726,17 +719,17 @@ class VaultManager {
     String username,
     String masterPassword, {
     String? serverBase,
-  }) async {
+  }) => _withUserLock(_masterLocks, username, () async {
     if (!await _biometrics.isAvailable()) {
       throw const VaultBiometricFailedException(
         '当前设备不支持硬件绑定生物密钥，请使用本地主密码或 PIN 码',
       );
     }
-    final dek = await _unwrapDekWithPasswordGuarded(
+    final dek = (await _unwrapDekWithPasswordGuardedMetaUnlocked(
       username,
       masterPassword,
       serverBase: serverBase,
-    );
+    )).dek;
     try {
       final alias = _bioKeyAlias(username);
       final hwMeta = await _biometrics.wrapDek(
@@ -762,10 +755,9 @@ class VaultManager {
     } finally {
       dek.fillRange(0, dek.length, 0);
     }
-  }
+  });
 
-  /// 关闭生物验证快捷解锁并删除硬件 Keystore/Keychain 密钥。
-  Future<void> disableBiometricUnlock(String username) async {
+  Future<void> _disableBiometricUnlockInternal(String username) async {
     await _deleteBioHardwareKeys(username);
     await _store.delete(_bioWrappedKey(username));
     await _store.delete(_legacyBioWrapSecretKey(username));
@@ -777,6 +769,13 @@ class VaultManager {
       await savePrefs(username, prefs.copyWith(unlockMethod: fallback));
     }
   }
+
+  /// 关闭生物验证快捷解锁并删除硬件 Keystore/Keychain 密钥。
+  Future<void> disableBiometricUnlock(String username) => _withUserLock(
+    _masterLocks,
+    username,
+    () => _disableBiometricUnlockInternal(username),
+  );
 
   /// 使用硬件绑定生物密钥解锁；系统检测到生物特征变更使密钥失效时自动清除槽位并强制回退主密码。
   Future<VaultSession> unlockWithBiometrics(String username) async {

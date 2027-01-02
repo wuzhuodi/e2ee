@@ -199,6 +199,7 @@ class ChatClient extends ChangeNotifier {
   bool _isLocked = false;
   bool _reconnecting = false;
   bool _kickedByOtherDevice = false;
+  bool _authExpired = false;
   bool _upgradeRequired = false;
   bool _keysUploaded = false;
 
@@ -242,6 +243,7 @@ class ChatClient extends ChangeNotifier {
   bool get connected => _connected;
   bool get reconnecting => _reconnecting;
   bool get kickedByOtherDevice => _kickedByOtherDevice;
+  bool get authExpired => _authExpired;
   bool get upgradeRequired => _upgradeRequired;
   bool get isLocked => _isLocked;
   VaultPrefs get prefs => _prefs;
@@ -538,10 +540,15 @@ class ChatClient extends ChangeNotifier {
               interruptedByLock = true;
               return;
             }
-            await _decryptAndStore(from, ct, msg, suppressNotification: true);
-            if (!_isLocked && !_disposed) {
+            final handled = await _decryptAndStore(
+              from,
+              ct,
+              msg,
+              suppressNotification: true,
+            );
+            if (handled && !_isLocked && !_disposed) {
               _lockedPendingMessages.remove(msgKey);
-            } else {
+            } else if (_isLocked || _disposed) {
               interruptedByLock = true;
             }
           }),
@@ -572,10 +579,7 @@ class ChatClient extends ChangeNotifier {
       await refreshServerDirectory();
     } on ApiException catch (e) {
       if (e.isUnauthorized) {
-        await clearSavedSession();
-        _reconnecting = false;
-        _error = '登录已过期，请重新登录';
-        notifyListeners();
+        _handleAuthExpired();
         return;
       }
       if (e.statusCode == 426) {
@@ -773,7 +777,7 @@ class ChatClient extends ChangeNotifier {
       }
     }
 
-    if (_kickedByOtherDevice) return;
+    if (_kickedByOtherDevice || _authExpired || _upgradeRequired) return;
 
     // 切回前台时重置 HTTP 连接池，避免 iOS/Android 复用陈旧半开连接
     _api?.resetHttpClient();
@@ -794,7 +798,12 @@ class ChatClient extends ChangeNotifier {
       return;
     }
     _resumeProbeTimer = Timer(_resumeProbeTimeout, () {
-      if (_disposed || _kickedByOtherDevice) return;
+      if (_disposed ||
+          _kickedByOtherDevice ||
+          _authExpired ||
+          _upgradeRequired) {
+        return;
+      }
       if (!identical(_channel, activeCh)) return;
       final last = _lastPongAt;
       if (last == null || last.isBefore(probeSentAt)) {
@@ -996,6 +1005,30 @@ class ChatClient extends ChangeNotifier {
     await _storage.delete(key: _baseKey);
   }
 
+  /// HTTP 401 或 WS 4401 统一收口：递增值班代次、清理已保存会话并永久阻断失效 token 触发自动重连。
+  void _handleAuthExpired() {
+    _wsGeneration++;
+    _authExpired = true;
+    _reconnecting = false;
+    _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
+    _resumeProbeTimer?.cancel();
+    _connected = false;
+    _error = '登录已过期，请重新登录';
+    final sub = _wsSub;
+    _wsSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel().catchError((_) {}));
+    }
+    final ch = _channel;
+    _channel = null;
+    if (ch != null) {
+      unawaited(ch.sink.close().catchError((_) {}));
+    }
+    unawaited(clearSavedSession().catchError((_) {}));
+    notifyListeners();
+  }
+
   /// HTTP 426 或 WS 4426/upgrade_required 统一收口：停止重连并断开现有 WS，防止半状态不一致。
   void _handleUpgradeRequired(String? detail) {
     _wsGeneration++;
@@ -1020,9 +1053,10 @@ class ChatClient extends ChangeNotifier {
   }
 
   /// 立即触发重连（UI 手动重试、切回前台恢复或重新接管用）。
-  /// 注意：不预先清零 `_upgradeRequired`，仅当新连接真正收到服务端 `auth_ok` 时才清除。
+  /// 注意：不预先清零 `_upgradeRequired`，仅当新连接真正收到服务端 `auth_ok` 时才清除；
+  /// 若服务端已判定登录过期（4401），则严禁再用失效 token 重连。
   Future<void> reconnectNow() async {
-    if (_disposed || _connected) return;
+    if (_disposed || _connected || _authExpired) return;
     _reconnectTimer?.cancel();
     _resumeProbeTimer?.cancel();
     _reconnectAttempt = 0;
@@ -1041,6 +1075,9 @@ class ChatClient extends ChangeNotifier {
       throw Exception('应用已锁定，请先解锁');
     }
     if (_connected && _channel != null) return;
+    if (_authExpired) {
+      throw Exception('登录已过期，请重新登录');
+    }
     if (_kickedByOtherDevice) {
       throw Exception('该账号已在其他设备登录，请先点击顶部横幅重新接管');
     }
@@ -1077,7 +1114,13 @@ class ChatClient extends ChangeNotifier {
   }
 
   Future<void> _connectWs() async {
-    if (_disposed || _api == null || _kickedByOtherDevice || _upgradeRequired) return;
+    if (_disposed ||
+        _api == null ||
+        _kickedByOtherDevice ||
+        _upgradeRequired ||
+        _authExpired) {
+      return;
+    }
     final generation = ++_wsGeneration;
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
@@ -1093,23 +1136,45 @@ class ChatClient extends ChangeNotifier {
         await oldChannel?.sink.close();
       } catch (_) {}
     }
-    if (_disposed || generation != _wsGeneration || _kickedByOtherDevice || _upgradeRequired) return;
+    if (_disposed ||
+        generation != _wsGeneration ||
+        _kickedByOtherDevice ||
+        _upgradeRequired ||
+        _authExpired) {
+      return;
+    }
 
     final wsBase = base.replaceFirst(RegExp(r'^http'), 'ws');
+    WebSocketChannel? channel;
     try {
       // 不再把 token 放在 URL query 中，避免落入 Nginx / CDN 访问日志
-      final channel = WebSocketChannel.connect(Uri.parse('$wsBase/ws'));
+      channel = WebSocketChannel.connect(Uri.parse('$wsBase/ws'));
       _channel = channel;
       _lastPongAt = DateTime.now();
 
-      _wsSub = channel.stream.listen(
+      // web_socket_channel 3.x：先挂载错误处理并等待握手完成，防止异步握手异常成为未捕获错误
+      final readyFuture = channel.ready;
+      unawaited(readyFuture.catchError((_) {}));
+      await readyFuture.timeout(const Duration(seconds: 15));
+      if (_disposed ||
+          generation != _wsGeneration ||
+          !identical(_channel, channel) ||
+          _kickedByOtherDevice ||
+          _upgradeRequired ||
+          _authExpired) {
+        unawaited(channel.sink.close().catchError((_) {}));
+        return;
+      }
+
+      final activeChannel = channel;
+      _wsSub = activeChannel.stream.listen(
         _handleIncoming,
-        onDone: () => _handleDisconnect(channel),
-        onError: (_) => _handleDisconnect(channel),
+        onDone: () => _handleDisconnect(activeChannel),
+        onError: (_) => _handleDisconnect(activeChannel),
       );
 
       // 首帧鉴权（附带客户端版本与能力声明，满足服务端强制屏幕保护升级门禁）
-      channel.sink.add(jsonEncode({
+      activeChannel.sink.add(jsonEncode({
         'type': 'auth',
         'token': _api!.token,
         'client_version': kAppVersion,
@@ -1117,9 +1182,21 @@ class ChatClient extends ChangeNotifier {
       }));
     } catch (e) {
       debugPrint('WebSocket 连接失败: $e');
-      _connected = false;
-      _scheduleReconnect();
-      notifyListeners();
+      if (channel != null) {
+        unawaited(channel.sink.close().catchError((_) {}));
+      }
+      if (identical(_channel, channel)) {
+        _channel = null;
+      }
+      if (!_disposed &&
+          generation == _wsGeneration &&
+          !_kickedByOtherDevice &&
+          !_upgradeRequired &&
+          !_authExpired) {
+        _connected = false;
+        _scheduleReconnect();
+        notifyListeners();
+      }
     }
   }
 
@@ -1163,8 +1240,11 @@ class ChatClient extends ChangeNotifier {
         _reconnecting = false;
         _error = '账号已在其他设备登录';
       } else if (closeCode == 4401) {
+        _wsGeneration++;
+        _authExpired = true;
         _reconnecting = false;
         _error = '登录已过期，请重新登录';
+        unawaited(clearSavedSession().catchError((_) {}));
       } else if (closeCode == 4426 || _upgradeRequired) {
         _wsGeneration++;
         _upgradeRequired = true;
@@ -1178,15 +1258,19 @@ class ChatClient extends ChangeNotifier {
   }
 
   void _scheduleReconnect() {
-    if (_disposed) return;
+    if (_disposed || _authExpired) return;
     final generation = _wsGeneration;
     _reconnectTimer?.cancel();
     _reconnecting = true;
     final delaySec = min(30, 1 << min(_reconnectAttempt + 1, 5));
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(seconds: delaySec), () async {
-      if (_disposed || _connected || generation != _wsGeneration ||
-          _kickedByOtherDevice || _upgradeRequired) {
+      if (_disposed ||
+          _connected ||
+          generation != _wsGeneration ||
+          _kickedByOtherDevice ||
+          _upgradeRequired ||
+          _authExpired) {
         return;
       }
       if (!_isLocked && !_keysUploaded) {
@@ -1194,14 +1278,19 @@ class ChatClient extends ChangeNotifier {
           await _syncKeys();
         } on ApiException catch (e) {
           if (e.isUnauthorized) {
-            _reconnecting = false;
-            _error = '登录已过期，请重新登录';
-            notifyListeners();
+            _handleAuthExpired();
             return;
           }
         } catch (_) {}
       }
-      if (generation != _wsGeneration || _disposed || _connected || _kickedByOtherDevice || _upgradeRequired) return;
+      if (generation != _wsGeneration ||
+          _disposed ||
+          _connected ||
+          _kickedByOtherDevice ||
+          _upgradeRequired ||
+          _authExpired) {
+        return;
+      }
       await _connectWs();
     });
   }
@@ -1224,6 +1313,7 @@ class ChatClient extends ChangeNotifier {
       _connected = true;
       _reconnecting = false;
       _kickedByOtherDevice = false;
+      _authExpired = false;
       _upgradeRequired = false;
       _reconnectAttempt = 0;
       _error = null;
@@ -1414,25 +1504,25 @@ class ChatClient extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _decryptAndStore(
+  Future<bool> _decryptAndStore(
     String from,
     String ciphertext,
     Map<String, dynamic> raw, {
     bool suppressNotification = false,
   }) async {
     final startGen = _sessionGeneration;
-    if (_isLocked || _crypto == null || _db == null) return;
+    if (_isLocked || _crypto == null || _db == null) return false;
     bool isStillActive() =>
         !_disposed && !_isLocked && _db != null && startGen == _sessionGeneration;
 
     final rawMsgId = raw['id']?.toString();
     if (rawMsgId != null && _recentReceivedMsgIds.contains(rawMsgId)) {
       _sendAck(raw['id']);
-      return;
+      return true;
     }
     try {
       final plaintext = await _crypto!.decrypt(from, ciphertext);
-      if (!isStillActive()) return;
+      if (!isStillActive()) return false;
       final payload = MessagePayload.decode(plaintext);
       if (payload.isGroup) {
         final gid = payload.groupId!;
@@ -1441,26 +1531,26 @@ class ChatClient extends ChangeNotifier {
           // 外层帧 group_id 与加密信封内 group_id 不一致，拒绝伪造群消息并 ACK 丢弃
           debugPrint('拒绝外层 group_id($outerGid) 与内层($gid) 不一致的消息');
           if (isStillActive()) _sendAck(raw['id']);
-          return;
+          return true;
         }
         final convId = 'group:$gid';
         if (_leftGroupIds.contains(gid)) {
           // 已退出该群聊：彻底丢弃，不写入数据库、不恢复会话、不弹通知，并 ACK 删除服务端密文
           if (isStillActive()) _sendAck(raw['id']);
-          return;
+          return true;
         }
         var group = _groups[gid];
         if (group == null || !group.members.contains(from)) {
           final api = _api;
-          if (api == null) return;
+          if (api == null) return false;
           try {
             final fetched = await api.getGroup(gid);
-            if (!isStillActive()) return;
+            if (!isStillActive()) return false;
             if (!fetched.members.contains(username)) {
               _leftGroupIds.add(gid);
               await _purgeGroupLocally(gid);
               if (isStillActive()) _sendAck(raw['id']);
-              return;
+              return true;
             }
             _groups[gid] = fetched;
             group = fetched;
@@ -1469,19 +1559,19 @@ class ChatClient extends ChangeNotifier {
               _leftGroupIds.add(gid);
               await _purgeGroupLocally(gid);
               if (isStillActive()) _sendAck(raw['id']);
-              return;
+              return true;
             }
             debugPrint('校验群成员身份失败($gid): $e');
-            return;
+            return false;
           } catch (e) {
             debugPrint('校验群成员身份异常($gid): $e');
-            return;
+            return false;
           }
         }
         if (!group.members.contains(from)) {
           debugPrint('拒绝非群成员 $from 伪造群 $gid 的消息');
           if (isStillActive()) _sendAck(raw['id']);
-          return;
+          return true;
         }
         final dbRaw = MessagePayload.attachSender(plaintext, from);
         final incomingMsg = Message.fromPayload(
@@ -1491,9 +1581,9 @@ class ChatClient extends ChangeNotifier {
           time: DateTime.now(),
           senderOverride: from,
         );
-        if (!isStillActive()) return;
+        if (!isStillActive()) return false;
         await _add(incomingMsg, rawForDb: dbRaw);
-        if (!isStillActive()) return;
+        if (!isStillActive()) return false;
         if (!suppressNotification) {
           unawaited(
             NotificationService.instance.showMessageNotification(
@@ -1508,9 +1598,9 @@ class ChatClient extends ChangeNotifier {
           outgoing: false,
           time: DateTime.now(),
         );
-        if (!isStillActive()) return;
+        if (!isStillActive()) return false;
         await _add(incomingMsg, rawForDb: plaintext);
-        if (!isStillActive()) return;
+        if (!isStillActive()) return false;
         if (!suppressNotification) {
           unawaited(
             NotificationService.instance.showMessageNotification(
@@ -1535,17 +1625,18 @@ class ChatClient extends ChangeNotifier {
           debugPrint('后台补充预钥失败: $e');
         }),
       );
+      return true;
     } on LibSignalException catch (e) {
       debugPrint('解密失败 code=${e.code}: ${e.message}');
       if (e.code == LibSignalErrorCode.duplicatedMessage) {
         if (isStillActive()) _sendAck(raw['id']);
-        return;
+        return true;
       }
       if (e.code == LibSignalErrorCode.untrustedIdentity) {
         // S-11: 严禁在用户核对安全码确认前自动 resetSession 或覆盖已信任身份公钥；
         // 仅拉取最新公钥包待核对并提示用户，不发 ACK 保留密文。
         final hasNewServerKey = await _preparePendingIdentityChange(from);
-        if (!isStillActive()) return;
+        if (!isStillActive()) return false;
         if (hasNewServerKey) {
           _addSystemNotice(from, '对方安全码已变更，请先核对安全码确认后再继续聊天。');
         } else {
@@ -1554,23 +1645,27 @@ class ChatClient extends ChangeNotifier {
             '对方设备密钥尚未同步，请让对方重新登录后再试。',
           );
         }
+        return true;
       } else if (e.code == LibSignalErrorCode.invalidSession ||
           e.code == LibSignalErrorCode.sessionNotFound) {
         final crypto = _crypto;
-        if (!isStillActive() || crypto == null) return;
+        if (!isStillActive() || crypto == null) return false;
         await crypto.resetSession(from);
-        if (!isStillActive()) return;
+        if (!isStillActive()) return false;
         _addSystemNotice(from, '收到一条暂时无法解密的消息，正在重新同步加密会话。');
+        return false;
       } else {
         if (isStillActive()) {
           _addSystemNotice(from, '收到一条暂时无法解密的消息，稍后可重试。');
         }
+        return false;
       }
     } catch (e) {
       debugPrint('解密异常: $e');
       if (isStillActive()) {
         _addSystemNotice(from, '消息解密遇到临时异常，稍后可重试。');
       }
+      return false;
     }
   }
 
@@ -1626,8 +1721,12 @@ class ChatClient extends ChangeNotifier {
       if (await crypto.verifyIdentity(peer, bundle)) {
         return false;
       }
+      final rawIdentityPub = bundle['identity_pub'];
+      if (rawIdentityPub is! String || rawIdentityPub.isEmpty) {
+        return false;
+      }
       final peerIdentity = PublicKey.deserialize(
-        bytes: base64Decode(bundle['identity_pub'] as String),
+        bytes: base64Decode(rawIdentityPub),
       );
       _pendingIdentityBundles[peer] = bundle;
       _pendingIdentityChange[peer] =
@@ -2151,7 +2250,10 @@ class ChatClient extends ChangeNotifier {
           inputPath: filePath,
           outputPath: encTmp.path,
         );
-        final attId = await _api!.uploadAttachmentFile(
+        _checkSession(generation);
+        final api = _api;
+        if (api == null) throw StateError('会话已锁定或已切换');
+        final attId = await api.uploadAttachmentFile(
           encTmp,
           targetUsername: group == null ? target : null,
           targetGroupId: group?.id,
@@ -2248,9 +2350,7 @@ class ChatClient extends ChangeNotifier {
     var cached = group != null ? _pendingGroupDeliveries[cacheKey] : null;
     if (cached == null || cached.attId == null) {
       final enc = await encryptAttachmentBytesAsync(bytes);
-      if (_disposed || _isLocked) {
-        throw Exception('应用已锁定，请先解锁');
-      }
+      _checkSession(generation);
       final attId = await api.uploadAttachment(
         enc.ciphertext,
         targetUsername: group == null ? target : null,
@@ -2411,8 +2511,10 @@ class ChatClient extends ChangeNotifier {
       // 记下待核对状态与对应公钥包，供 UI 弹窗核对与确认
       final crypto = _crypto;
       if (_disposed || _isLocked || crypto == null) rethrow;
+      final rawIdentityPub = e.bundle['identity_pub'];
+      if (rawIdentityPub is! String || rawIdentityPub.isEmpty) rethrow;
       final peerIdentity = PublicKey.deserialize(
-        bytes: base64Decode(e.bundle['identity_pub'] as String),
+        bytes: base64Decode(rawIdentityPub),
       );
       _pendingIdentityBundles[e.peer] = e.bundle;
       _pendingIdentityChange[e.peer] =
@@ -2462,6 +2564,9 @@ class ChatClient extends ChangeNotifier {
         if (idInfo != null) {
           if (!await crypto.verifyIdentity(to, idInfo)) {
             final fullBundle = await api.fetchKeys(to);
+            if (_disposed || _isLocked || startGen != _sessionGeneration) {
+              throw Exception('应用已锁定，请先解锁');
+            }
             throw IdentityChangedException(to, fullBundle);
           }
         }
@@ -2743,8 +2848,16 @@ class ChatClient extends ChangeNotifier {
                 time: m.time,
               ))
           .toList();
-      _conversations[peer] = [...decoded, ...current];
-      notifyListeners();
+      // H-2: 查询返回后重新读取最新内存列表并按 dbId 去重合并，防止丢弃加载期间新收发的消息
+      final latest = _conversations[peer] ?? const <Message>[];
+      final existingIds = latest.map((m) => m.dbId).whereType<int>().toSet();
+      final prepended = decoded
+          .where((m) => m.dbId == null || !existingIds.contains(m.dbId))
+          .toList();
+      if (prepended.isNotEmpty) {
+        _conversations[peer] = [...prepended, ...latest];
+        notifyListeners();
+      }
     }
     return _hasMoreHistory[peer] ?? false;
   }

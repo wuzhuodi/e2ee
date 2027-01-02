@@ -55,23 +55,33 @@ bool isChunkedAttachmentHeader(Uint8List bytes) {
   return true;
 }
 
+/// v2 分块格式 AAD 中的 32 位块序号上限（保持与已发布 v2 线缆格式兼容；后续 v3 升级再扩为 64 位）。
+const int _kMaxV2ChunkIndex = 0xFFFFFFFF;
+
 Uint8List _deriveChunkNonce(Uint8List baseNonce, int chunkIndex) {
+  if (chunkIndex < 0 || chunkIndex > _kMaxV2ChunkIndex) {
+    throw RangeError.range(chunkIndex, 0, _kMaxV2ChunkIndex, 'chunkIndex');
+  }
   final out = Uint8List.fromList(baseNonce);
-  // 将 64 位 chunkIndex 以大端序 XOR 到 12 字节 nonce 的后 8 字节
+  // L-12: Dart Web (JS) 下使用整数除法替代 >>= 8，避免 32 位有符号位移截断
   var idx = chunkIndex;
   for (var i = 11; i >= 4; i--) {
     out[i] ^= (idx & 0xFF);
-    idx >>= 8;
+    idx = idx ~/ 256;
   }
   return out;
 }
 
 Uint8List _chunkAad(int chunkIndex, bool isFinal) {
+  if (chunkIndex < 0 || chunkIndex > _kMaxV2ChunkIndex) {
+    throw RangeError.range(chunkIndex, 0, _kMaxV2ChunkIndex, 'chunkIndex');
+  }
   final prefix = utf8.encode('e2ee/att/v2/');
   final bd = ByteData(prefix.length + 5);
   for (var i = 0; i < prefix.length; i++) {
     bd.setUint8(i, prefix[i]);
   }
+  // v2 协议固定 32 位无符号大端序块号，下一次协议大版本升级时统一扩为 64 位
   bd.setUint32(prefix.length, chunkIndex, Endian.big);
   bd.setUint8(prefix.length + 4, isFinal ? 1 : 0);
   return bd.buffer.asUint8List();

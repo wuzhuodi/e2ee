@@ -73,23 +73,33 @@ bool isChunkedAttachmentHeader(Uint8List bytes) {
   return true;
 }
 
+/// v2 分块格式 AAD 中的 32 位块序号上限（保持与已发布 v2 线缆格式兼容；后续 v3 升级再扩为 64 位）。
+const int _kMaxV2ChunkIndex = 0xFFFFFFFF;
+
 Uint8List _deriveChunkNonce(Uint8List baseNonce, int chunkIndex) {
+  if (chunkIndex < 0 || chunkIndex > _kMaxV2ChunkIndex) {
+    throw RangeError.range(chunkIndex, 0, _kMaxV2ChunkIndex, 'chunkIndex');
+  }
   final out = Uint8List.fromList(baseNonce);
-  // 将 64 位 chunkIndex 以大端序 XOR 到 12 字节 nonce 的后 8 字节
+  // 将 chunkIndex 以大端序 XOR 到 12 字节 nonce 的后 8 字节（使用整数整除避免 JS 32 位有符号位移截断）
   var idx = chunkIndex;
   for (var i = 11; i >= 4; i--) {
     out[i] ^= (idx & 0xFF);
-    idx >>= 8;
+    idx = idx ~/ 256;
   }
   return out;
 }
 
 Uint8List _chunkAad(int chunkIndex, bool isFinal) {
+  if (chunkIndex < 0 || chunkIndex > _kMaxV2ChunkIndex) {
+    throw RangeError.range(chunkIndex, 0, _kMaxV2ChunkIndex, 'chunkIndex');
+  }
   final prefix = utf8.encode('e2ee/att/v2/');
   final bd = ByteData(prefix.length + 5);
   for (var i = 0; i < prefix.length; i++) {
     bd.setUint8(i, prefix[i]);
   }
+  // v2 协议固定 32 位无符号大端序块号（最大支持约 2 PiB 单文件），下一次协议大版本升级时统一扩为 64 位
   bd.setUint32(prefix.length, chunkIndex, Endian.big);
   bd.setUint8(prefix.length + 4, isFinal ? 1 : 0);
   return bd.buffer.asUint8List();
@@ -122,12 +132,16 @@ Future<EncryptedAttachment> encryptAttachmentBytesAsync(Uint8List plaintext) {
   });
 }
 
-/// 使用 Signal 通道传来的密钥与 nonce 解密下载回来的 v1 附件密文。
+/// 使用 Signal 通道传来的密钥与 nonce 解密下载回来的 v1 附件密文（内置内存体积上限保护）。
 Uint8List decryptAttachmentBytes({
   required Uint8List ciphertext,
   required String keyBase64,
   required String nonceBase64,
+  int maxPlaintextBytes = kMaxV1InMemoryDecryptBytes,
 }) {
+  if (ciphertext.length > maxPlaintextBytes + 16) {
+    throw const FormatException('附件体积超出内存解密安全上限，请使用流式文件下载解密');
+  }
   final key = Uint8List.fromList(base64Decode(keyBase64));
   final nonce = Uint8List.fromList(base64Decode(nonceBase64));
   final cipher = Aes256GcmSiv(key: key);
@@ -184,17 +198,19 @@ EncryptedAttachment encryptAttachmentChunkedBytes(
   );
 }
 
-/// 自动识别 v2（E2EECHK1）或 v1 整块密文并解密（内存态）。
+/// 自动识别 v2（E2EECHK1）或 v1 整块密文并解密（内存态，严格限制输出体积防止 OOM；大文件请使用 `decryptAttachmentFileToFile`）。
 Uint8List decryptAttachmentBytesAuto({
   required Uint8List ciphertext,
   required String keyBase64,
   required String nonceBase64,
+  int maxOutputBytes = kMaxV1InMemoryDecryptBytes,
 }) {
   if (!isChunkedAttachmentHeader(ciphertext)) {
     return decryptAttachmentBytes(
       ciphertext: ciphertext,
       keyBase64: keyBase64,
       nonceBase64: nonceBase64,
+      maxPlaintextBytes: maxOutputBytes,
     );
   }
   final chunkSize = ByteData.sublistView(
@@ -212,6 +228,7 @@ Uint8List decryptAttachmentBytesAuto({
   final cipher = Aes256GcmSiv(key: key);
 
   final out = BytesBuilder(copy: false);
+  var totalPlainBytes = 0;
   var offset = kChunkedAttachmentMagic.length + 4;
   var chunkIndex = 0;
   var sawFinal = false;
@@ -228,6 +245,10 @@ Uint8List decryptAttachmentBytesAuto({
         offset + ctLen > ciphertext.length) {
       throw const FormatException('分块附件密文长度非法或截断');
     }
+    final expectedPlainLen = ctLen - 16;
+    if (expectedPlainLen > maxOutputBytes - totalPlainBytes) {
+      throw const FormatException('附件体积超出内存解密安全上限，请使用流式文件下载解密');
+    }
     final ctSlice = Uint8List.sublistView(ciphertext, offset, offset + ctLen);
     offset += ctLen;
     final isFinal = offset >= ciphertext.length;
@@ -236,6 +257,7 @@ Uint8List decryptAttachmentBytesAuto({
       nonce: _deriveChunkNonce(baseNonce, chunkIndex),
       associatedData: _chunkAad(chunkIndex, isFinal),
     );
+    totalPlainBytes += pt.length;
     out.add(pt);
     if (isFinal) {
       sawFinal = true;

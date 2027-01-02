@@ -49,8 +49,8 @@ jobs:
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Run server tests
@@ -58,7 +58,7 @@ jobs:
         run: |
           pip install -r requirements.txt -r requirements-dev.txt
           pytest tests/ -v
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.50.2'
           channel: stable
@@ -72,14 +72,14 @@ jobs:
     if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'android'))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
 
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.50.2'
           channel: stable
@@ -89,15 +89,32 @@ jobs:
         working-directory: e2ee_app
         run: flutter pub get
 
-      - name: Configure Android Release Keystore (if Secrets set)
+      - name: Configure Android Release Keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE_ANDROID_SIGNING: ${{ vars.REQUIRE_RELEASE_ANDROID_SIGNING }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '' }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+          set -euo pipefail
+          has_any=false
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] || [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || [ -n "$ANDROID_KEY_ALIAS" ] || [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            has_any=true
+          fi
+          if [ "$has_any" = "true" ]; then
+            if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::Android 签名 Secrets 配置不完整（必须同时配置 ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD），已阻断静默回退 debug 签名"
+              exit 1
+            fi
             echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          elif [ "$IS_TAG_RELEASE" = "true" ] && [ "$REQUIRE_RELEASE_ANDROID_SIGNING" = "true" ]; then
+            echo "::error::已开启 REQUIRE_RELEASE_ANDROID_SIGNING=true 但缺少 ANDROID_KEYSTORE_BASE64 等发布签名 Secrets，禁止发布 debug 签名 APK"
+            exit 1
           else
-            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64 Secret，当前 CI 将显式启用 debug 签名回退（请尽快配置正式 Keystore Secrets）"
+            echo "::warning::未配置 Android 发布 Keystore Secrets，当前构建将显式使用 debug 签名回退；配置完 4 个签名 Secrets 后建议设置仓库变量 REQUIRE_RELEASE_ANDROID_SIGNING=true 以强制校验"
             echo "ALLOW_DEBUG_SIGNING_FOR_CI=true" >> "$GITHUB_ENV"
           fi
 
@@ -129,7 +146,7 @@ jobs:
           cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk build/app/outputs/flutter-apk/qivern-armeabi-v7a-release.apk
           ls -lh build/app/outputs/flutter-apk/
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: android-apk
           path: |
@@ -137,7 +154,7 @@ jobs:
             e2ee_app/build/app/outputs/flutter-apk/qivern-armeabi-v7a-release.apk
           retention-days: 14
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: android-symbols
           path: e2ee_app/build/app/outputs/symbols
@@ -150,7 +167,7 @@ jobs:
       run:
         working-directory: e2ee_app
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # subosito/flutter-action 在 Windows 上依赖 unzip，windows-latest 未预装
       - name: Install unzip
@@ -162,7 +179,7 @@ jobs:
           "PATH=$env:Path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           where.exe unzip
 
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.50.2'
           channel: stable
@@ -207,13 +224,13 @@ jobs:
         working-directory: e2ee_admin
         run: Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "qivern-admin-windows.zip"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-zip
           path: e2ee_app/qivern-windows.zip
           retention-days: 14
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-admin-zip
           path: e2ee_admin/qivern-admin-windows.zip
@@ -226,7 +243,7 @@ jobs:
       COCOAPODS_DISABLE_STATS: 'true'
       FLUTTER_SUPPRESS_ANALYTICS: 'true'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Select latest installed Xcode
         run: |
@@ -248,7 +265,7 @@ jobs:
           fi
           xcodebuild -version
 
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.50.2'
           channel: stable
@@ -256,7 +273,7 @@ jobs:
           cache: true
 
       - name: Cache CocoaPods, SwiftPM & Xcode DerivedData
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             e2ee_app/ios/Pods
@@ -301,7 +318,7 @@ jobs:
           zip -r -y -1 qivern-unsigned.ipa Payload/
           rm -rf Payload
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ios-unsigned-ipa
           path: e2ee_app/qivern-unsigned.ipa
@@ -312,11 +329,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: '3.50.2'
           channel: stable
@@ -346,7 +363,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/qivern-web"
           zip -qr "$RUNNER_TEMP/qivern-web/qivern-web.zip" .
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: qivern-web
           path: ${{ runner.temp }}/qivern-web/qivern-web.zip
@@ -365,7 +382,7 @@ jobs:
       && (needs.android.result == 'success' || needs.windows.result == 'success' || needs.ios.result == 'success' || needs.web.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -391,7 +408,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist-artifacts
 

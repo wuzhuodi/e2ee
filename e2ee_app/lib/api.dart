@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
 import 'app_info.dart';
+import 'attachment_crypto.dart';
 
 /// 服务器管理员配置的功能开关（各项独立控制）。
 class ServerFeatures {
@@ -518,19 +519,45 @@ class Api {
     return jsonDecode(resp.body)['id'] as String;
   }
 
-  /// 下载加密附件密文（内存态）。
-  Future<Uint8List> downloadAttachment(String attachmentId) async {
+  /// 下载加密附件密文（内存态，严格限制单次缓冲上限以防 OOM；大附件请使用 `downloadAttachmentToFile`）。
+  Future<Uint8List> downloadAttachment(
+    String attachmentId, {
+    int maxBytes = kMaxV1InMemoryDecryptBytes + 1024 * 1024,
+  }) async {
     final safeId = validateAttachmentId(attachmentId);
     final url = '$base/api/attachments/${Uri.encodeComponent(safeId)}';
-    final resp = await _runWithClient(
-      (c) => c.get(Uri.parse(url), headers: _auth),
-      url,
-      _attachmentTimeout,
-    );
-    if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '下载文件失败', resp.body);
-    }
-    return resp.bodyBytes;
+    return _runWithClient((c) async {
+      final req = http.Request('GET', Uri.parse(url));
+      req.headers.addAll(_auth);
+      final streamed = await c.send(req);
+      if (streamed.statusCode != 200) {
+        final errBytes = BytesBuilder(copy: false);
+        const maxErrBytes = 8192;
+        await for (final chunk in streamed.stream) {
+          final remaining = maxErrBytes - errBytes.length;
+          if (remaining <= 0) break;
+          if (chunk.length <= remaining) {
+            errBytes.add(chunk);
+          } else {
+            errBytes.add(chunk.sublist(0, remaining));
+            break;
+          }
+        }
+        final errBody = utf8.decode(errBytes.takeBytes(), allowMalformed: true);
+        throw ApiException.fromResponse(streamed.statusCode, '下载文件失败', errBody);
+      }
+      if ((streamed.contentLength ?? 0) > maxBytes) {
+        throw const FormatException('附件体积超出内存下载安全上限，请使用流式下载');
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in streamed.stream) {
+        if (chunk.length > maxBytes - bytes.length) {
+          throw const FormatException('附件体积超出内存下载安全上限，请使用流式下载');
+        }
+        bytes.add(chunk);
+      }
+      return bytes.takeBytes();
+    }, url, _attachmentTimeout);
   }
 
   /// 流式下载加密附件密文直接落盘，避免大文件占满内存；写入中途失败时自动清理半成品文件。

@@ -561,5 +561,42 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test('H-4: concurrent changePassword and enablePinUnlock serialize cleanly without deadlock or stale PIN slot', () async {
+      final store = _MemStore();
+      var now = DateTime.utc(2027, 1, 2, 12, 0, 0);
+      final vm = VaultManager(
+        store: store,
+        defaultKdfParams: fastKdf,
+        clock: () => now,
+      );
+      final s = await vm.createVault('carol', 'OldMaster#2026');
+      s.lock();
+
+      // 并发发起改密与使用旧密码启用 PIN：统一 _masterLocks -> _pinLocks 锁序不得死锁，
+      // 改密完成后使用旧密码的并发 enablePinUnlock 必须失败且不残留 PIN 槽位
+      final changeFut = vm.changePassword(
+        'carol',
+        'OldMaster#2026',
+        'NewMaster#2026',
+      );
+      final enablePinFut = vm.enablePinUnlock(
+        'carol',
+        'OldMaster#2026',
+        '135790',
+      );
+
+      await changeFut.timeout(const Duration(seconds: 5));
+      await expectLater(
+        enablePinFut.timeout(const Duration(seconds: 5)),
+        throwsA(isA<VaultWrongPasswordException>()),
+      );
+      expect(await vm.hasPinUnlock('carol'), isFalse);
+
+      // 推进模拟时钟跳过 1 秒主密码失败退避期，再用新密码解锁验证
+      now = now.add(const Duration(seconds: 2));
+      final unlocked = await vm.unlock('carol', 'NewMaster#2026');
+      unlocked.lock();
+    });
   });
 }

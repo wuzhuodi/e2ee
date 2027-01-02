@@ -73,5 +73,37 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test('M-11: rejects decompression bomb PNG header exceeding 40 MP before decoding',
+        () async {
+      // 1) 10000x10000 = 100 MP（低于 package:image 内置 256 MP 上限，验证本应用 40 MP 预检生效）
+      final bomb100mp = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x00, 0x00, 0x0D, // IHDR length = 13
+        0x49, 0x48, 0x44, 0x52, // 'IHDR'
+        0x00, 0x00, 0x27, 0x10, // width = 10000
+        0x00, 0x00, 0x27, 0x10, // height = 10000
+        0x08, 0x02, 0x00, 0x00, 0x00, // 8-bit RGB
+        0x00, 0x00, 0x00, 0x00, // CRC placeholder
+      ]);
+      await expectLater(
+        () => prepareImageForSending(bomb100mp, filename: 'bomb100.png'),
+        throwsFormatException,
+      );
+      // 2) 20000x20000 = 400 MP（同时覆盖库级 ImageException 转换）
+      final bomb400mp = Uint8List.fromList([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x4E, 0x20, // width = 20000
+        0x00, 0x00, 0x4E, 0x20, // height = 20000
+        0x08, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+      ]);
+      await expectLater(
+        () => prepareImageForSending(bomb400mp, filename: 'bomb400.png'),
+        throwsFormatException,
+      );
+    });
   });
 }

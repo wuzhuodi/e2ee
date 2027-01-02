@@ -186,6 +186,16 @@ class _ConnectPageState extends State<ConnectPage> {
                   style: const TextStyle(fontFamily: 'Consolas', fontSize: 13),
                 ),
               ),
+              const SizedBox(height: 6),
+              Text(
+                info.fingerprint.startsWith('MD5:')
+                    ? '核对提示：可在服务器执行 ssh-keygen -E md5 -lf /etc/ssh/ssh_host_*.pub 核对该 MD5 指纹。'
+                    : '核对提示：可在服务器执行 ssh-keygen -lf /etc/ssh/ssh_host_*.pub 核对该 SHA256 指纹。',
+                style: Theme.of(ctx)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: cs.onSurfaceVariant),
+              ),
               if (info.isChanged &&
                   (info.previousFingerprint != null ||
                       info.previousKeyType != null)) ...[

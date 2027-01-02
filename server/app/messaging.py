@@ -25,7 +25,7 @@ from .db import (
     get_known_contact_ids,
     get_server_features,
     get_users_screen_security_map,
-    record_user_contact,
+    record_message_edge,
     set_user_online_db,
 )
 
@@ -153,8 +153,35 @@ async def _safe_send(ws: WebSocket, payload: str) -> bool:
         return False
 
 
+_BROADCAST_SEND_TIMEOUT_S = 2.0
+
+
+async def _send_with_timeout(
+    ws: WebSocket,
+    payload: str,
+    timeout_s: float = _BROADCAST_SEND_TIMEOUT_S,
+) -> None:
+    try:
+        await asyncio.wait_for(_safe_send(ws, payload), timeout=timeout_s)
+    except (asyncio.TimeoutError, Exception):
+        pass
+
+
+async def _fanout_send(
+    targets: list[tuple[WebSocket, str]],
+    timeout_s: float = _BROADCAST_SEND_TIMEOUT_S,
+) -> None:
+    """并发向多个在线 WebSocket 扇出消息，单连接超时隔离，避免慢连接拖慢全局广播或锁释放。"""
+    if not targets:
+        return
+    await asyncio.gather(
+        *(_send_with_timeout(ws, payload, timeout_s) for ws, payload in targets),
+        return_exceptions=True,
+    )
+
+
 async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
-    """当管理员开启「显示在线状态」时，向有权限感知的在线客户端实时推送上下线事件。"""
+    """当管理员开启「显示在线状态」时，向有权限感知的在线客户端并发推送上下线事件。"""
     if not username:
         return
     features, known_uids = await asyncio.to_thread(
@@ -166,7 +193,7 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
     if features["show_users"]:
         target_ids = [uid for uid in list(manager.active.keys()) if uid != user_id]
     else:
-        # show_users=false 时仅向同群或已建立通信关系的联系人推送，禁止陌生账号通过 watch_presence 探测
+        # show_users=false 时仅向同群或已形成双向通信关系的联系人推送，禁止陌生账号探测
         target_ids = [
             uid
             for uid in known_uids
@@ -178,19 +205,17 @@ async def broadcast_presence(user_id: int, username: str, online: bool) -> None:
     payload = json.dumps(
         {"type": "presence", "username": username, "online": online}
     )
-    for uid in target_ids:
-        ws = manager.get(uid)
-        if ws is None:
-            continue
-        try:
-            await asyncio.wait_for(_safe_send(ws, payload), timeout=2.0)
-        except asyncio.TimeoutError:
-            pass
+    targets = [
+        (ws, payload)
+        for uid in target_ids
+        if (ws := manager.get(uid)) is not None
+    ]
+    await _fanout_send(targets)
 
 
 async def broadcast_server_config(features: dict[str, bool]) -> None:
-    """向全部在线客户端广播最新的服务器功能开关（叠加每个用户各自的独立强制策略）；
-    若客户端不支持强制屏幕保护策略而当前策略已开启，立即断开连接要求升级。"""
+    """向全部在线客户端并发广播最新的服务器功能开关（叠加每个用户各自的独立强制策略）；
+    若客户端不支持强制屏幕保护策略而当前策略已开启，并发断开连接要求升级。"""
     active_uids = list(manager.active.keys())
     if not active_uids:
         return
@@ -199,6 +224,8 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
     global_sr = bool(features.get("force_prevent_screen_recording"))
     show_users = bool(features.get("show_users"))
     show_online = bool(features.get("show_online"))
+    send_targets: list[tuple[WebSocket, str]] = []
+    kick_uids: list[int] = []
     for uid in active_uids:
         ws = manager.get(uid)
         if ws is None:
@@ -207,7 +234,7 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
         eff_ss = global_ss or u_ss
         eff_sr = global_sr or u_sr
         if (eff_ss or eff_sr) and not manager.supports_screen_security_policy(uid):
-            await kick_upgrade_required(uid)
+            kick_uids.append(uid)
             continue
         payload = json.dumps(
             {
@@ -219,7 +246,14 @@ async def broadcast_server_config(features: dict[str, bool]) -> None:
                 "force_screen_security": eff_ss and eff_sr,
             }
         )
-        await _safe_send(ws, payload)
+        send_targets.append((ws, payload))
+    tasks = []
+    if send_targets:
+        tasks.append(_fanout_send(send_targets))
+    for uid in kick_uids:
+        tasks.append(kick_upgrade_required(uid))
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def push_user_server_config(user_id: int) -> None:
@@ -244,30 +278,32 @@ async def push_user_server_config(user_id: int) -> None:
             "force_screen_security": eff["force_screen_security"],
         }
     )
-    await _safe_send(ws, payload)
+    await _send_with_timeout(ws, payload)
 
 
 async def broadcast_users_updated() -> None:
-    """当管理员创建新用户且开启了成员列表时，通知在线客户端刷新成员目录。"""
+    """当管理员创建新用户且开启了成员列表时，并发通知在线客户端刷新成员目录。"""
     features = await asyncio.to_thread(get_server_features)
     if not features["show_users"]:
         return
     payload = json.dumps({"type": "users_updated"})
-    for uid in list(manager.active.keys()):
-        ws = manager.get(uid)
-        if ws is None:
-            continue
-        await _safe_send(ws, payload)
+    targets = [
+        (ws, payload)
+        for uid in list(manager.active.keys())
+        if (ws := manager.get(uid)) is not None
+    ]
+    await _fanout_send(targets)
 
 
 async def notify_group_updated(group_id: str, user_ids: list[int]) -> None:
-    """向在线的群成员推送群变更通知，触发客户端拉取最新群信息。"""
+    """并发向在线的群成员推送群变更通知，触发客户端拉取最新群信息。"""
     payload = json.dumps({"type": "group_updated", "group_id": group_id})
-    for uid in user_ids:
-        ws = manager.get(uid)
-        if ws is None:
-            continue
-        await _safe_send(ws, payload)
+    targets = [
+        (ws, payload)
+        for uid in user_ids
+        if (ws := manager.get(uid)) is not None
+    ]
+    await _fanout_send(targets)
 
 
 async def notify_prekeys_low(
@@ -289,10 +325,25 @@ async def notify_prekeys_low(
     await _safe_send(ws, payload)
 
 
-async def kick_live_user(user_id: int, username: str = "") -> None:
-    """强制断开指定用户的活跃 WebSocket 连接，并按用户串行同步离线状态。"""
+async def kick_live_user(
+    user_id: int,
+    username: str = "",
+    *,
+    expected_token_hash: str | None = None,
+) -> None:
+    """强制断开指定用户的活跃 WebSocket 连接，并按用户串行同步离线状态。
+
+    若传入 expected_token_hash，则在锁内原子校验当前连接令牌哈希，消除 TOCTOU 误踢新连接的竞态。
+    """
     ws: WebSocket | None = None
+    should_broadcast_offline = False
+    uname = username
     async with manager.acquire_presence(user_id):
+        if (
+            expected_token_hash is not None
+            and manager.token_hashes.get(user_id) != expected_token_hash
+        ):
+            return
         ws = manager.get(user_id)
         uname = username or manager.usernames.get(user_id, "")
         if ws is None:
@@ -308,13 +359,14 @@ async def kick_live_user(user_id: int, username: str = "") -> None:
                 await asyncio.to_thread(set_user_online_db, user_id, False)
             except Exception:
                 pass
-            if was_announced:
-                try:
-                    await broadcast_presence(user_id, uname, False)
-                except Exception:
-                    pass
+            should_broadcast_offline = was_announced
+    if should_broadcast_offline and not manager.is_online(user_id):
+        try:
+            await broadcast_presence(user_id, uname, False)
+        except Exception:
+            pass
     try:
-        await ws.close(code=4401)
+        await asyncio.wait_for(ws.close(code=4401), timeout=_BROADCAST_SEND_TIMEOUT_S)
     except Exception:
         pass
 
@@ -322,6 +374,8 @@ async def kick_live_user(user_id: int, username: str = "") -> None:
 async def kick_upgrade_required(user_id: int, username: str = "") -> None:
     """当强制屏幕保护策略开启而在线客户端版本过低时，发送升级提示并以 4426 关闭连接。"""
     ws: WebSocket | None = None
+    should_broadcast_offline = False
+    uname = username
     async with manager.acquire_presence(user_id):
         ws = manager.get(user_id)
         uname = username or manager.usernames.get(user_id, "")
@@ -333,34 +387,36 @@ async def kick_upgrade_required(user_id: int, username: str = "") -> None:
                 await asyncio.to_thread(set_user_online_db, user_id, False)
             except Exception:
                 pass
-            if was_announced:
-                try:
-                    await broadcast_presence(user_id, uname, False)
-                except Exception:
-                    pass
+            should_broadcast_offline = was_announced
+    if should_broadcast_offline and not manager.is_online(user_id):
+        try:
+            await broadcast_presence(user_id, uname, False)
+        except Exception:
+            pass
+    await _send_with_timeout(
+        ws,
+        json.dumps(
+            {
+                "type": "error",
+                "code": "upgrade_required",
+                "detail": UPGRADE_REQUIRED_DETAIL,
+            }
+        ),
+    )
     try:
-        await ws.send_text(
-            json.dumps(
-                {
-                    "type": "error",
-                    "code": "upgrade_required",
-                    "detail": UPGRADE_REQUIRED_DETAIL,
-                }
-            )
+        await asyncio.wait_for(
+            ws.close(code=WS_CLOSE_UPGRADE_REQUIRED),
+            timeout=_BROADCAST_SEND_TIMEOUT_S,
         )
-    except Exception:
-        pass
-    try:
-        await ws.close(code=WS_CLOSE_UPGRADE_REQUIRED)
     except Exception:
         pass
 
 
 async def kick_live_session(user_id: int, token_hash: str) -> None:
-    """仅当该用户当前活跃 WS 使用的正是被吊销的 token_hash 时才断开该连接。"""
-    if not token_hash or manager.token_hashes.get(user_id) != token_hash:
+    """仅当该用户当前活跃 WS 使用的正是被吊销的 token_hash 时才在锁内原子断开该连接。"""
+    if not token_hash:
         return
-    await kick_live_user(user_id)
+    await kick_live_user(user_id, expected_token_hash=token_hash)
 
 
 async def handle_ws(
@@ -415,11 +471,13 @@ async def handle_ws(
             )
             if not sent_ok:
                 return
-        async with manager.acquire_presence(user_id):
-            if manager.mark_announced_online(user_id, ws):
-                await broadcast_presence(user_id, username, True)
-        # 上线先推送离线密文
+        # 上线优先推送离线密文，避免等待跨用户在线状态扇出 I/O 并减少刚建连期间的重复投递窗口
         await _deliver_pending(user_id, ws)
+        should_announce_online = False
+        async with manager.acquire_presence(user_id):
+            should_announce_online = manager.mark_announced_online(user_id, ws)
+        if should_announce_online and manager.get(user_id) is ws:
+            await broadcast_presence(user_id, username, True)
         while True:
             raw = await ws.receive_text()
             if len(raw.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
@@ -448,6 +506,7 @@ async def handle_ws(
     except Exception:
         logger.exception("websocket error for user=%s", username)
     finally:
+        should_broadcast_offline = False
         async with manager.acquire_presence(user_id):
             went_offline, was_announced = manager.disconnect(user_id, ws)
             if went_offline and not manager.is_online(user_id):
@@ -455,11 +514,12 @@ async def handle_ws(
                     await asyncio.to_thread(set_user_online_db, user_id, False)
                 except Exception:
                     pass
-                if was_announced:
-                    try:
-                        await broadcast_presence(user_id, username, False)
-                    except Exception:
-                        pass
+                should_broadcast_offline = was_announced
+        if should_broadcast_offline and not manager.is_online(user_id):
+            try:
+                await broadcast_presence(user_id, username, False)
+            except Exception:
+                pass
 
 
 async def _handle_client_message(
@@ -483,6 +543,8 @@ async def _handle_client_message(
             return
         await _handle_send(ws, user_id, username, data)
     elif msg_type == "ack":
+        if not security.check_and_record_ws_event(user_id, "ack"):
+            return
         await _handle_ack(user_id, data)
     elif msg_type == "sync_pending":
         if not security.check_and_record_ws_event(user_id, "sync_pending"):
@@ -552,7 +614,8 @@ def _validate_and_store_send_sync(
                 or existing["group_id"] != group_id
             ):
                 return "duplicate_conflict", to_user_id, None, sender_device_id
-            record_user_contact(from_user_id, to_user_id, conn=conn)
+            if group_id is None:
+                record_message_edge(from_user_id, to_user_id, conn=conn)
             return "ok", to_user_id, bytes(existing["ciphertext"]), sender_device_id
 
         count = conn.execute(
@@ -585,10 +648,12 @@ def _validate_and_store_send_sync(
                 or reread["group_id"] != group_id
             ):
                 return "duplicate_conflict", to_user_id, None, sender_device_id
-            record_user_contact(from_user_id, to_user_id, conn=conn)
+            if group_id is None:
+                record_message_edge(from_user_id, to_user_id, conn=conn)
             return "ok", to_user_id, bytes(reread["ciphertext"]), sender_device_id
 
-        record_user_contact(from_user_id, to_user_id, conn=conn)
+        if group_id is None:
+            record_message_edge(from_user_id, to_user_id, conn=conn)
         return "ok", to_user_id, ciphertext, sender_device_id
 
 

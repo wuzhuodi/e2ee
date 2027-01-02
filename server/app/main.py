@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from . import messaging, security
 from .db import (
@@ -47,7 +48,20 @@ logger = logging.getLogger("uvicorn")
 SESSION_DAYS = 30
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 单文件 50 MB 加密附件上限
 MAX_GROUP_MEMBERS = 100                  # 单群人数上限
-_QUOTA_MB = max(50, int(os.environ.get("E2EE_USER_ATTACHMENT_QUOTA_MB", "500")))
+def _parse_quota_mb() -> int:
+    raw = os.environ.get("E2EE_USER_ATTACHMENT_QUOTA_MB", "500").strip()
+    if not raw:
+        return 500
+    try:
+        return max(50, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid E2EE_USER_ATTACHMENT_QUOTA_MB=%r; falling back to 500 MB", raw
+        )
+        return 500
+
+
+_QUOTA_MB = _parse_quota_mb()
 USER_ATTACHMENT_QUOTA_BYTES = _QUOTA_MB * 1024 * 1024  # 单用户默认 500 MB 暂存总配额
 _SAFE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -1038,6 +1052,7 @@ def download_attachment(
     return StreamingResponse(
         _stream_attachment(),
         media_type="application/octet-stream",
+        background=BackgroundTask(fh.close),
         headers={
             "Accept-Ranges": "none",
             "Content-Length": str(file_size),
@@ -1137,7 +1152,15 @@ async def create_group(
     req: CreateGroupRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    if not security.check_and_record_group_write(user["user_id"]):
+    features = await asyncio.to_thread(get_server_features)
+    other_members = {
+        m.strip()
+        for m in req.members
+        if isinstance(m, str) and m.strip() and m.strip() != user["username"]
+    }
+    # M-5: show_users=false 时按被探测成员数计费，防止单次建群请求批量枚举多达 100 个用户名
+    write_cost = 1 if features["show_users"] else max(1, min(len(other_members), 20))
+    if not security.check_and_record_group_write(user["user_id"], cost=write_cost):
         raise HTTPException(status_code=429, detail="群组操作过于频繁，请稍后再试")
     name = req.name.strip()
     if not name or len(name) > 64:
@@ -1365,6 +1388,10 @@ def _clear_conversations_sync(user_id: int) -> tuple[dict[str, list[int]], int, 
 
         conn.execute(
             "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+            (user_id, user_id),
+        )
+        conn.execute(
+            "DELETE FROM user_message_edges WHERE sender_id = ? OR recipient_id = ?",
             (user_id, user_id),
         )
         cur = conn.execute(

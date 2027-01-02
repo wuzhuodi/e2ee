@@ -566,14 +566,29 @@ def main() -> None:
                     respond(False, error=f"用户 {username} 不存在")
                     return
                 uid = int(row["id"])
-                att_ids = [
-                    r["id"]
-                    for r in conn.execute(
-                        "SELECT id FROM attachments WHERE uploader_id = ?",
-                        (uid,),
-                    ).fetchall()
-                ]
-                conn.execute("DELETE FROM attachments WHERE uploader_id = ?", (uid,))
+                try:
+                    att_ids = [
+                        r["id"]
+                        for r in conn.execute(
+                            "SELECT id FROM attachments WHERE uploader_id = ? OR target_user_id = ?",
+                            (uid, uid),
+                        ).fetchall()
+                    ]
+                    conn.execute(
+                        "DELETE FROM attachments WHERE uploader_id = ? OR target_user_id = ?",
+                        (uid, uid),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such column" not in str(exc).lower():
+                        raise
+                    att_ids = [
+                        r["id"]
+                        for r in conn.execute(
+                            "SELECT id FROM attachments WHERE uploader_id = ?",
+                            (uid,),
+                        ).fetchall()
+                    ]
+                    conn.execute("DELETE FROM attachments WHERE uploader_id = ?", (uid,))
                 conn.execute(
                     "DELETE FROM pending_messages WHERE to_user_id = ? OR from_user_id = ?",
                     (uid, uid),
@@ -589,6 +604,14 @@ def main() -> None:
                 try:
                     conn.execute(
                         "DELETE FROM user_contacts WHERE user_a = ? OR user_b = ?",
+                        (uid, uid),
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).lower():
+                        raise
+                try:
+                    conn.execute(
+                        "DELETE FROM user_message_edges WHERE sender_id = ? OR recipient_id = ?",
                         (uid, uid),
                     )
                 except sqlite3.OperationalError as exc:

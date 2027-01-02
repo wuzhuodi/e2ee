@@ -133,11 +133,19 @@ CREATE TABLE IF NOT EXISTS user_contacts (
     PRIMARY KEY (user_a, user_b)
 );
 
+CREATE TABLE IF NOT EXISTS user_message_edges (
+    sender_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (sender_id, recipient_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_pending_to_user ON pending_messages (to_user_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments (created_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_uploader ON attachments (uploader_id);
 CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members (user_id);
+CREATE INDEX IF NOT EXISTS idx_user_message_edges_recipient ON user_message_edges (recipient_id);
 """
 
 
@@ -955,14 +963,31 @@ def delete_user_cascade(username: str) -> dict:
             raise ValueError(f"用户 {target_name} 不存在")
         uid = int(row["id"])
 
-        att_ids = [
+        att_id_set: set[str] = {
             r["id"]
             for r in conn.execute(
                 "SELECT id FROM attachments WHERE uploader_id = ?",
                 (uid,),
             ).fetchall()
-        ]
+        }
         conn.execute("DELETE FROM attachments WHERE uploader_id = ?", (uid,))
+        # M-7: 同步清理其他用户发往该用户的私聊附件（兼容旧库缺失 target_user_id 列）
+        try:
+            att_id_set.update(
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM attachments WHERE target_user_id = ?",
+                    (uid,),
+                ).fetchall()
+            )
+            conn.execute("DELETE FROM attachments WHERE target_user_id = ?", (uid,))
+        except sqlite3.OperationalError:
+            pass
+        att_ids = list(att_id_set)
+        conn.execute(
+            "DELETE FROM user_message_edges WHERE sender_id = ? OR recipient_id = ?",
+            (uid, uid),
+        )
         conn.execute(
             "DELETE FROM pending_messages WHERE to_user_id = ? OR from_user_id = ?",
             (uid, uid),
@@ -1172,6 +1197,40 @@ def get_user_identity_only(username: str) -> dict | None:
         "capabilities": capabilities,
         "updated_at": row["updated_at"] or "",
     }
+
+
+def record_message_edge(
+    sender_id: int,
+    recipient_id: int,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> bool:
+    """记录单向消息发送边，仅当双方均向对方发过消息（双向往来）时才建立确认联系人 user_contacts。
+
+    防止攻击者在 show_users=false 时仅靠单方面发送垃圾密文即可窥探目标在线状态或访问遗留附件。
+    返回是否形成了双向确认联系人关系。
+    """
+    if sender_id == recipient_id:
+        return False
+
+    def _op(c: sqlite3.Connection) -> bool:
+        c.execute(
+            "INSERT OR IGNORE INTO user_message_edges (sender_id, recipient_id) VALUES (?, ?)",
+            (sender_id, recipient_id),
+        )
+        reverse_exists = c.execute(
+            "SELECT 1 FROM user_message_edges WHERE sender_id = ? AND recipient_id = ?",
+            (recipient_id, sender_id),
+        ).fetchone()
+        if reverse_exists is not None:
+            record_user_contact(sender_id, recipient_id, conn=c)
+            return True
+        return False
+
+    if conn is not None:
+        return _op(conn)
+    with get_conn(immediate=True) as c:
+        return _op(c)
 
 
 def record_user_contact(

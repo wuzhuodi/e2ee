@@ -1182,10 +1182,41 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
             assert err_frame["type"] == "error"
             assert "冲突" in err_frame["detail"]
 
+            # H-1: 仅单向发过一条私聊密文时，绝不得建立 user_contacts
+            with db_mod.get_conn() as conn:
+                one_way_contacts = conn.execute(
+                    "SELECT COUNT(*) FROM user_contacts"
+                ).fetchone()[0]
+                assert one_way_contacts == 0
+
+            # Bob 回复一条私聊消息后，形成双向往来，才写入 user_contacts
+            ws_b.send_text(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "to": "alice",
+                        "id": "bob-mutual-reply-1",
+                        "ciphertext": base64.b64encode(b"reply-ct").decode(),
+                    }
+                )
+            )
+            b_ack = json.loads(ws_b.receive_text())
+            while b_ack["type"] == "presence" or (
+                b_ack["type"] == "message"
+                and b_ack.get("id") == "same-msg-id-cross-scope"
+            ):
+                b_ack = json.loads(ws_b.receive_text())
+            assert b_ack["type"] == "sent"
+            assert b_ack["id"] == "bob-mutual-reply-1"
+            a_recv = json.loads(ws_a.receive_text())
+            while a_recv["type"] == "presence":
+                a_recv = json.loads(ws_a.receive_text())
+            assert a_recv["type"] == "message"
+
     # Round 7 M-1: WS 全部断开后，_presence_locks 必须自动回收归零（无内存泄漏）
     assert len(main_mod.messaging.manager._presence_locks) == 0
 
-    # M-3: DELETE /api/me/conversations 同步清除 user_contacts
+    # M-3: DELETE /api/me/conversations 同步清除 user_contacts 与 user_message_edges
     with db_mod.get_conn() as conn:
         before_contacts = conn.execute("SELECT COUNT(*) FROM user_contacts").fetchone()[0]
         assert before_contacts >= 1
@@ -1202,4 +1233,35 @@ def test_round6_concurrency_and_state_regressions(isolated_env):
             "SELECT COUNT(*) FROM user_contacts WHERE user_a = ? OR user_b = ?",
             (alice_uid, alice_uid),
         ).fetchone()[0]
+        after_edges = conn.execute(
+            "SELECT COUNT(*) FROM user_message_edges WHERE sender_id = ? OR recipient_id = ?",
+            (alice_uid, alice_uid),
+        ).fetchone()[0]
         assert after_contacts == 0
+        assert after_edges == 0
+
+    # M-3 (v2 audit): WS ack 帧限流校验
+    sec_mod.reset_all_rate_limits()
+    for _ in range(120):
+        assert sec_mod.check_and_record_ws_event(999, "ack") is True
+    assert sec_mod.check_and_record_ws_event(999, "ack") is False
+
+    # M-7: delete_user_cascade 同步清理其他用户发往被删用户的 target_user_id 私聊附件
+    att_to_bob = client.post(
+        "/api/attachments",
+        headers={
+            "Authorization": f"Bearer {tok_alice}",
+            "X-Attachment-Target-User": "bob",
+        },
+        content=b"dm-attachment-for-bob",
+    )
+    assert att_to_bob.status_code == 200
+    bob_att_id = att_to_bob.json()["id"]
+    assert (db_mod.ATTACHMENTS_DIR / f"{bob_att_id}.bin").exists()
+    db_mod.delete_user_cascade("bob")
+    assert not (db_mod.ATTACHMENTS_DIR / f"{bob_att_id}.bin").exists()
+    with db_mod.get_conn() as conn:
+        rem = conn.execute(
+            "SELECT 1 FROM attachments WHERE id = ?", (bob_att_id,)
+        ).fetchone()
+        assert rem is None
