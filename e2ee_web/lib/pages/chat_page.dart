@@ -271,6 +271,9 @@ class _ChatPageState extends State<ChatPage> {
 
     setState(() => _preparingMedia = true);
     try {
+      if (await picked.length() > MessagePayload.maxAttachmentBytes) {
+        throw const FormatException('图片超过 50 MB 限制');
+      }
       final rawBytes = await picked.readAsBytes();
       final prepared = await prepareImageForSending(
         rawBytes,
@@ -989,6 +992,10 @@ class _ChatPageState extends State<ChatPage> {
     _promotedToWide = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (!route.isCurrent || MediaQuery.sizeOf(context).width < breakpoint) {
+        _promotedToWide = false;
+        return;
+      }
       final nav = Navigator.of(context);
       if (nav.canPop()) {
         nav.pop(true);

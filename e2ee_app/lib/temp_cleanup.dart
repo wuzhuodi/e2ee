@@ -48,6 +48,9 @@ class TempPreviewCleaner {
   static Future<void> deleteQuietly(File? file) async {
     if (file == null) return;
     try {
+      try {
+        await _activeSaves[file.path];
+      } catch (_) {}
       if (await file.exists()) {
         await file.delete();
       }
@@ -73,6 +76,18 @@ class TempPreviewCleaner {
   /// 便捷别名：安静删除单个临时文件。
   static Future<void> deleteFileQuietly(File? file) => deleteQuietly(file);
 
+  static final _activeSaves = <String, Future<void>>{};
+
+  static Future<void> savePreview(File file, Future<void> Function() save) async {
+    final pending = save();
+    _activeSaves[file.path] = pending;
+    try {
+      await pending;
+    } finally {
+      _activeSaves.remove(file.path);
+    }
+  }
+
   /// 清空 `<temp>/e2ee_preview/` 目录，并顺带清理旧版本遗留在根临时目录下的 `e2ee_*` 明文文件。
   static Future<void> purgeAll({Directory? baseTempDir}) async {
     if (kIsWeb) return;
@@ -83,7 +98,11 @@ class TempPreviewCleaner {
         await for (final entity
             in previewDir.list(followLinks: false)) {
           try {
-            await entity.delete(recursive: true);
+            if (entity is File) {
+              await deleteQuietly(entity);
+            } else {
+              await entity.delete(recursive: true);
+            }
           } catch (_) {}
         }
       }

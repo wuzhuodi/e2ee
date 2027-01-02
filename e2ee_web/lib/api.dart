@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import 'app_info.dart';
+import 'message_payload.dart';
 
 /// 服务器管理员配置的功能开关（各项独立控制）。
 class ServerFeatures {
@@ -392,15 +393,25 @@ class Api {
   Future<Uint8List> downloadAttachment(String attachmentId) async {
     final safeId = validateAttachmentId(attachmentId);
     final url = '$base/api/attachments/${Uri.encodeComponent(safeId)}';
-    final resp = await _runWithClient(
-      (c) => c.get(Uri.parse(url), headers: _auth),
-      url,
-      _attachmentTimeout,
-    );
-    if (resp.statusCode != 200) {
-      throw ApiException.fromResponse(resp.statusCode, '下载文件失败', resp.body);
-    }
-    return resp.bodyBytes;
+    return _runWithOneShotClient((client) async {
+      final request = http.Request('GET', Uri.parse(url))..headers.addAll(_auth);
+      final response = await client.send(request);
+      if (response.statusCode != 200) {
+        throw ApiException.fromResponse(response.statusCode, '下载文件失败', '');
+      }
+      const limit = MessagePayload.maxAttachmentBytes;
+      if ((response.contentLength ?? 0) > limit) {
+        throw const FormatException('附件超过 50 MB 限制');
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.stream) {
+        if (chunk.length > limit - bytes.length) {
+          throw const FormatException('附件超过 50 MB 限制');
+        }
+        bytes.add(chunk);
+      }
+      return bytes.takeBytes();
+    }, url, _attachmentTimeout);
   }
 
   Future<GroupInfo> createGroup(String name, List<String> members) async {

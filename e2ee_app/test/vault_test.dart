@@ -130,18 +130,18 @@ void main() {
       expect(sigKey1.length, 32);
       expect(s1.dbSubkey, isNot(equals(sigKey1)));
 
-      // Wrong password fails cleanly and applies 1s backoff
-      await expectLater(
-        vm.unlock('1', 'WrongPass#2026'),
-        throwsA(isA<VaultWrongPasswordException>()),
-      );
+      // A second caller observes the backoff recorded by the first caller.
+      await Future.wait([
+        expectLater(
+          vm.unlock('1', 'WrongPass#2026'),
+          throwsA(isA<VaultWrongPasswordException>()),
+        ),
+        expectLater(
+          vm.unlock('1', 'MasterPass#2026'),
+          throwsA(isA<VaultRateLimitedException>()),
+        ),
+      ]);
       expect(vm.masterBackoffRemainingSeconds('1'), 1);
-
-      // Immediate retry during cooldown is rate-limited
-      await expectLater(
-        vm.unlock('1', 'MasterPass#2026'),
-        throwsA(isA<VaultRateLimitedException>()),
-      );
 
       // Advance clock past backoff -> correct password unlocks & resets backoff
       now = now.add(const Duration(seconds: 2));

@@ -489,7 +489,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ),
     );
     ctrl.dispose();
-    if (name != null && name.isNotEmpty) {
+    if (mounted && name != null && name.isNotEmpty) {
       widget.client.addContact(name);
       _openChat(name);
     }

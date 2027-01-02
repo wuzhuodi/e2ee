@@ -35,7 +35,8 @@ async function chatStorage(id, operation, params) {
     return await new Promise((resolve, reject) => {
       let result = null;
       tx.oncomplete = () => resolve(JSON.stringify(result));
-      tx.onabort = () => reject(tx.error);
+      tx.onerror = event => reject(tx.error || event.target.error || new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
       switch (operation) {
         case 'insert': {
           const {tag, peer, dir, ts} = args;
@@ -48,6 +49,7 @@ async function chatStorage(id, operation, params) {
           break;
         case 'page':
           result = [];
+          if (args.before != null && args.before <= 0) break;
           index.openCursor(range(), 'prev').onsuccess = event => {
             const cursor = event.target.result;
             if (!cursor || result.length >= args.limit) return;

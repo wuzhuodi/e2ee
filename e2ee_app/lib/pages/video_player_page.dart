@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
 import '../chat_client.dart';
+import '../temp_cleanup.dart';
 
 /// 移动端内置全屏视频播放页（支持播放/暂停、进度拖动、保存到相册及锁屏自动停播退出）。
 class VideoPlayerPage extends StatefulWidget {
@@ -78,11 +79,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
     final fileToDelete = widget.deleteFileOnDispose ? widget.file : null;
     _controller.dispose().whenComplete(() async {
       if (fileToDelete != null) {
-        try {
-          if (await fileToDelete.exists()) {
-            await fileToDelete.delete();
-          }
-        } catch (_) {}
+        await TempPreviewCleaner.deleteQuietly(fileToDelete);
       }
     });
     super.dispose();
@@ -112,7 +109,7 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
     if (_saving || widget.onSave == null) return;
     setState(() => _saving = true);
     try {
-      await widget.onSave!(scaffoldCtx);
+      await TempPreviewCleaner.savePreview(widget.file, () => widget.onSave!(scaffoldCtx));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
